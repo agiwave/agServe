@@ -1,0 +1,125 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(agServe VERSION 0.1.0 DESCRIPTION "Cross-platform LLM inference engine powered solely by AgCompute" LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
+
+option(AGSERVE_BUILD_TESTS "Build agServe tests" ON)
+
+# ---------------------------------------------------------------------------
+# AgCompute (the only compute backend)
+# ---------------------------------------------------------------------------
+set(AGSERVE_AGCOMPUTE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../agCompute" CACHE PATH "Path to agCompute source tree")
+set(AGSERVE_AGCOMPUTE_LIBDIR "${AGSERVE_AGCOMPUTE_DIR}/build/lib" CACHE PATH "Path to agCompute built libraries")
+
+if(NOT EXISTS "${AGSERVE_AGCOMPUTE_DIR}/include/ace.h")
+    message(FATAL_ERROR "agCompute not found at ${AGSERVE_AGCOMPUTE_DIR} (missing include/ace.h)")
+endif()
+if(NOT EXISTS "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_core.so")
+    message(FATAL_ERROR "agCompute libraries not found at ${AGSERVE_AGCOMPUTE_LIBDIR} (build agCompute first)")
+endif()
+
+add_library(agserve_ace_core SHARED IMPORTED)
+set_target_properties(agserve_ace_core PROPERTIES
+    IMPORTED_LOCATION "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_core.so"
+    INTERFACE_INCLUDE_DIRECTORIES "${AGSERVE_AGCOMPUTE_DIR}/include"
+)
+add_library(agserve_ace_headers INTERFACE)
+target_include_directories(agserve_ace_headers INTERFACE "${AGSERVE_AGCOMPUTE_DIR}/include")
+target_link_libraries(agserve_ace_headers INTERFACE agserve_ace_core)
+
+# Make backend plugins visible to the ACE runtime in build/lib.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+file(GLOB _ace_backend_libs
+    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_cpu.so"
+    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_cuda.so"
+    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_hip.so"
+    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_opencl.so"
+    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_vulkan.so"
+)
+foreach(_lib IN LISTS _ace_backend_libs)
+    # agCompute's backend libraries are versioned symlinks; copy the real file
+    # under its unversioned name so dlopen() finds it next to agserve.
+    get_filename_component(_lib_real "${_lib}" REALPATH)
+    get_filename_component(_lib_name "${_lib}" NAME)
+    file(COPY_FILE "${_lib_real}" "${CMAKE_BINARY_DIR}/lib/${_lib_name}" ONLY_IF_DIFFERENT)
+endforeach()
+
+set(CMAKE_BUILD_RPATH "${AGSERVE_AGCOMPUTE_LIBDIR};${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+set(CMAKE_SKIP_BUILD_RPATH OFF)
+
+# ---------------------------------------------------------------------------
+# Core: pure interfaces + self-registration mechanism
+# ---------------------------------------------------------------------------
+add_library(agserve_core STATIC
+    core/src/module_registry.cpp
+)
+set_target_properties(agserve_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(agserve_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_compile_options(agserve_core PRIVATE -Wall -Wextra -Wpedantic)
+
+# ---------------------------------------------------------------------------
+# Modules: one directory per industry-aligned compute module, self-registered
+# ---------------------------------------------------------------------------
+set(AGSERVE_MODULE_SOURCES
+    modules/gemm/gemm_module.cpp
+    modules/embedding/embedding_module.cpp
+    modules/rmsnorm/rmsnorm_module.cpp
+    modules/rope/rope_module.cpp
+    modules/attention/attention_module.cpp
+    modules/feed_forward/feed_forward_module.cpp
+    modules/elementwise/elementwise_module.cpp
+)
+
+add_library(agserve_modules STATIC ${AGSERVE_MODULE_SOURCES})
+set_target_properties(agserve_modules PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(agserve_modules PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(agserve_modules PUBLIC agserve_core PRIVATE agserve_ace_core)
+target_compile_options(agserve_modules PRIVATE -Wall -Wextra)
+
+# ---------------------------------------------------------------------------
+# Runtime: engine, GGUF loader, tokenizer, paged KV cache, scheduler, multi-device
+# ---------------------------------------------------------------------------
+add_library(agserve_runtime SHARED
+    runtime/src/ace_context.cpp
+    runtime/src/gguf.cpp
+    runtime/src/tokenizer.cpp
+    runtime/src/model.cpp
+    runtime/src/kv_cache.cpp
+    runtime/src/sampler.cpp
+    runtime/src/engine.cpp
+)
+target_include_directories(agserve_runtime PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(agserve_runtime
+    PUBLIC agserve_core
+    PRIVATE agserve_ace_core
+    PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,agserve_modules>
+)
+target_compile_options(agserve_runtime PRIVATE -Wall -Wextra)
+
+# ---------------------------------------------------------------------------
+# Applications
+# ---------------------------------------------------------------------------
+add_subdirectory(apps/cli)
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+if(AGSERVE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
