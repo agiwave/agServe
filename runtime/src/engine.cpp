@@ -3,6 +3,7 @@
 #include <ace.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -128,6 +130,7 @@ struct Engine::Impl {
         bool has_pending_token = false;
         int32_t pending_token = -1;
         bool finished = false;
+        std::atomic<bool> cancel_requested{false};
         int32_t finish_reason = 0;
         int32_t max_new_tokens = 0;
         GenerationConfig cfg;
@@ -138,6 +141,7 @@ struct Engine::Impl {
         std::string output_text;
         int32_t prefill_tokens = 0;
         double enqueue_time = 0.0;
+        double first_token_time = 0.0;
         double end_time = 0.0;
     };
 
@@ -172,8 +176,10 @@ struct Engine::Impl {
     std::vector<std::unique_ptr<SequenceState>> active;
     std::unordered_map<uint64_t, std::string> completed_text;
     std::unordered_map<uint64_t, GenerationStats> completed_stats;
-    double prefill_seconds_acc = 0.0;
-    double decode_seconds_acc = 0.0;
+    // Thread-safe cancellation inbox drained at the start of each Step().
+    std::mutex cancel_mu;
+    std::vector<uint64_t> pending_cancels;
+    std::atomic<int32_t> kv_blocks_used{0};
 
     Status Alloc(const AceDeviceRef* dev, size_t bytes, std::unique_ptr<DeviceBuffer>* out) {
         Status st;
@@ -921,6 +927,7 @@ bool Engine::Impl::EnsureBlocks(SequenceState& seq, int end_pos) {
         int id = kv_cache->AllocBlock();
         if (id < 0) return false;
         seq.blocks.push_back(id);
+        kv_blocks_used.fetch_add(1, std::memory_order_relaxed);
     }
     return true;
 }
@@ -935,10 +942,14 @@ uint64_t Engine::Impl::Submit(const GenerateRequest& req, const GenerationConfig
     state->sampler = std::make_unique<Sampler>(static_cast<uint64_t>(cfg.seed) ^ (state->id * 0x9E3779B97F4A7C15ull));
     auto ids_result = model->tokenizer.Encode(req.prompt);
     if (!ids_result.ok()) {
+        // Keep the request in the active list so the next Step() emits the
+        // terminal callback (with error finish_reason) instead of dropping it.
         state->finish_reason = -1;
         state->finished = true;
-        completed_text[state->id] = "";
-        return state->id;
+        state->enqueue_time =
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        active.push_back(std::move(state));
+        return active.back()->id;
     }
     state->prompt = std::move(ids_result.value());
     if (state->prompt.empty() && model->tokenizer.bos_id() >= 0) {
@@ -961,6 +972,18 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
     seq.finished = true;
     seq.end_time =
         std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    GenerationStats stats;
+    stats.prompt_tokens = seq.prefill_tokens;
+    stats.generated_tokens = static_cast<int32_t>(seq.generated.size());
+    if (seq.first_token_time > 0.0) {
+        stats.prefill_seconds = std::max(0.0, seq.first_token_time - seq.enqueue_time);
+        stats.decode_seconds = std::max(0.0, seq.end_time - seq.first_token_time);
+    } else {
+        stats.prefill_seconds = std::max(0.0, seq.end_time - seq.enqueue_time);
+        stats.decode_seconds = 0.0;
+    }
+    stats.finish_reason = seq.finish_reason;
+
     std::string tail = PopValidUtf8(&seq.pending_bytes, true);
     if (!tail.empty()) {
         seq.output_text += tail;
@@ -970,6 +993,7 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
             ev.token_id = -1;
             ev.text = tail;
             ev.finished = true;
+            ev.stats = stats;
             seq.callback(ev);
         }
     }
@@ -979,21 +1003,30 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
         ev.token_id = -1;
         ev.text = "";
         ev.finished = true;
+        ev.stats = stats;
         seq.callback(ev);
     }
-    for (int b : seq.blocks) kv_cache->FreeBlock(b);
+    for (int b : seq.blocks) {
+        kv_cache->FreeBlock(b);
+        kv_blocks_used.fetch_sub(1, std::memory_order_relaxed);
+    }
     seq.blocks.clear();
     completed_text[seq.id] = seq.output_text;
-    GenerationStats stats;
-    stats.prompt_tokens = seq.prefill_tokens;
-    stats.generated_tokens = static_cast<int32_t>(seq.generated.size());
-    stats.prefill_seconds = prefill_seconds_acc;
-    stats.decode_seconds = decode_seconds_acc;
-    stats.finish_reason = seq.finish_reason;
     completed_stats[seq.id] = stats;
 }
 
 Status Engine::Impl::Step() {
+    {
+        std::lock_guard<std::mutex> lock(cancel_mu);
+        if (!pending_cancels.empty()) {
+            for (uint64_t id : pending_cancels) {
+                for (auto& up : active) {
+                    if (up->id == id) up->cancel_requested.store(true, std::memory_order_relaxed);
+                }
+            }
+            pending_cancels.clear();
+        }
+    }
     if (active.empty()) return Status::Ok();
     struct Chosen {
         SequenceState* seq = nullptr;
@@ -1008,12 +1041,15 @@ Status Engine::Impl::Step() {
     std::vector<int32_t> sample_rows;
     std::vector<Chosen> chosen;
     int n_batch_seqs = 0;
-    bool any_prefill = false;
-    bool any_decode = false;
 
     for (auto& up : active) {
         SequenceState& seq = *up;
         if (seq.finished) continue;
+        if (seq.cancel_requested.load(std::memory_order_relaxed)) {
+            seq.finished = true;
+            seq.finish_reason = 2;
+            continue;
+        }
         if (n_batch_seqs >= max_seqs) break;
         if (!seq.prompt_done) {
             int remaining = static_cast<int>(seq.prompt.size()) - seq.prompt_filled;
@@ -1054,7 +1090,6 @@ Status Engine::Impl::Step() {
             seq.prompt_filled += take;
             seq.kv_len += take;
             if (seq.prompt_filled == static_cast<int>(seq.prompt.size())) seq.prompt_done = true;
-            any_prefill = true;
         } else {
             if (budget <= 0) break;
             if (!seq.has_pending_token) continue;
@@ -1079,7 +1114,6 @@ Status Engine::Impl::Step() {
             budget -= 1;
             seq.kv_len = pos + 1;
             seq.has_pending_token = false;
-            any_decode = true;
         }
     }
 
@@ -1119,15 +1153,10 @@ Status Engine::Impl::Step() {
         }
     }
 
-    auto t0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     Status st = ForwardBatch(tokens, positions, seq_ids, sample_rows, block_table_host,
                              n_batch_seqs, &logits);
     if (!st.ok()) return st;
-    auto t1 = std::chrono::steady_clock::now();
-    double elapsed = std::chrono::duration<double>(t1 - t0).count();
-    if (any_prefill) prefill_seconds_acc += elapsed;
-    if (any_decode) decode_seconds_acc += elapsed;
 
     int sample_idx = 0;
     for (auto& c : chosen) {
@@ -1141,6 +1170,11 @@ Status Engine::Impl::Step() {
         sc.top_k = seq.cfg.top_k;
         sc.seed = seq.cfg.seed;
         int32_t tok = seq.sampler->Sample(row, vocab, sc);
+        if (seq.first_token_time == 0.0) {
+            seq.first_token_time =
+                std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+        }
         seq.generated.push_back(tok);
         std::string bytes = model->tokenizer.DecodeToken(tok, true);
         if (!bytes.empty()) {
@@ -1212,6 +1246,22 @@ core::Status Engine::Step() { return impl_->Step(); }
 core::Status Engine::RunUntilIdle() { return impl_->RunUntilIdle(); }
 bool Engine::HasPending() const { return !impl_->active.empty(); }
 
+void Engine::Cancel(uint64_t request_id) {
+    std::lock_guard<std::mutex> lock(impl_->cancel_mu);
+    impl_->pending_cancels.push_back(request_id);
+}
+
+bool Engine::CollectResult(uint64_t request_id, std::string* text, GenerationStats* stats) {
+    auto tit = impl_->completed_text.find(request_id);
+    auto sit = impl_->completed_stats.find(request_id);
+    if (tit == impl_->completed_text.end() && sit == impl_->completed_stats.end()) return false;
+    if (text && tit != impl_->completed_text.end()) *text = std::move(tit->second);
+    if (stats && sit != impl_->completed_stats.end()) *stats = sit->second;
+    if (tit != impl_->completed_text.end()) impl_->completed_text.erase(tit);
+    if (sit != impl_->completed_stats.end()) impl_->completed_stats.erase(sit);
+    return true;
+}
+
 core::Result<std::string> Engine::Generate(const std::string& prompt, const GenerationConfig& config,
                                            GenerationStats* stats) {
     std::string output;
@@ -1220,47 +1270,88 @@ core::Result<std::string> Engine::Generate(const std::string& prompt, const Gene
     });
     Status st = RunUntilIdle();
     if (!st.ok()) return st;
-    auto it = impl_->completed_stats.find(id);
-    if (stats && it != impl_->completed_stats.end()) *stats = it->second;
-    if (output.empty()) {
-        auto tit = impl_->completed_text.find(id);
-        if (tit != impl_->completed_text.end()) output = tit->second;
+    GenerationStats collected;
+    std::string stored;
+    if (CollectResult(id, &stored, &collected)) {
+        if (stats) *stats = collected;
+        if (output.empty()) output = stored;
+        if (collected.finish_reason == -1) {
+            return Status::Error(StatusCode::kInvalidArgument, "tokenization failed");
+        }
+    } else if (stats) {
+        *stats = GenerationStats{};
     }
     return output;
+}
+
+int32_t Engine::CountTokens(const std::string& text) const {
+    auto ids = impl_->model->tokenizer.Encode(text);
+    if (!ids.ok()) return -1;
+    return static_cast<int32_t>(ids.value().size());
 }
 
 int32_t Engine::ContextLength() const { return impl_->max_positions; }
 int32_t Engine::VocabSize() const { return impl_->vocab; }
 
-std::string Engine::Describe() const {
-    std::string out;
+EngineModelInfo Engine::Info() const {
+    EngineModelInfo info;
     const ModelConfig& cfg = impl_->model->config;
-    out += "model=" + cfg.arch + " layers=" + std::to_string(cfg.n_layers) +
-           " hidden=" + std::to_string(cfg.hidden_size) +
-           " ffn=" + std::to_string(cfg.intermediate_size) +
-           " heads=" + std::to_string(cfg.n_heads) + "/" + std::to_string(cfg.n_kv_heads) +
-           " head_dim=" + std::to_string(cfg.head_dim) +
-           " vocab=" + std::to_string(cfg.vocab_size) +
-           " ctx=" + std::to_string(impl_->max_positions) + "\n";
-    out += "placement=";
-    if (impl_->placement == PlacementMode::kSingle) out += "single";
-    else if (impl_->placement == PlacementMode::kLayerPipeline) out += "layer_pipeline";
-    else out += "tensor_shard";
-    out += " devices=";
-    for (size_t i = 0; i < impl_->devices.size(); ++i) {
+    info.arch = cfg.arch;
+    info.n_layers = cfg.n_layers;
+    info.hidden_size = cfg.hidden_size;
+    info.intermediate_size = cfg.intermediate_size;
+    info.n_heads = cfg.n_heads;
+    info.n_kv_heads = cfg.n_kv_heads;
+    info.head_dim = cfg.head_dim;
+    info.vocab_size = cfg.vocab_size;
+    info.context_length = impl_->max_positions;
+    if (impl_->placement == PlacementMode::kSingle) info.placement = "single";
+    else if (impl_->placement == PlacementMode::kLayerPipeline) info.placement = "layer_pipeline";
+    else info.placement = "tensor_shard";
+    for (const AceDeviceRef* d : impl_->devices) {
+        EngineDeviceInfo dev;
+        dev.kind = core::DeviceKindName(d->kind);
+        dev.index = d->index;
+        dev.name = d->name;
+        dev.total_memory = static_cast<uint64_t>(d->props.total_memory);
+        info.devices.push_back(std::move(dev));
+    }
+    info.kv_blocks = impl_->kv_cache->num_blocks();
+    info.kv_block_size = impl_->kv_cache->block_size();
+    info.kv_blocks_used = impl_->kv_blocks_used.load(std::memory_order_relaxed);
+    info.max_batch_tokens = impl_->max_tokens;
+    info.max_sequences = impl_->max_seqs;
+    info.rope_mode = cfg.rope_mode;
+    for (const auto& mod : core::ModuleRegistry::Instance().DescribeAll()) {
+        info.modules.push_back(mod.name);
+    }
+    return info;
+}
+
+std::string Engine::Describe() const {
+    const EngineModelInfo info = Info();
+    std::string out;
+    out += "model=" + info.arch + " layers=" + std::to_string(info.n_layers) +
+           " hidden=" + std::to_string(info.hidden_size) +
+           " ffn=" + std::to_string(info.intermediate_size) +
+           " heads=" + std::to_string(info.n_heads) + "/" + std::to_string(info.n_kv_heads) +
+           " head_dim=" + std::to_string(info.head_dim) +
+           " vocab=" + std::to_string(info.vocab_size) +
+           " ctx=" + std::to_string(info.context_length) + "\n";
+    out += "placement=" + info.placement + " devices=";
+    for (size_t i = 0; i < info.devices.size(); ++i) {
         if (i) out += ",";
-        out += std::string(core::DeviceKindName(impl_->devices[i]->kind)) + ":" +
-               std::to_string(impl_->devices[i]->index) + "(" + impl_->devices[i]->name + ")";
+        out += info.devices[i].kind + ":" + std::to_string(info.devices[i].index) + "(" +
+               info.devices[i].name + ")";
     }
     out += "\n";
-    out += "kv_cache: blocks=" + std::to_string(impl_->kv_cache->num_blocks()) +
-           " block_size=" + std::to_string(impl_->kv_cache->block_size()) +
-           " max_batch_tokens=" + std::to_string(impl_->max_tokens) +
-           " max_sequences=" + std::to_string(impl_->max_seqs) + "\n";
+    out += "kv_cache: blocks=" + std::to_string(info.kv_blocks) +
+           " used=" + std::to_string(info.kv_blocks_used) +
+           " block_size=" + std::to_string(info.kv_block_size) +
+           " max_batch_tokens=" + std::to_string(info.max_batch_tokens) +
+           " max_sequences=" + std::to_string(info.max_sequences) + "\n";
     out += "modules:";
-    for (const auto& info : core::ModuleRegistry::Instance().DescribeAll()) {
-        out += " " + info.name;
-    }
+    for (const auto& name : info.modules) out += " " + name;
     out += "\n";
     return out;
 }

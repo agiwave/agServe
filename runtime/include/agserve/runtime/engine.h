@@ -25,15 +25,6 @@ struct EngineOptions {
     bool verbose = false;
 };
 
-struct TokenEvent {
-    uint64_t request_id = 0;
-    int32_t token_id = 0;
-    std::string text;
-    bool finished = false;
-};
-
-using TokenCallback = std::function<void(const TokenEvent&)>;
-
 struct GenerateRequest {
     std::string prompt;
 };
@@ -46,12 +37,54 @@ struct GenerationConfig {
     int32_t seed = 0;
 };
 
+// Per-request statistics. `finish_reason`: 0 = length limit, 1 = EOS,
+// 2 = cancelled, -1 = error (e.g. tokenization failure).
 struct GenerationStats {
     int32_t prompt_tokens = 0;
     int32_t generated_tokens = 0;
     double prefill_seconds = 0.0;
     double decode_seconds = 0.0;
-    int32_t finish_reason = 0;  // 0 = length, 1 = eos
+    int32_t finish_reason = 0;
+};
+
+struct TokenEvent {
+    uint64_t request_id = 0;
+    int32_t token_id = 0;
+    std::string text;
+    bool finished = false;
+    // Valid when finished == true; describes the whole request.
+    GenerationStats stats;
+};
+
+using TokenCallback = std::function<void(const TokenEvent&)>;
+
+// Structured description of a loaded engine/model for hosts and monitors.
+struct EngineDeviceInfo {
+    std::string kind;
+    int32_t index = 0;
+    std::string name;
+    uint64_t total_memory = 0;
+};
+
+struct EngineModelInfo {
+    std::string arch;
+    int32_t n_layers = 0;
+    int32_t hidden_size = 0;
+    int32_t intermediate_size = 0;
+    int32_t n_heads = 0;
+    int32_t n_kv_heads = 0;
+    int32_t head_dim = 0;
+    int32_t vocab_size = 0;
+    int32_t context_length = 0;
+    std::string placement;  // single | layer_pipeline | tensor_shard
+    std::vector<EngineDeviceInfo> devices;
+    int32_t kv_blocks = 0;
+    int32_t kv_block_size = 0;
+    int32_t kv_blocks_used = 0;
+    int32_t max_batch_tokens = 0;
+    int32_t max_sequences = 0;
+    int32_t rope_mode = 0;
+    std::vector<std::string> modules;
 };
 
 // LLM inference engine: multi-request continuous batching with paged KV cache,
@@ -63,11 +96,20 @@ public:
 
     // Async request API. Submit multiple requests then drive with Step() or
     // RunUntilIdle(); requests are batched together whenever possible.
+    // Requests are driven from one thread at a time; Cancel() may be called
+    // from another thread while the engine is running.
     uint64_t Submit(const GenerateRequest& request, const GenerationConfig& config,
                     TokenCallback callback = nullptr);
     core::Status Step();
     core::Status RunUntilIdle();
     bool HasPending() const;
+    // Requests cancellation of an in-flight request; it finishes at the next
+    // scheduler step with finish_reason == 2. No-op for unknown ids.
+    void Cancel(uint64_t request_id);
+
+    // Moves (and releases) the stored result of a finished request. Returns
+    // false if no result is stored for the id.
+    bool CollectResult(uint64_t request_id, std::string* text, GenerationStats* stats);
 
     // Synchronous convenience wrapper.
     core::Result<std::string> Generate(const std::string& prompt,
@@ -75,6 +117,9 @@ public:
                                        GenerationStats* stats = nullptr);
 
     std::string Describe() const;
+    EngineModelInfo Info() const;
+    // Tokenizes `text` with the model tokenizer. Returns -1 on failure.
+    int32_t CountTokens(const std::string& text) const;
     int32_t ContextLength() const;
     int32_t VocabSize() const;
 

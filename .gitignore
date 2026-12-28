@@ -1,2 +1,6 @@
 models/
 build*/
+apps/console/node_modules/
+apps/console/dist/
+*.log
+.DS_Store

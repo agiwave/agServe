@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(agServe VERSION 0.1.0 DESCRIPTION "Cross-platform LLM inference engine powered solely by AgCompute" LANGUAGES CXX)
+project(agServe VERSION 0.2.0 DESCRIPTION "Cross-platform LLM inference engine powered solely by AgCompute" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -115,6 +115,7 @@ target_compile_options(agserve_runtime PRIVATE -Wall -Wextra)
 # Applications
 # ---------------------------------------------------------------------------
 add_subdirectory(apps/cli)
+add_subdirectory(apps/server)
 
 # ---------------------------------------------------------------------------
 # Tests

@@ -11,3 +11,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_engine_e2e.cpp")
     set_tests_properties(EngineE2E PROPERTIES
         ENVIRONMENT "AGSERVE_TEST_MODEL=${CMAKE_CURRENT_SOURCE_DIR}/../models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 endif()
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME ServerE2E
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_server.py
+            --server $<TARGET_FILE:agserve-server>
+            --model ${CMAKE_CURRENT_SOURCE_DIR}/../models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+            --console ${CMAKE_BINARY_DIR}/console)
+    set_tests_properties(ServerE2E PROPERTIES TIMEOUT 240)
+endif()

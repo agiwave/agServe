@@ -195,11 +195,91 @@ for (const file of runtimeSources) {
 }
 ok('core', `checked ${coreHeaders.length} core headers and ${runtimeSources.length} runtime files`);
 
+// ---------- 3b. Host service & console structure ----------
+const serverFiles = [
+  'apps/server/CMakeLists.txt',
+  'apps/server/main.cpp',
+  'apps/server/http.cpp',
+  'apps/server/http.h',
+  'apps/server/json.cpp',
+  'apps/server/util.cpp',
+  'apps/server/metrics.cpp',
+  'apps/server/model_manager.cpp',
+  'apps/server/chat_template.cpp',
+  'apps/server/api_common.cpp',
+  'apps/server/api_openai.cpp',
+  'apps/server/api_anthropic.cpp',
+  'apps/server/api_ollama.cpp',
+  'apps/server/api_admin.cpp',
+  'apps/server/static_site.cpp',
+];
+for (const f of serverFiles) {
+  if (!fs.existsSync(path.join(root, f))) fail('server', `missing server file: ${f}`);
+}
+if (!/add_subdirectory\(\s*apps\/server\s*\)/.test(cmake)) {
+  fail('server', 'root CMakeLists.txt must add_subdirectory(apps/server)');
+}
+const serverSources = walk(path.join(root, 'apps', 'server'), (f) => /\.(cpp|h)$/.test(f)).sort();
+for (const file of serverSources) {
+  const text = fs.readFileSync(file, 'utf8');
+  if (/#include\s+["<][^">]*(runtime\/src|\.\.\/src|modules\/|agserve\/modules)/.test(text)) {
+    fail('server', `${rel(file)}: server must only use public runtime/core headers`);
+  }
+  if (/#include\s+["<](ace\.h|ace_runtime\.h)[">]/.test(text)) {
+    fail('server', `${rel(file)}: server must not talk to agCompute directly`);
+  }
+}
+const serverRoutes = ['/v1/chat/completions', '/v1/messages', '/api/generate', '/api/admin/overview', '/metrics'];
+const serverText = serverSources.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+for (const route of serverRoutes) {
+  if (!serverText.includes(route)) fail('server', `server sources never reference required route '${route}'`);
+}
+ok('server', `checked ${serverSources.length} server sources and required compatibility/admin routes`);
+
+const consoleFiles = [
+  'apps/console/package.json',
+  'apps/console/vite.config.js',
+  'apps/console/index.html',
+  'apps/console/src/main.js',
+  'apps/console/src/App.vue',
+  'apps/console/src/api.js',
+  'apps/console/src/style.css',
+  'apps/console/src/views/OverviewView.vue',
+  'apps/console/src/views/ModelsView.vue',
+  'apps/console/src/views/RequestsView.vue',
+  'apps/console/src/views/PlaygroundView.vue',
+  'apps/console/src/views/ApiView.vue',
+  'apps/console/src/views/SystemView.vue',
+];
+for (const f of consoleFiles) {
+  if (!fs.existsSync(path.join(root, f))) fail('console', `missing console file: ${f}`);
+}
+if (fs.existsSync(path.join(root, 'apps/console/package.json'))) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'apps/console/package.json'), 'utf8'));
+  if (!pkg.scripts || !pkg.scripts.build) fail('console', 'apps/console/package.json missing build script');
+  if (!pkg.dependencies || !pkg.dependencies.vue) fail('console', 'apps/console must depend on vue');
+}
+const apiJs = fs.existsSync(path.join(root, 'apps/console/src/api.js'))
+  ? fs.readFileSync(path.join(root, 'apps/console/src/api.js'), 'utf8')
+  : '';
+for (const endpoint of ['/api/admin/overview', '/v1/chat/completions', '/api/admin/models']) {
+  if (!apiJs.includes(endpoint)) fail('console', `console api.js does not use required endpoint '${endpoint}'`);
+}
+const gitignore = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+for (const ignore of ['apps/console/node_modules/', 'apps/console/dist/']) {
+  if (!gitignore.includes(ignore)) fail('console', `.gitignore must ignore ${ignore}`);
+}
+const readmeText = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+for (const needle of ['agserve-server', 'apps/console', '/v1/chat/completions', '/api/admin/overview']) {
+  if (!readmeText.includes(needle)) fail('docs', `README.md does not document '${needle}'`);
+}
+ok('console', 'checked console source structure, API wiring and docs coverage');
+
 // ---------- 4. Build & tests ----------
-function run(check, label, cmd, cmdArgs) {
+function run(check, label, cmd, cmdArgs, cwd = root) {
   try {
     const out = execFileSync(cmd, cmdArgs, {
-      cwd: root,
+      cwd,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: process.env,
@@ -214,6 +294,15 @@ function run(check, label, cmd, cmdArgs) {
 }
 
 if (!skipBuild) {
+  const consoleDir = path.join(root, 'apps', 'console');
+  const hasNodeModules = fs.existsSync(path.join(consoleDir, 'node_modules'));
+  if (hasNodeModules) {
+    run('build', 'console build (vite)', 'npm', ['run', 'build'], consoleDir);
+  } else if (fs.existsSync(path.join(consoleDir, 'dist', 'index.html'))) {
+    ok('build', 'console build skipped (using prebuilt dist; run npm install in apps/console to rebuild)');
+  } else {
+    ok('build', 'console build skipped (apps/console/node_modules missing; server will serve placeholder page)');
+  }
   run('build', 'cmake configure', 'cmake', ['-S', '.', '-B', 'build', '-DCMAKE_BUILD_TYPE=Release']);
   run('build', 'cmake build', 'cmake', ['--build', 'build', '-j', String(Math.max(1, (await import('node:os')).cpus().length))]);
 } else {
