@@ -19,6 +19,14 @@ struct EngineOptions {
     // Qwen4 hot/cold expert placement: hot experts on devices[0] (CUDA), cold on devices[1] (HIP).
     std::string expert_profile;  // optional STRP v1 ranked (layer, expert) file
     int32_t hot_experts = 32;    // hot experts per layer on the main device
+    // Qwen4 per-device VRAM budget in MiB (device index -> budget). A device
+    // with no entry is treated as unlimited. Weights that do not fit stay
+    // host-resident and are staged into the kernel in chunks. Empty/0 disables.
+    std::vector<size_t> vram_budget_mib;
+    // Qwen4: restrict weight loading to the half-open layer range
+    // [layer_begin, layer_begin + layer_count). layer_count < 0 means "all".
+    int32_t layer_begin = 0;
+    int32_t layer_count = -1;
     int32_t context_length = 0;   // 0 => model default
     int32_t max_batch_tokens = 128;
     int32_t max_sequences = 8;
@@ -30,6 +38,9 @@ struct EngineOptions {
 
 struct GenerateRequest {
     std::string prompt;
+    // Optional pre-tokenized prompt. When non-empty it is used verbatim and
+    // `prompt` is ignored (benchmarking / protocol-level callers).
+    std::vector<int32_t> prompt_tokens;
 };
 
 struct GenerationConfig {

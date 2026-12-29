@@ -3,6 +3,7 @@
 // Exposes industry-compatible APIs (OpenAI / Anthropic / Ollama), a management
 // and monitoring API (`/api/admin/*`, `/metrics`), and serves the built Vue
 // console (static site) from the same port.
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,15 @@ void PrintUsage(const char* prog) {
         "  --max-sequences N        Max concurrent sequences (default: 8)\n"
         "  --max-batch-tokens N     Max tokens per scheduler step (default: 128)\n"
         "  --rope-mode N            -1 auto, 0 interleaved, 1 half-split\n"
+        "\n"
+        "Qwen4 placement & VRAM budget:\n"
+        "  --vram-budget SPEC       Per-device budget in MiB: bare number applies to\n"
+        "                           all devices, or comma list of idx:mib overrides.\n"
+        "                           Weights beyond the budget stay host-resident.\n"
+        "  --hot-experts N          Hot experts per layer on the main device (default 32)\n"
+        "  --expert-profile FILE    STRP v1 ranked (layer, expert) list\n"
+        "  --layer-begin N          First layer index to load (tight-budget subsets)\n"
+        "  --layer-count N          Number of layers to load (-1 = all)\n"
         "\n"
         "HTTP service:\n"
         "  --host ADDR              Bind address (default: 127.0.0.1)\n"
@@ -184,6 +194,47 @@ int main(int argc, char** argv) {
             int64_t v = 0;
             if (!ParseInt(need("--rope-mode"), &v)) return 2;
             engine_opts.rope_mode = static_cast<int32_t>(v);
+        } else if (arg == "--vram-budget") {
+            // Bare number (all devices) or comma-separated idx:mib overrides.
+            std::string spec = need("--vram-budget");
+            size_t start = 0;
+            while (start <= spec.size()) {
+                size_t comma = spec.find(',', start);
+                std::string tok = spec.substr(start, comma == std::string::npos
+                                                     ? std::string::npos
+                                                     : comma - start);
+                size_t colon = tok.find(':');
+                if (colon != std::string::npos) {
+                    int idx = std::atoi(tok.substr(0, colon).c_str());
+                    size_t mib = static_cast<size_t>(
+                        std::strtoull(tok.c_str() + colon + 1, nullptr, 10));
+                    if (static_cast<size_t>(idx) + 1 > engine_opts.vram_budget_mib.size()) {
+                        engine_opts.vram_budget_mib.resize(static_cast<size_t>(idx) + 1, 0);
+                    }
+                    engine_opts.vram_budget_mib[static_cast<size_t>(idx)] = mib;
+                } else if (!tok.empty()) {
+                    size_t mib = static_cast<size_t>(std::strtoull(tok.c_str(), nullptr, 10));
+                    engine_opts.vram_budget_mib.assign(8, 0);
+                    std::fill(engine_opts.vram_budget_mib.begin(),
+                              engine_opts.vram_budget_mib.end(), mib);
+                }
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        } else if (arg == "--hot-experts") {
+            int64_t v = 0;
+            if (!ParseInt(need("--hot-experts"), &v)) return 2;
+            engine_opts.hot_experts = static_cast<int32_t>(v);
+        } else if (arg == "--expert-profile") {
+            engine_opts.expert_profile = need("--expert-profile");
+        } else if (arg == "--layer-begin") {
+            int64_t v = 0;
+            if (!ParseInt(need("--layer-begin"), &v)) return 2;
+            engine_opts.layer_begin = static_cast<int32_t>(v);
+        } else if (arg == "--layer-count") {
+            int64_t v = 0;
+            if (!ParseInt(need("--layer-count"), &v)) return 2;
+            engine_opts.layer_count = static_cast<int32_t>(v);
         } else if (arg == "--no-metrics-sampler") {
             run_sampler = false;
         } else if (arg == "--verbose") {

@@ -318,7 +318,25 @@ Status Engine::Impl::Init(const EngineOptions& options) {
         max_seqs = std::max<int32_t>(1, opts.max_sequences);
         int kv_block_size = opts.kv_block_size > 0 ? opts.kv_block_size : 16;
         int kv_blocks = opts.kv_blocks > 0 ? opts.kv_blocks : 256;
-        Status st = LoadQwen4Runtime(opts.model_path, *devices[0], &q4_model, opts.verbose);
+        // Qwen4 placement: "layer" with two devices means hot/cold experts
+        // (main device holds dense weights + hot experts, second holds cold
+        // ones); anything else is single-device. Per-device VRAM budgets keep
+        // oversized weight sets host-resident inside a tight budget.
+        Qwen4Placement place;
+        place.mode = (placement == PlacementMode::kLayerPipeline && devices.size() > 1)
+                         ? Qwen4Placement::Mode::kHotCold
+                         : Qwen4Placement::Mode::kSingle;
+        place.devices = devices;
+        place.hot_experts = opts.hot_experts;
+        place.expert_profile = opts.expert_profile;
+        place.vram_budget_mib = opts.vram_budget_mib;
+        place.layer_begin = opts.layer_begin;
+        place.layer_count = opts.layer_count;
+        if (place.mode == Qwen4Placement::Mode::kHotCold && place.devices.size() < 2) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "Qwen4 hot/cold placement requires two devices");
+        }
+        Status st = LoadQwen4Runtime(opts.model_path, place, &q4_model, opts.verbose);
         if (!st.ok()) return st;
         int n_qsa = 0;
         for (const auto& lw : q4_model->layers) if (lw.is_qsa) ++n_qsa;
@@ -330,7 +348,7 @@ Status Engine::Impl::Init(const EngineOptions& options) {
         if (max_blocks_per_seq <= 0) {
             return Status::Error(StatusCode::kInvalidArgument, "invalid Qwen4 KV geometry");
         }
-        auto exec_res = Qwen4Executor::Create(*q4_model, *devices[0], max_tokens, max_seqs,
+        auto exec_res = Qwen4Executor::Create(*q4_model, place, max_tokens, max_seqs,
                                               max_blocks_per_seq, kv_block_size, *q4_kv);
         if (!exec_res.ok()) return exec_res.status();
         q4_exec = std::move(exec_res.value());
@@ -1005,18 +1023,25 @@ uint64_t Engine::Impl::Submit(const GenerateRequest& req, const GenerationConfig
     state->callback = std::move(cb);
     state->max_new_tokens = std::max<int32_t>(1, cfg.max_new_tokens);
     state->sampler = std::make_unique<Sampler>(static_cast<uint64_t>(cfg.seed) ^ (state->id * 0x9E3779B97F4A7C15ull));
-    auto ids_result = model->tokenizer.Encode(req.prompt);
-    if (!ids_result.ok()) {
-        // Keep the request in the active list so the next Step() emits the
-        // terminal callback (with error finish_reason) instead of dropping it.
-        state->finish_reason = -1;
-        state->finished = true;
-        state->enqueue_time =
-            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        active.push_back(std::move(state));
-        return active.back()->id;
+    std::vector<int32_t> prompt_ids;
+    if (!req.prompt_tokens.empty()) {
+        // Pre-tokenized prompt supplied by the caller (bench / protocol level).
+        prompt_ids = req.prompt_tokens;
+    } else {
+        auto ids_result = model->tokenizer.Encode(req.prompt);
+        if (!ids_result.ok()) {
+            // Keep the request in the active list so the next Step() emits the
+            // terminal callback (with error finish_reason) instead of dropping it.
+            state->finish_reason = -1;
+            state->finished = true;
+            state->enqueue_time =
+                std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            active.push_back(std::move(state));
+            return active.back()->id;
+        }
+        prompt_ids = std::move(ids_result.value());
     }
-    state->prompt = std::move(ids_result.value());
+    state->prompt = std::move(prompt_ids);
     if (state->prompt.empty() && model->tokenizer.bos_id() >= 0) {
         state->prompt.push_back(model->tokenizer.bos_id());
     }
@@ -1127,6 +1152,14 @@ Status Engine::Impl::Step() {
         return true;
     };
 
+    // Fair chunked prefill: split the step's token budget across all sequences
+    // still prefilling so concurrent prompts advance together (even TTFTs)
+    // instead of one prompt monopolising the budget until done.
+    int pref_waiting = 0;
+    for (const auto& up : active) {
+        if (!up->finished && !up->prompt_done) ++pref_waiting;
+    }
+
     for (auto& up : active) {
         SequenceState& seq = *up;
         if (seq.finished) continue;
@@ -1142,7 +1175,8 @@ Status Engine::Impl::Step() {
                 seq.prompt_done = true;
                 continue;
             }
-            int take = std::min(remaining, budget);
+            int share = pref_waiting > 1 ? std::max(1, budget / pref_waiting) : budget;
+            int take = std::min(remaining, std::min(budget, share));
             if (take <= 0) continue;
             int end_pos = seq.kv_len + take;
             if (end_pos > max_positions) take = max_positions - seq.kv_len;
@@ -1179,7 +1213,10 @@ Status Engine::Impl::Step() {
             budget -= take;
             seq.prompt_filled += take;
             seq.kv_len += take;
-            if (seq.prompt_filled == static_cast<int>(seq.prompt.size())) seq.prompt_done = true;
+            if (seq.prompt_filled == static_cast<int>(seq.prompt.size())) {
+                seq.prompt_done = true;
+                if (pref_waiting > 0) --pref_waiting;
+            }
         } else {
             if (budget <= 0) break;
             if (!seq.has_pending_token) continue;
@@ -1357,7 +1394,7 @@ bool Engine::CollectResult(uint64_t request_id, std::string* text, GenerationSta
 core::Result<std::string> Engine::Generate(const std::string& prompt, const GenerationConfig& config,
                                            GenerationStats* stats) {
     std::string output;
-    uint64_t id = Submit(GenerateRequest{prompt}, config, [&](const TokenEvent& ev) {
+    uint64_t id = Submit(GenerateRequest{prompt, {}}, config, [&](const TokenEvent& ev) {
         output += ev.text;
     });
     Status st = RunUntilIdle();
