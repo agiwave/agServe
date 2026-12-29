@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "agserve/core/backend/ace_bridge.h"
+
 namespace agserve::runtime {
 
 namespace {
@@ -123,6 +125,16 @@ Status DeviceBuffer::Upload(const void* data, size_t n) {
     if (!buf_) return Status::Error(StatusCode::kFailedPrecondition, "upload: null buffer");
     if (n > bytes_) return Status::Error(StatusCode::kInvalidArgument, "upload: size overflow");
     if (n == 0) return Status::Ok();
+    // Async mode: enqueue on the device fast stream so the write stays
+    // stream-ordered with respect to previously enqueued kernels (a staging
+    // slot may still be read by an in-flight kernel otherwise).
+    if (modules::AsyncLaunchEnabled() && dev_) {
+        ace_stream_t s = modules::FastStream(dev_->handle);
+        if (s) {
+            ace_error_t aerr = ace_buffer_write_async(buf_, data, n, s);
+            if (aerr == ACE_OK) return Status::Ok();
+        }
+    }
     ace_error_t err = ace_buffer_write(buf_, data, n);
     if (err != ACE_OK) {
         return Status::Error(StatusCode::kBackendError,
@@ -135,6 +147,22 @@ Status DeviceBuffer::Download(void* data, size_t n) const {
     if (!buf_) return Status::Error(StatusCode::kFailedPrecondition, "download: null buffer");
     if (n > bytes_) return Status::Error(StatusCode::kInvalidArgument, "download: size overflow");
     if (n == 0) return Status::Ok();
+    // Async mode: the read is enqueued on the fast stream (so it observes all
+    // previously enqueued kernel writes) and the stream is synced before the
+    // host pointer is considered valid.
+    if (modules::AsyncLaunchEnabled() && dev_) {
+        ace_stream_t s = modules::FastStream(dev_->handle);
+        if (s) {
+            ace_error_t aerr = ace_buffer_read_async(buf_, data, n, s);
+            if (aerr == ACE_OK) {
+                aerr = ace_stream_sync(s);
+                if (aerr == ACE_OK) return Status::Ok();
+                return Status::Error(StatusCode::kBackendError,
+                                     std::string("ace_stream_sync failed: ") +
+                                         ace_error_string(aerr));
+            }
+        }
+    }
     ace_error_t err = ace_buffer_read(buf_, data, n);
     if (err != ACE_OK) {
         return Status::Error(StatusCode::kBackendError,
@@ -145,6 +173,13 @@ Status DeviceBuffer::Download(void* data, size_t n) const {
 
 Status DeviceBuffer::Zero() {
     if (!buf_) return Status::Error(StatusCode::kFailedPrecondition, "zero: null buffer");
+    if (modules::AsyncLaunchEnabled() && dev_) {
+        ace_stream_t s = modules::FastStream(dev_->handle);
+        if (s) {
+            ace_error_t aerr = ace_buffer_memset_async(buf_, 0, 0, bytes_, s);
+            if (aerr == ACE_OK) return Status::Ok();
+        }
+    }
     ace_error_t err = ace_buffer_memset(buf_, 0, 0, bytes_);
     if (err != ACE_OK) {
         return Status::Error(StatusCode::kBackendError,
@@ -159,6 +194,13 @@ Status DeviceBuffer::ZeroRange(size_t offset, size_t n) {
         return Status::Error(StatusCode::kInvalidArgument, "zero: size overflow");
     }
     if (n == 0) return Status::Ok();
+    if (modules::AsyncLaunchEnabled() && dev_) {
+        ace_stream_t s = modules::FastStream(dev_->handle);
+        if (s) {
+            ace_error_t aerr = ace_buffer_memset_async(buf_, offset, 0, n, s);
+            if (aerr == ACE_OK) return Status::Ok();
+        }
+    }
     ace_error_t err = ace_buffer_memset(buf_, offset, 0, n);
     if (err != ACE_OK) {
         return Status::Error(StatusCode::kBackendError,
@@ -175,6 +217,22 @@ Status DeviceBuffer::CopyFrom(DeviceBuffer& src, size_t n) {
         return Status::Error(StatusCode::kInvalidArgument, "copy: size overflow");
     }
     if (n == 0) return Status::Ok();
+    // Async mode:
+    //  - same device: stream-ordered async copy, no host sync needed;
+    //  - cross device: materialize the source stream first, then take the
+    //    blocking copy path (the copy engine is not stream-ordered across
+    //    devices without P2P).
+    if (modules::AsyncLaunchEnabled() && dev_ && src.device()) {
+        if (dev_->handle == src.device()->handle) {
+            ace_stream_t s = modules::FastStream(dev_->handle);
+            if (s) {
+                ace_error_t aerr = ace_buffer_copy_async(buf_, 0, src.buf_, 0, n, s);
+                if (aerr == ACE_OK) return Status::Ok();
+            }
+        } else {
+            modules::SyncFastStream(src.device()->handle);
+        }
+    }
     ace_error_t err = ace_buffer_copy(buf_, src.buf_, n);
     if (err != ACE_OK) {
         return Status::Error(StatusCode::kBackendError,

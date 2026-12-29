@@ -9,7 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "agserve/core/op.h"
@@ -57,6 +59,56 @@ inline std::vector<size_t> ToArgSizes(const int* sizes, int nargs) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Asynchronous launch infrastructure.
+//
+// With async mode enabled (EnableAsyncLaunch), kernel launches are enqueued on
+// a per-device fast stream and return without waiting for completion; kernels
+// on the same device keep stream order automatically. The host must sync
+// explicitly before consuming results (DeviceBuffer does this on
+// download/copy paths). CPU devices expose a synchronous no-op stream handle,
+// so their behaviour is unchanged. Parameter values are snapshotted by the
+// backend at launch time, so caller-side argument storage may be reused
+// immediately after the launch call returns.
+// ---------------------------------------------------------------------------
+namespace detail {
+
+struct LaunchState {
+    std::mutex mtx;
+    std::unordered_map<ace_device_t, ace_stream_t> streams;
+    bool async_enabled = false;
+};
+
+inline LaunchState& LaunchCache() {
+    static LaunchState state;
+    return state;
+}
+
+}  // namespace detail
+
+inline void EnableAsyncLaunch(bool on) { detail::LaunchCache().async_enabled = on; }
+
+inline bool AsyncLaunchEnabled() { return detail::LaunchCache().async_enabled; }
+
+// Per-device fast stream, lazily created and cached. Null on failure.
+inline ace_stream_t FastStream(ace_device_t dev) {
+    if (!dev) return nullptr;
+    auto& c = detail::LaunchCache();
+    std::lock_guard<std::mutex> lk(c.mtx);
+    auto it = c.streams.find(dev);
+    if (it != c.streams.end()) return it->second;
+    ace_stream_t s = nullptr;
+    if (ace_stream_create(dev, &s) != ACE_OK || !s) return nullptr;
+    c.streams.emplace(dev, s);
+    return s;
+}
+
+// Block until all work enqueued on this device's fast stream has completed.
+inline void SyncFastStream(ace_device_t dev) {
+    ace_stream_t s = FastStream(dev);
+    if (s) ace_stream_sync(s);
+}
+
 inline ace_error_t LaunchKernel(ace_device_t dev, ace_kernel_t kernel,
                                 ace_dtype_t dtype, size_t threads, size_t block,
                                 void** args, const int* sizes, int nargs,
@@ -64,6 +116,12 @@ inline ace_error_t LaunchKernel(ace_device_t dev, ace_kernel_t kernel,
     ace_launch_config_t cfg = MakeLaunch1D(threads, block);
     cfg.dtype2 = dtype2;
     std::vector<size_t> sz = ToArgSizes(sizes, nargs);
+    if (detail::LaunchCache().async_enabled) {
+        ace_stream_t s = FastStream(dev);
+        if (s) {
+            return ace_kernel_launch_async(dev, kernel, dtype, &cfg, args, sz.data(), nargs, s);
+        }
+    }
     return ace_kernel_launch(dev, kernel, dtype, &cfg, args, sz.data(), nargs);
 }
 
@@ -83,14 +141,21 @@ inline ace_launch_config_t MakeLaunch3D(size_t gx, size_t gy, size_t gz,
     return cfg;
 }
 
-// Launch on an optional asynchronous stream. With a null stream this is the
-// synchronous default-stream launch; with a stream created by the host it
-// enqueues the kernel without blocking the caller.
+// Launch on an optional asynchronous stream. With a null stream the cached
+// per-device fast stream is used when async mode is enabled (enqueue without
+// blocking); otherwise this is the synchronous default-stream launch. An
+// explicit non-null stream always wins and is used as-is.
 inline ace_error_t LaunchKernelEx(ace_device_t dev, void* stream, ace_kernel_t kernel,
                                   ace_dtype_t dtype, ace_launch_config_t cfg,
                                   void** args, const int* sizes, int nargs) {
     std::vector<size_t> sz = ToArgSizes(sizes, nargs);
     if (!stream) {
+        if (detail::LaunchCache().async_enabled) {
+            ace_stream_t s = FastStream(dev);
+            if (s) {
+                return ace_kernel_launch_async(dev, kernel, dtype, &cfg, args, sz.data(), nargs, s);
+            }
+        }
         return ace_kernel_launch(dev, kernel, dtype, &cfg, args, sz.data(), nargs);
     }
     return ace_kernel_launch_async(dev, kernel, dtype, &cfg, args, sz.data(), nargs,
