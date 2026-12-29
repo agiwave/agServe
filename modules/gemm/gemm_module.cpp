@@ -490,7 +490,12 @@ public:
 
         const int64_t mn = args->m * args->n;
         int64_t split = 1;
-        if (agserve::modules::IsCpuDevice(AceDevice(call.device)) && mn < 4096) {
+        if (mn < 4096) {
+            // Small-batch (decode) GEMMs are latency-bound: each output row's
+            // K-reduction is a long serial chain. Split K across work items so
+            // the reduction parallelizes; on CPU this was already done, and the
+            // same trick helps GPU devices where per-item serial dot products
+            // dominate. The reduce pass folds the partials and adds the bias.
             split = std::min<int64_t>(16, (4096 + mn - 1) / mn);
             if (split < 2) split = 2;
             if (mn * split > args->scratch_elems) split = 1;

@@ -3,10 +3,14 @@
 #include <ace.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
 
+#include "agserve/core/backend/ace_bridge.h"
 #include "agserve/core/module.h"
 #include "agserve/core/registry.h"
 
@@ -27,6 +31,44 @@ float Iq4NlCode(int i) {
     };
     return code[i];
 }
+
+// ---------------------------------------------------------------------------
+// Optional per-phase timing (Q4_EXEC_TIMING=1). Accumulates wall time of the
+// major executor phases across waves and prints one line per wave, so a
+// decode step's cost can be attributed (attention vs MoE vs copies vs head).
+// Note: with async launch enabled, GPU phases measure enqueue time only.
+// ---------------------------------------------------------------------------
+struct PhaseTiming {
+    // Field order matches the print order in RunWave; `wave` comes last so the
+    // long integer does not shift the double offsets.
+    double upload = 0, embed = 0, ple = 0, hcsub_attn = 0, attn_core = 0,
+           inject = 0, hcsub_ffn = 0, moe = 0, moe_router = 0, moe_slice_gpu = 0,
+           moe_slice_cpu = 0, moe_copy = 0, moe_merge = 0, head = 0, total = 0;
+    double moe_slice_gpu_gu = 0, moe_slice_gpu_down = 0;  // hot-slice kind split
+    long wave = 0;
+};
+
+PhaseTiming& Pt() {
+    static PhaseTiming t;
+    return t;
+}
+
+bool TimingOn() {
+    static bool on = [] {
+        const char* e = std::getenv("Q4_EXEC_TIMING");
+        return e && std::atoi(e) == 1;
+    }();
+    return on;
+}
+
+struct PhaseClock {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    double* acc;
+    explicit PhaseClock(double* a) : acc(a) {}
+    ~PhaseClock() {
+        *acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+};
 
 void DequantIq4NlRow(const uint8_t* src, float* dst, int n_heads, int head_dim) {
     int blocks = head_dim / 32;
@@ -209,6 +251,13 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     const Qwen4KvCache& kv) {
     if (place.devices.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 executor requires a device");
+    }
+    // Opt-in asynchronous launch mode (AGSERVE_ASYNC_LAUNCH=1): kernels are
+    // enqueued on per-device fast streams and the host only syncs at
+    // buffer readback/copy points, removing the per-launch round trip that
+    // dominates small-batch decode on GPU devices.
+    if (const char* async_env = std::getenv("AGSERVE_ASYNC_LAUNCH")) {
+        if (std::atoi(async_env) == 1) modules::EnableAsyncLaunch(true);
     }
     auto exec = std::unique_ptr<Qwen4Executor>(new Qwen4Executor(model, place, kv));
     exec->max_tokens_ = max_tokens;
@@ -685,10 +734,15 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
     const Qwen4Config& cfg = model_.cfg;
     const bool hot_cold = place_.mode == Qwen4Placement::Mode::kHotCold;
     const int l = static_cast<int>(&lw - model_.layers.data());
-    Status st = RunGemm(m, cfg.n_experts, cfg.hidden, lw.router, *ws_[0].y, ws_[0].router_logits.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_[0].y, ws_[0].shared_logits.get());
-    if (!st.ok()) return st;
+    PhaseTiming& pt = Pt();
+    const bool timing = TimingOn();
+    {
+        PhaseClock c(&pt.moe_router);
+        Status st = RunGemm(m, cfg.n_experts, cfg.hidden, lw.router, *ws_[0].y, ws_[0].router_logits.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_[0].y, ws_[0].shared_logits.get());
+        if (!st.ok()) return st;
+    }
     core::MixtureOfExpertsArgs args;
     args.x = ws_[0].y->handle();
     args.router_logits = ws_[0].router_logits->handle();
@@ -708,8 +762,10 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
     args.n_experts = cfg.n_experts;
     args.top_k = cfg.top_k;
     args.kind = 0;
-    st = CallOp(0, OpCode::kMixtureOfExperts, &args);
-    if (!st.ok()) return st;
+    {
+        Status st = CallOp(0, OpCode::kMixtureOfExperts, &args);
+        if (!st.ok()) return st;
+    }
 
     // Run each expert slice on its owning device; out-of-range slots write zero
     // so the peer results can be summed directly in the merge kernel.
@@ -717,6 +773,7 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         int dev = sl.device;
         Workspace& wd = ws_[static_cast<size_t>(dev)];
         if (dev != 0) {
+            PhaseClock c(&pt.moe_copy);
             AGSERVE_RETURN_IF_ERROR(wd.y->CopyFrom(*ws_[0].y,
                 static_cast<size_t>(m) * cfg.hidden * sizeof(float)));
             AGSERVE_RETURN_IF_ERROR(wd.moe_idx->CopyFrom(*ws_[0].moe_idx,
@@ -748,30 +805,46 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.up, &up_w));
         args.w_gate_exps = gate_w->handle();
         args.w_up_exps = up_w->handle();
+        // gu (kinds 1/2) and down (kind 3) are timed separately on GPU slices
+        // so the hot slice's gate/up vs down cost split is visible; CPU slices
+        // count toward the combined cpu total.
+        double* gu_acc = (dev != 0) ? &pt.moe_slice_gpu_gu : &pt.moe_slice_cpu;
+        double* down_acc = (dev != 0) ? &pt.moe_slice_gpu_down : &pt.moe_slice_cpu;
         args.kind = 1;
-        st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
-        if (!st.ok()) return st;
+        {
+            PhaseClock c(gu_acc);
+            Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+            if (!st.ok()) return st;
+        }
         args.kind = 2;
-        st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
-        if (!st.ok()) return st;
+        {
+            PhaseClock c(gu_acc);
+            Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+            if (!st.ok()) return st;
+        }
         args.kind = 3;
         args.fmt_down = ToKernelFmt(sl.down.format);
         const DeviceBuffer* down_w = nullptr;
         AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.down, &down_w));
         args.w_down_exps = down_w->handle();
-        st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
-        if (!st.ok()) return st;
+        {
+            PhaseClock c(down_acc);
+            Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+            if (!st.ok()) return st;
+        }
         if (dev != 0) {
+            PhaseClock c(&pt.moe_copy);
             AGSERVE_RETURN_IF_ERROR(ws_[0].ye_other->CopyFrom(*wd.ye,
                 static_cast<size_t>(m) * cfg.top_k * cfg.hidden * sizeof(float)));
         }
     }
 
-    st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_gate_shexp, *ws_[0].y, ws_[0].sh_g.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_up_shexp, *ws_[0].y, ws_[0].sh_u.get());
-    if (!st.ok()) return st;
     {
+        PhaseClock c(&pt.moe_merge);
+        Status st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_gate_shexp, *ws_[0].y, ws_[0].sh_g.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_up_shexp, *ws_[0].y, ws_[0].sh_u.get());
+        if (!st.ok()) return st;
         core::SwiGLUArgs sw;
         sw.gate = ws_[0].sh_g->handle();
         sw.up = ws_[0].sh_u->handle();
@@ -779,18 +852,21 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         sw.n = static_cast<int64_t>(m) * cfg.inter;
         st = CallOp(0, OpCode::kSwiGLU, &sw);
         if (!st.ok()) return st;
-    }
-    st = RunGemm(m, cfg.hidden, cfg.inter, lw.ffn_down_shexp, *ws_[0].sh_a, ws_[0].sh_y.get());
-    if (!st.ok()) return st;
+        st = RunGemm(m, cfg.hidden, cfg.inter, lw.ffn_down_shexp, *ws_[0].sh_a, ws_[0].sh_y.get());
+        if (!st.ok()) return st;
 
-    args.x = ws_[0].y->handle();
-    args.idx = ws_[0].moe_idx->handle();
-    args.gu = ws_[0].gu->handle();
-    args.act = ws_[0].act->handle();
-    args.ye = ws_[0].ye->handle();
-    args.ye_other = hot_cold ? ws_[0].ye_other->handle() : nullptr;
-    args.kind = 4;
-    return CallOp(0, OpCode::kMixtureOfExperts, &args);
+        args.x = ws_[0].y->handle();
+        args.idx = ws_[0].moe_idx->handle();
+        args.gu = ws_[0].gu->handle();
+        args.act = ws_[0].act->handle();
+        args.ye = ws_[0].ye->handle();
+        args.ye_other = hot_cold ? ws_[0].ye_other->handle() : nullptr;
+        args.kind = 4;
+        st = CallOp(0, OpCode::kMixtureOfExperts, &args);
+        if (!st.ok()) return st;
+    }
+    (void)timing;
+    return Status::Ok();
 }
 
 Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
@@ -798,6 +874,16 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                               const std::vector<int32_t>& state_slots,
                               std::vector<Qwen4SlotState>& slots) {
     const Qwen4Config& cfg = model_.cfg;
+    const bool timing = TimingOn();
+    // Accumulate into the shared singleton so RunMoe's sub-phase clocks (which
+    // reference Pt() directly) land in the same record printed at wave end.
+    PhaseTiming& pt = Pt();
+    if (timing) {
+        pt = PhaseTiming{};  // reset per-wave accumulators
+    }
+    PhaseClock total_clock(&pt.total);
+    {
+        PhaseClock c(&pt.upload);
     AGSERVE_RETURN_IF_ERROR(ws_[0].tokens->Upload(tokens.data(), tokens.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].positions->Upload(positions.data(), positions.size() * sizeof(int32_t)));
     std::vector<int32_t> seq_local(static_cast<size_t>(m));
@@ -810,9 +896,13 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_start->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_count->Upload(ones.data(), ones.size() * sizeof(int32_t)));
+    }  // phase: upload
 
+    {
+        PhaseClock c(&pt.embed);
     AGSERVE_RETURN_IF_ERROR(PreparePleEmbeddings(tokens, state_slots, slots));
     AGSERVE_RETURN_IF_ERROR(RunEmbed(m, *ws_[0].tokens, ws_[0].x.get()));
+    }  // phase: embed
     core::HyperConnectionArgs rep;
     rep.m = m;
     rep.d = cfg.hidden;
@@ -828,21 +918,40 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     for (int l = l_begin; l < l_end; ++l) {
         const Q4Layer& lw = model_.layers[static_cast<size_t>(l)];
         if (l == cfg.ple_layer) {
+            PhaseClock c(&pt.ple);
             AGSERVE_RETURN_IF_ERROR(RunPle(m, lw));
         }
-        AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_attn_norm, lw.hc_attn_down,
-                                         lw.hc_attn_inject, lw.hc_attn_up, ws_[0].y.get()));
-        if (lw.is_qsa) {
-            AGSERVE_RETURN_IF_ERROR(RunQsa(qsa_ord_[static_cast<size_t>(l)], m));
-        } else {
-            AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m));
+        {
+            PhaseClock c(&pt.hcsub_attn);
+            AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_attn_norm, lw.hc_attn_down,
+                                             lw.hc_attn_inject, lw.hc_attn_up, ws_[0].y.get()));
         }
-        AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+        {
+            PhaseClock c(&pt.attn_core);
+            if (lw.is_qsa) {
+                AGSERVE_RETURN_IF_ERROR(RunQsa(qsa_ord_[static_cast<size_t>(l)], m));
+            } else {
+                AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m));
+            }
+        }
+        {
+            PhaseClock c(&pt.inject);
+            AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+        }
 
-        AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_ffn_norm, lw.hc_ffn_down,
-                                         lw.hc_ffn_inject, lw.hc_ffn_up, ws_[0].y.get()));
-        AGSERVE_RETURN_IF_ERROR(RunMoe(m, lw));
-        AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+        {
+            PhaseClock c(&pt.hcsub_ffn);
+            AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_ffn_norm, lw.hc_ffn_down,
+                                             lw.hc_ffn_inject, lw.hc_ffn_up, ws_[0].y.get()));
+        }
+        {
+            PhaseClock c(&pt.moe);
+            AGSERVE_RETURN_IF_ERROR(RunMoe(m, lw));
+        }
+        {
+            PhaseClock c(&pt.inject);
+            AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+        }
     }
 
     // A layer-subset run (tight VRAM budget) stops at the loaded range: the
@@ -853,9 +962,31 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     }
 
     // Final output hyper-connection: norm + down + up + mix (no inject).
-    AGSERVE_RETURN_IF_ERROR(RunHcSub(m, model_.output_hc_norm, model_.output_hc_down,
-                                     empty, model_.output_hc_up, ws_[0].y.get()));
-    return RunGemm(m, cfg.vocab, cfg.hidden, model_.output, *ws_[0].y, ws_[0].logits.get());
+    {
+        PhaseClock c(&pt.head);
+        AGSERVE_RETURN_IF_ERROR(RunHcSub(m, model_.output_hc_norm, model_.output_hc_down,
+                                         empty, model_.output_hc_up, ws_[0].y.get()));
+        Status st = RunGemm(m, cfg.vocab, cfg.hidden, model_.output, *ws_[0].y, ws_[0].logits.get());
+        if (!st.ok()) return st;
+    }
+
+    if (timing) {
+        pt.total = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - total_clock.t0).count();
+        const double gpu_slice = pt.moe_slice_gpu_gu + pt.moe_slice_gpu_down;
+        std::fprintf(stderr,
+            "[q4-timing] wave=%ld m=%d total=%.1fms | upload=%.1f embed=%.1f ple=%.1f "
+            "hcsub_attn=%.1f attn=%.1f inject=%.1f hcsub_ffn=%.1f moe=%.1f "
+            "(router=%.1f gpu=%.1f[gu=%.1f down=%.1f] cpu=%.1f copy=%.1f merge=%.1f) "
+            "head=%.1f\n",
+            pt.wave, m, pt.total * 1e3, pt.upload * 1e3, pt.embed * 1e3, pt.ple * 1e3,
+            pt.hcsub_attn * 1e3, pt.attn_core * 1e3, pt.inject * 1e3, pt.hcsub_ffn * 1e3,
+            pt.moe * 1e3, pt.moe_router * 1e3, gpu_slice * 1e3, pt.moe_slice_gpu_gu * 1e3,
+            pt.moe_slice_gpu_down * 1e3, pt.moe_slice_cpu * 1e3,
+            pt.moe_copy * 1e3, pt.moe_merge * 1e3, pt.head * 1e3);
+        ++Pt().wave;
+    }
+    return Status::Ok();
 }
 
 Status Qwen4Executor::ForwardBatch(
