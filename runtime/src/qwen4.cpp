@@ -199,8 +199,9 @@ Status UploadTensorRows(const GgufCollection& coll, const std::string& name,
     return Status::Ok();
 }
 
-// Gather arbitrary expert row blocks from a quantized 2D GGUF tensor into one
-// contiguous device buffer (physical slot i <- expert_ids[i]).
+// Gather arbitrary expert row blocks from a quantized GGUF tensor (2D [K, rows]
+// or 3D [K, inter, n_experts]) into one contiguous device buffer (physical
+// slot i <- expert_ids[i]).
 Status UploadExpertRows(const GgufCollection& coll, const std::string& name,
                         const std::vector<int32_t>& expert_ids, int32_t rows_per_expert,
                         const AceDeviceRef& dev, int dev_idx, Q4Tensor* out,
@@ -218,7 +219,13 @@ Status UploadExpertRows(const GgufCollection& coll, const std::string& name,
     if (!GgmlTypeRowBytes(ref->info->type, ref->info->dims[0], &row_bytes)) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid row bytes: " + name);
     }
-    int64_t total_experts = static_cast<int64_t>(ref->info->dims[1]) / rows_per_expert;
+    // Expert count: total rows below the K dim divided by rows per expert.
+    // The fused tensors are 3D [K, inter, n_experts]; 2D [K, rows] also works.
+    int64_t total_rows = 1;
+    for (size_t di = 1; di < ref->info->dims.size(); ++di) {
+        total_rows *= static_cast<int64_t>(ref->info->dims[di]);
+    }
+    int64_t total_experts = total_rows / rows_per_expert;
     size_t block_bytes = static_cast<size_t>(rows_per_expert) * row_bytes;
     size_t bytes = expert_ids.size() * block_bytes;
     const uint8_t* src = coll.Data(*ref);
