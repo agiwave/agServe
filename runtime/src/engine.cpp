@@ -1408,8 +1408,14 @@ EngineModelInfo Engine::Info() const {
         dev.total_memory = static_cast<uint64_t>(d->props.total_memory);
         info.devices.push_back(std::move(dev));
     }
-    info.kv_blocks = impl_->kv_cache->num_blocks();
-    info.kv_block_size = impl_->kv_cache->block_size();
+    // Qwen4 owns its KV cache (impl_->kv_cache stays null on that path).
+    if (impl_->q4_kv) {
+        info.kv_blocks = impl_->q4_kv->num_blocks();
+        info.kv_block_size = impl_->q4_kv->block_size();
+    } else if (impl_->kv_cache) {
+        info.kv_blocks = impl_->kv_cache->num_blocks();
+        info.kv_block_size = impl_->kv_cache->block_size();
+    }
     info.kv_blocks_used = impl_->kv_blocks_used.load(std::memory_order_relaxed);
     info.max_batch_tokens = impl_->max_tokens;
     info.max_sequences = impl_->max_seqs;

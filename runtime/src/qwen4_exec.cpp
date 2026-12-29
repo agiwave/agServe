@@ -102,13 +102,13 @@ int ToKernelFmt(core::QuantFormat f) {
 
 }  // namespace
 
-Status Qwen4Executor::Alloc(size_t bytes, std::unique_ptr<DeviceBuffer>* out) {
+Status Qwen4Executor::Alloc(int dev, size_t bytes, std::unique_ptr<DeviceBuffer>* out) {
     Status st;
-    *out = DeviceBuffer::Allocate(dev_, bytes, &st);
+    *out = DeviceBuffer::Allocate(Dev(dev), bytes, &st);
     return st;
 }
 
-Status Qwen4Executor::CallOp(OpCode op, const void* args) {
+Status Qwen4Executor::CallOp(int dev, OpCode op, const void* args) {
     auto* reg = &core::ModuleRegistry::Instance();
     ComputeModule* mod = reg->ModuleForOp(op);
     if (!mod) {
@@ -117,44 +117,100 @@ Status Qwen4Executor::CallOp(OpCode op, const void* args) {
     }
     OpCall call;
     call.op = op;
-    call.device = reinterpret_cast<core::DeviceHandle>(dev_.handle);
+    call.device = reinterpret_cast<core::DeviceHandle>(Dev(dev).handle);
     call.args = args;
     return mod->Execute(call);
 }
 
+Status Qwen4Executor::WeightBuffer(int dev, const Q4Tensor& w, const DeviceBuffer** out) {
+    if (w.buf) {
+        *out = w.buf.get();
+        return Status::Ok();
+    }
+    if (!w.host) {
+        return Status::Error(StatusCode::kInternal, "Qwen4 tensor has neither device nor host data");
+    }
+    // Host-resident weight: stage it into the next slot of the owning device's
+    // staging pool. Round-robin keeps simultaneously-needed weights (staged by
+    // consecutive calls) in distinct buffers; each slot grows on demand to the
+    // largest tensor that has used it.
+    Workspace& wsd = ws_[static_cast<size_t>(dev)];
+    const int slot = wsd.weight_stage_idx % Workspace::kWeightStagePool;
+    ++wsd.weight_stage_idx;
+    std::unique_ptr<DeviceBuffer>& stage = wsd.weight_pool[slot];
+    if (!stage || stage->bytes() < w.host_bytes) {
+        Status st;
+        stage = DeviceBuffer::Allocate(Dev(dev), w.host_bytes, &st);
+        if (!stage) return st;
+    }
+    Status st = stage->Upload(w.host, w.host_bytes);
+    if (!st.ok()) return st;
+    *out = stage.get();
+    return Status::Ok();
+}
+
+Status Qwen4Executor::StagedInt32(int dev, const std::vector<int32_t>& values,
+                                  const DeviceBuffer** out) {
+    if (values.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "empty staged int32 list");
+    }
+    const size_t bytes = values.size() * sizeof(int32_t);
+    Workspace& wsd = ws_[static_cast<size_t>(dev)];
+    if (!wsd.int_stage || wsd.int_stage->bytes() < bytes) {
+        Status st;
+        wsd.int_stage = DeviceBuffer::Allocate(Dev(dev), bytes, &st);
+        if (!wsd.int_stage) return st;
+    }
+    Status st = wsd.int_stage->Upload(values.data(), bytes);
+    if (!st.ok()) return st;
+    *out = wsd.int_stage.get();
+    return Status::Ok();
+}
+
 Status Qwen4Executor::RunGemm(int m, int n, int k, const Q4Tensor& w,
                               const DeviceBuffer& x, DeviceBuffer* y) {
+    int dev = w.device;
+    Workspace& wsd = ws_[static_cast<size_t>(dev)];
+    const DeviceBuffer* weight = nullptr;
+    Status ws = WeightBuffer(dev, w, &weight);
+    if (!ws.ok()) return ws;
     core::GemmArgs args;
     args.x = x.handle();
-    args.weight = w.buf->handle();
-    args.bias = ws_.zero_bias->handle();
+    args.weight = weight->handle();
+    args.bias = wsd.zero_bias->handle();
     args.y = y->handle();
-    args.scratch = ws_.scratch->handle();
+    args.scratch = wsd.scratch->handle();
     args.m = m;
     args.n = n;
     args.k = k;
     args.scratch_elems = 16384;
     args.format = w.format;
-    return CallOp(OpCode::kGemm, &args);
+    return CallOp(dev, OpCode::kGemm, &args);
 }
 
 Status Qwen4Executor::RunEmbed(int m, const DeviceBuffer& tokens, DeviceBuffer* out) {
+    const DeviceBuffer* emb = nullptr;
+    Status st = WeightBuffer(0, model_.token_embd, &emb);
+    if (!st.ok()) return st;
     core::EmbeddingArgs args;
     args.token_ids = tokens.handle();
-    args.weight = model_.token_embd.buf->handle();
+    args.weight = emb->handle();
     args.out = out->handle();
     args.n_tokens = m;
     args.vocab = model_.cfg.vocab;
     args.dim = model_.cfg.hidden;
     args.format = model_.token_embd.format;
-    return CallOp(OpCode::kEmbedding, &args);
+    return CallOp(0, OpCode::kEmbedding, &args);
 }
 
 core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
-    const Qwen4Model& model, const AceDeviceRef& dev, int max_tokens,
+    const Qwen4Model& model, const Qwen4Placement& place, int max_tokens,
     int max_seqs, int max_blocks_per_seq, int kv_block_size,
     const Qwen4KvCache& kv) {
-    auto exec = std::unique_ptr<Qwen4Executor>(new Qwen4Executor(model, dev, kv));
+    if (place.devices.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 executor requires a device");
+    }
+    auto exec = std::unique_ptr<Qwen4Executor>(new Qwen4Executor(model, place, kv));
     exec->max_tokens_ = max_tokens;
     exec->max_seqs_ = max_seqs;
     exec->max_blocks_per_seq_ = max_blocks_per_seq;
@@ -182,7 +238,6 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
         }
     }
 
-    Workspace& w = exec->ws_;
     int M = max_tokens;
     int nb = max_seqs;
     int D = cfg.hidden;
@@ -191,8 +246,10 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     int gdn_val = cfg.gdn_hv * cfg.gdn_s;
     int qsa_out_dim = cfg.qsa_heads * cfg.qsa_head_dim;
     int idx_heads_dim = cfg.idx_heads * cfg.idx_dim;
+    exec->ws_.resize(place.devices.size());
+    auto alloc_ws = [&](int dev, Workspace& w) -> Status {
     auto A = [&](size_t bytes, std::unique_ptr<DeviceBuffer>* dst) -> Status {
-        return exec->Alloc(bytes, dst);
+        return exec->Alloc(dev, bytes, dst);
     };
     auto F = [&](size_t elems, std::unique_ptr<DeviceBuffer>* dst) -> Status {
         return A(elems * sizeof(float), dst);
@@ -268,9 +325,23 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     st = w.zero_bias->Zero();
     if (!st.ok()) return st;
     if (!(st = F(static_cast<size_t>(nb) * cfg.vocab, &w.logits)).ok()) return st;
+    if (dev == 0 && place.mode == Qwen4Placement::Mode::kHotCold) {
+        if (!(st = F(static_cast<size_t>(M) * cfg.top_k * D, &w.ye_other)).ok()) return st;
+    }
+    return Status::Ok();
+    };
+    for (size_t d = 0; d < exec->ws_.size(); ++d) {
+        Status st = alloc_ws(static_cast<int>(d), exec->ws_[d]);
+        if (!st.ok()) return st;
+    }
 
-    // Persistent recurrent state: one contiguous buffer per layer, slots
-    // indexed by `slot * stride` to match the compute kernels directly.
+    // Persistent recurrent state: one contiguous buffer per layer on the main
+    // device, slots indexed by `slot * stride` to match the compute kernels.
+    Workspace& w = exec->ws_[0];
+    Status st;
+    auto F = [&](size_t elems, std::unique_ptr<DeviceBuffer>* dst) -> Status {
+        return exec->Alloc(0, elems * sizeof(float), dst);
+    };
     for (size_t l = 0; l < exec->gdn_layers_.size(); ++l) {
         std::unique_ptr<DeviceBuffer> s, h;
         if (!(st = F(static_cast<size_t>(nb) * exec->gdn_state_stride_, &s)).ok()) return st;
@@ -291,16 +362,26 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     return std::unique_ptr<Qwen4Executor>(std::move(exec));
 }
 
+core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
+    const Qwen4Model& model, const AceDeviceRef& dev, int max_tokens,
+    int max_seqs, int max_blocks_per_seq, int kv_block_size,
+    const Qwen4KvCache& kv) {
+    Qwen4Placement place;
+    place.devices.push_back(&dev);
+    return Create(model, place, max_tokens, max_seqs, max_blocks_per_seq, kv_block_size, kv);
+}
+
 void Qwen4Executor::ResetSlot(int slot) {
     if (slot < 0 || slot >= max_seqs_) return;
     auto zero_elems = [](DeviceBuffer& b, int64_t stride, int slot_index) {
         const size_t bytes = static_cast<size_t>(stride) * sizeof(float);
         (void)b.ZeroRange(static_cast<size_t>(slot_index) * bytes, bytes);
     };
-    for (auto& b : ws_.gdn_state) if (b) zero_elems(*b, gdn_state_stride_, slot);
-    for (auto& b : ws_.gdn_hist) if (b) zero_elems(*b, gdn_hist_stride_, slot);
-    for (auto& b : ws_.idx_state) if (b) zero_elems(*b, idx_state_stride_, slot);
-    if (ws_.ple_hist) zero_elems(*ws_.ple_hist, ple_hist_stride_, slot);
+    Workspace& w = ws_[0];
+    for (auto& b : w.gdn_state) if (b) zero_elems(*b, gdn_state_stride_, slot);
+    for (auto& b : w.gdn_hist) if (b) zero_elems(*b, gdn_hist_stride_, slot);
+    for (auto& b : w.idx_state) if (b) zero_elems(*b, idx_state_stride_, slot);
+    if (w.ple_hist) zero_elems(*w.ple_hist, ple_hist_stride_, slot);
 }
 
 Status Qwen4Executor::PreparePleEmbeddings(const std::vector<int32_t>& tokens,
@@ -334,31 +415,39 @@ Status Qwen4Executor::PreparePleEmbeddings(const std::vector<int32_t>& tokens,
         ctx[0] = ctx[1];
         ctx[1] = one[0];
     }
-    return ws_.ple_emb->Upload(emb.data(), emb.size() * sizeof(float));
+    return ws_[0].ple_emb->Upload(emb.data(), emb.size() * sizeof(float));
 }
 
 Status Qwen4Executor::RunPle(int m, const Q4Layer& lw) {
     const Qwen4Config& cfg = model_.cfg;
-    Status st = RunGemm(m, cfg.hc_dim, cfg.ple_dim, lw.ple_key, *ws_.ple_emb, ws_.ple_key.get());
+    Status st = RunGemm(m, cfg.hc_dim, cfg.ple_dim, lw.ple_key, *ws_[0].ple_emb, ws_[0].ple_key.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.hidden, cfg.ple_dim, lw.ple_value, *ws_.ple_emb, ws_.ple_val.get());
+    st = RunGemm(m, cfg.hidden, cfg.ple_dim, lw.ple_value, *ws_[0].ple_emb, ws_[0].ple_val.get());
     if (!st.ok()) return st;
     core::PerLayerEmbeddingArgs args;
-    args.ple_key = ws_.ple_key->handle();
-    args.h = ws_.h->handle();
-    args.ple_val = ws_.ple_val->handle();
-    args.norm_key = lw.ple_norm_key.buf->handle();
-    args.norm_query = lw.ple_norm_query.buf->handle();
-    args.norm_conv = lw.ple_norm_conv.buf->handle();
-    args.gv = ws_.ple_gv->handle();
-    args.gvn = ws_.ple_gvn->handle();
-    args.conv_w = lw.ple_conv1d.buf->handle();
-    args.hist = ws_.ple_hist->handle();
-    args.token_state_slot = ws_.token_state_slot->handle();
-    args.token_local = ws_.token_local->handle();
-    args.seq_state_slot = ws_.seq_state_slot->handle();
-    args.seq_tok_start = ws_.seq_tok_start->handle();
-    args.seq_tok_count = ws_.seq_tok_count->handle();
+    args.ple_key = ws_[0].ple_key->handle();
+    args.h = ws_[0].h->handle();
+    args.ple_val = ws_[0].ple_val->handle();
+    const DeviceBuffer* ple_nk = nullptr;
+    const DeviceBuffer* ple_nq = nullptr;
+    const DeviceBuffer* ple_nc = nullptr;
+    const DeviceBuffer* ple_conv = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_norm_key, &ple_nk));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_norm_query, &ple_nq));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_norm_conv, &ple_nc));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_conv1d, &ple_conv));
+    args.norm_key = ple_nk->handle();
+    args.norm_query = ple_nq->handle();
+    args.norm_conv = ple_nc->handle();
+    args.gv = ws_[0].ple_gv->handle();
+    args.gvn = ws_[0].ple_gvn->handle();
+    args.conv_w = ple_conv->handle();
+    args.hist = ws_[0].ple_hist->handle();
+    args.token_state_slot = ws_[0].token_state_slot->handle();
+    args.token_local = ws_[0].token_local->handle();
+    args.seq_state_slot = ws_[0].seq_state_slot->handle();
+    args.seq_tok_start = ws_[0].seq_tok_start->handle();
+    args.seq_tok_count = ws_[0].seq_tok_count->handle();
     args.m = m;
     args.d = cfg.hidden;
     args.hc = cfg.hc;
@@ -366,13 +455,13 @@ Status Qwen4Executor::RunPle(int m, const Q4Layer& lw) {
     args.n_batch_seqs = m;
     args.eps = cfg.eps;
     args.kind = 0;
-    st = CallOp(OpCode::kPerLayerEmbedding, &args);
+    st = CallOp(0, OpCode::kPerLayerEmbedding, &args);
     if (!st.ok()) return st;
     args.kind = 1;
-    st = CallOp(OpCode::kPerLayerEmbedding, &args);
+    st = CallOp(0, OpCode::kPerLayerEmbedding, &args);
     if (!st.ok()) return st;
     args.kind = 2;
-    return CallOp(OpCode::kPerLayerEmbedding, &args);
+    return CallOp(0, OpCode::kPerLayerEmbedding, &args);
 }
 
 Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down,
@@ -385,30 +474,37 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     args.hc = cfg.hc;
     args.rank = cfg.hc_rank;
     args.eps = cfg.eps;
-    args.a = ws_.h->handle();
-    args.b = norm.buf->handle();
-    args.out = ws_.hn->handle();
+    args.a = ws_[0].h->handle();
+    const DeviceBuffer* norm_b = nullptr;
+    Status nst = WeightBuffer(0, norm, &norm_b);
+    if (!nst.ok()) return nst;
+    args.b = norm_b->handle();
+    args.out = ws_[0].hn->handle();
     args.kind = 1;
-    Status st = CallOp(OpCode::kHyperConnection, &args);
+    Status st = CallOp(0, OpCode::kHyperConnection, &args);
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.hc_rank, cfg.hc_dim, down, *ws_.hn, ws_.t.get());
+    st = RunGemm(m, cfg.hc_rank, cfg.hc_dim, down, *ws_[0].hn, ws_[0].t.get());
     if (!st.ok()) return st;
-    if (inject.buf) {
-        st = RunGemm(m, cfg.hc, cfg.hc_dim, inject, *ws_.hn, ws_.raw.get());
+    // Run the inject projection whenever an inject tensor exists. Under a VRAM
+    // budget the inject weight may be host-resident (buf == null, host != null),
+    // so gate on host data too; RunGemm stages it via WeightBuffer. The final
+    // output HC passes an empty tensor (both null) and correctly skips this.
+    if (inject.buf || inject.host) {
+        st = RunGemm(m, cfg.hc, cfg.hc_dim, inject, *ws_[0].hn, ws_[0].raw.get());
         if (!st.ok()) return st;
     }
     args.kind = 2;
     args.a = nullptr;
-    args.out = ws_.t->handle();
-    st = CallOp(OpCode::kHyperConnection, &args);
+    args.out = ws_[0].t->handle();
+    st = CallOp(0, OpCode::kHyperConnection, &args);
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.hc_dim, cfg.hc_rank, up, *ws_.t, ws_.u.get());
+    st = RunGemm(m, cfg.hc_dim, cfg.hc_rank, up, *ws_[0].t, ws_[0].u.get());
     if (!st.ok()) return st;
     args.kind = 3;
-    args.a = ws_.u->handle();
-    args.b = ws_.hn->handle();
+    args.a = ws_[0].u->handle();
+    args.b = ws_[0].hn->handle();
     args.out = x_out->handle();
-    st = CallOp(OpCode::kHyperConnection, &args);
+    st = CallOp(0, OpCode::kHyperConnection, &args);
     return st;
 }
 
@@ -420,9 +516,9 @@ Status Qwen4Executor::RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y)
     args.eps = model_.cfg.eps;
     args.a = h->handle();
     args.b = y.handle();
-    args.c = ws_.raw->handle();
+    args.c = ws_[0].raw->handle();
     args.kind = 4;
-    return CallOp(OpCode::kHyperConnection, &args);
+    return CallOp(0, OpCode::kHyperConnection, &args);
 }
 
 Status Qwen4Executor::RunGdn(int gdn_ord, int m) {
@@ -432,11 +528,11 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m) {
     int hv = cfg.gdn_hv;
     int hk = cfg.gdn_hk;
     int S = cfg.gdn_s;
-    Status st = RunGemm(m, C, cfg.hidden, lw.attn_qkv, *ws_.y, ws_.qkv.get());
+    Status st = RunGemm(m, C, cfg.hidden, lw.attn_qkv, *ws_[0].y, ws_[0].qkv.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, hv * S, cfg.hidden, lw.attn_gate, *ws_.y, ws_.z.get());
+    st = RunGemm(m, hv * S, cfg.hidden, lw.attn_gate, *ws_[0].y, ws_[0].z.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, 2 * hv, cfg.hidden, lw.ssm_beta_alpha, *ws_.y, ws_.ba.get());
+    st = RunGemm(m, 2 * hv, cfg.hidden, lw.ssm_beta_alpha, *ws_[0].y, ws_[0].ba.get());
     if (!st.ok()) return st;
 
     core::GatedDeltaNetArgs args;
@@ -450,45 +546,53 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m) {
     args.state_stride = gdn_state_stride_;
     args.n_batch_seqs = m;
     args.eps = cfg.eps;
-    args.qkv = ws_.qkv->handle();
-    args.h = ws_.gdn_h->handle();
-    args.z = ws_.z->handle();
-    args.oc = ws_.oc->handle();
-    args.y = ws_.y->handle();
-    args.conv_w = lw.ssm_conv1d.buf->handle();
-    args.hist = ws_.gdn_hist[static_cast<size_t>(gdn_ord)]->handle();
-    args.state = ws_.gdn_state[static_cast<size_t>(gdn_ord)]->handle();
-    args.ba = ws_.ba->handle();
-    args.dt_bias = lw.ssm_dt_bias.buf->handle();
-    args.ssm_a = lw.ssm_a.buf->handle();
-    args.gate = ws_.gate->handle();
-    args.beta = ws_.beta->handle();
-    args.norm = lw.ssm_norm.buf->handle();
-    args.token_state_slot = ws_.token_state_slot->handle();
-    args.token_local = ws_.token_local->handle();
-    args.seq_state_slot = ws_.seq_state_slot->handle();
-    args.seq_tok_start = ws_.seq_tok_start->handle();
-    args.seq_tok_count = ws_.seq_tok_count->handle();
+    args.qkv = ws_[0].qkv->handle();
+    args.h = ws_[0].gdn_h->handle();
+    args.z = ws_[0].z->handle();
+    args.oc = ws_[0].oc->handle();
+    args.y = ws_[0].y->handle();
+    const DeviceBuffer* conv_w = nullptr;
+    const DeviceBuffer* dt_bias = nullptr;
+    const DeviceBuffer* ssm_a = nullptr;
+    const DeviceBuffer* ssm_norm = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ssm_conv1d, &conv_w));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ssm_dt_bias, &dt_bias));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ssm_a, &ssm_a));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ssm_norm, &ssm_norm));
+    args.conv_w = conv_w->handle();
+    args.hist = ws_[0].gdn_hist[static_cast<size_t>(gdn_ord)]->handle();
+    args.state = ws_[0].gdn_state[static_cast<size_t>(gdn_ord)]->handle();
+    args.ba = ws_[0].ba->handle();
+    args.dt_bias = dt_bias->handle();
+    args.ssm_a = ssm_a->handle();
+    args.gate = ws_[0].gate->handle();
+    args.beta = ws_[0].beta->handle();
+    args.norm = ssm_norm->handle();
+    args.token_state_slot = ws_[0].token_state_slot->handle();
+    args.token_local = ws_[0].token_local->handle();
+    args.seq_state_slot = ws_[0].seq_state_slot->handle();
+    args.seq_tok_start = ws_[0].seq_tok_start->handle();
+    args.seq_tok_count = ws_[0].seq_tok_count->handle();
 
     args.kind = 0;  // conv + silu
-    st = CallOp(OpCode::kGatedDeltaNet, &args);
+    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
     if (!st.ok()) return st;
     args.kind = 1;  // l2 over q/k heads
-    st = CallOp(OpCode::kGatedDeltaNet, &args);
+    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
     if (!st.ok()) return st;
     args.kind = 2;  // hist_upd
-    st = CallOp(OpCode::kGatedDeltaNet, &args);
+    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
     if (!st.ok()) return st;
     args.kind = 3;  // gates
-    st = CallOp(OpCode::kGatedDeltaNet, &args);
+    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
     if (!st.ok()) return st;
     args.kind = 4;  // state_step
-    st = CallOp(OpCode::kGatedDeltaNet, &args);
+    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
     if (!st.ok()) return st;
-    args.kind = 5;  // out_norm -> ws_.y
-    st = CallOp(OpCode::kGatedDeltaNet, &args);
+    args.kind = 5;  // out_norm -> ws_[0].y
+    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
     if (!st.ok()) return st;
-    return RunGemm(m, cfg.hidden, hv * S, lw.ssm_out, *ws_.y, ws_.mixer_out.get());
+    return RunGemm(m, cfg.hidden, hv * S, lw.ssm_out, *ws_[0].y, ws_[0].mixer_out.get());
 }
 
 Status Qwen4Executor::RunQsa(int qsa_ord, int m) {
@@ -496,15 +600,15 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m) {
     const Q4Layer& lw = model_.layers[static_cast<size_t>(qsa_layers_[static_cast<size_t>(qsa_ord)])];
     int qsa_out_dim = cfg.qsa_heads * cfg.qsa_head_dim;
     int kv_dim = cfg.qsa_kv_heads * cfg.qsa_head_dim;
-    Status st = RunGemm(m, qsa_out_dim * 2, cfg.hidden, lw.attn_q, *ws_.y, ws_.q_full.get());
+    Status st = RunGemm(m, qsa_out_dim * 2, cfg.hidden, lw.attn_q, *ws_[0].y, ws_[0].q_full.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_k, *ws_.y, ws_.k_raw.get());
+    st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_k, *ws_[0].y, ws_[0].k_raw.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_v, *ws_.y, ws_.v_raw.get());
+    st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_v, *ws_[0].y, ws_[0].v_raw.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.idx_heads * cfg.idx_dim, cfg.hidden, lw.idx_q_proj, *ws_.y, ws_.idx_q_raw.get());
+    st = RunGemm(m, cfg.idx_heads * cfg.idx_dim, cfg.hidden, lw.idx_q_proj, *ws_[0].y, ws_[0].idx_q_raw.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.idx_dim, cfg.hidden, lw.idx_k_proj, *ws_.y, ws_.idx_k_raw.get());
+    st = RunGemm(m, cfg.idx_dim, cfg.hidden, lw.idx_k_proj, *ws_[0].y, ws_[0].idx_k_raw.get());
     if (!st.ok()) return st;
 
     core::SparseAttentionArgs a;
@@ -527,110 +631,166 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m) {
     a.pooled_offset = pooled_offset_;
     a.pooled_stride = pooled_stride_;
     a.eps = cfg.eps;
-    a.q_full = ws_.q_full->handle();
-    a.k_raw = ws_.k_raw->handle();
-    a.v_raw = ws_.v_raw->handle();
-    a.q_norm = lw.attn_q_norm.buf->handle();
-    a.k_norm = lw.attn_k_norm.buf->handle();
-    a.q = ws_.q->handle();
-    a.k = ws_.k->handle();
-    a.idx_q_raw = ws_.idx_q_raw->handle();
-    a.idx_k_raw = ws_.idx_k_raw->handle();
-    a.idx_q_norm = lw.idx_q_norm.buf->handle();
-    a.idx_k_norm = lw.idx_k_norm.buf->handle();
-    a.idx_q = ws_.idx_q->handle();
+    a.q_full = ws_[0].q_full->handle();
+    a.k_raw = ws_[0].k_raw->handle();
+    a.v_raw = ws_[0].v_raw->handle();
+    const DeviceBuffer* q_norm = nullptr;
+    const DeviceBuffer* k_norm = nullptr;
+    const DeviceBuffer* iq_norm = nullptr;
+    const DeviceBuffer* ik_norm = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_q_norm, &q_norm));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_k_norm, &k_norm));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.idx_q_norm, &iq_norm));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.idx_k_norm, &ik_norm));
+    a.q_norm = q_norm->handle();
+    a.k_norm = k_norm->handle();
+    a.q = ws_[0].q->handle();
+    a.k = ws_[0].k->handle();
+    a.idx_q_raw = ws_[0].idx_q_raw->handle();
+    a.idx_k_raw = ws_[0].idx_k_raw->handle();
+    a.idx_q_norm = iq_norm->handle();
+    a.idx_k_norm = ik_norm->handle();
+    a.idx_q = ws_[0].idx_q->handle();
     a.cos_table = model_.rope_cos->handle();
     a.sin_table = model_.rope_sin->handle();
-    a.idx_mean = ws_.idx_mean->handle();
+    a.idx_mean = ws_[0].idx_mean->handle();
     const auto& layers = kv_.Layers();
     a.k_cache = layers[static_cast<size_t>(qsa_ord) * 2]->handle();
     a.v_cache = layers[static_cast<size_t>(qsa_ord) * 2 + 1]->handle();
-    a.block_table = ws_.block_table->handle();
-    a.positions = ws_.positions->handle();
-    a.seq_ids = ws_.seq_ids->handle();
-    a.token_state_slot = ws_.token_state_slot->handle();
-    a.token_local = ws_.token_local->handle();
-    a.seq_state_slot = ws_.seq_state_slot->handle();
-    a.seq_tok_start = ws_.seq_tok_start->handle();
-    a.seq_tok_count = ws_.seq_tok_count->handle();
-    a.idx_state = ws_.idx_state[static_cast<size_t>(qsa_ord)]->handle();
-    a.idx_scores = ws_.idx_scores->handle();
-    a.attn_w = ws_.attn_w->handle();
-    a.ids = ws_.ids->handle();
-    a.n_ids = ws_.n_ids->handle();
-    a.out = ws_.qsa_out->handle();
+    a.block_table = ws_[0].block_table->handle();
+    a.positions = ws_[0].positions->handle();
+    a.seq_ids = ws_[0].seq_ids->handle();
+    a.token_state_slot = ws_[0].token_state_slot->handle();
+    a.token_local = ws_[0].token_local->handle();
+    a.seq_state_slot = ws_[0].seq_state_slot->handle();
+    a.seq_tok_start = ws_[0].seq_tok_start->handle();
+    a.seq_tok_count = ws_[0].seq_tok_count->handle();
+    a.idx_state = ws_[0].idx_state[static_cast<size_t>(qsa_ord)]->handle();
+    a.idx_scores = ws_[0].idx_scores->handle();
+    a.attn_w = ws_[0].attn_w->handle();
+    a.ids = ws_[0].ids->handle();
+    a.n_ids = ws_[0].n_ids->handle();
+    a.out = ws_[0].qsa_out->handle();
 
     static const int kOrder[] = {0, 2, 1, 3, 4, 5, 6, 7, 8};
     for (int kind : kOrder) {
         a.kind = kind;
-        st = CallOp(OpCode::kSparseAttention, &a);
+        st = CallOp(0, OpCode::kSparseAttention, &a);
         if (!st.ok()) return st;
     }
-    return RunGemm(m, cfg.hidden, qsa_out_dim, lw.attn_output, *ws_.qsa_out, ws_.mixer_out.get());
+    return RunGemm(m, cfg.hidden, qsa_out_dim, lw.attn_output, *ws_[0].qsa_out, ws_[0].mixer_out.get());
 }
 
 Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
     const Qwen4Config& cfg = model_.cfg;
-    Status st = RunGemm(m, cfg.n_experts, cfg.hidden, lw.router, *ws_.y, ws_.router_logits.get());
+    const bool hot_cold = place_.mode == Qwen4Placement::Mode::kHotCold;
+    const int l = static_cast<int>(&lw - model_.layers.data());
+    Status st = RunGemm(m, cfg.n_experts, cfg.hidden, lw.router, *ws_[0].y, ws_[0].router_logits.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_.y, ws_.shared_logits.get());
+    st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_[0].y, ws_[0].shared_logits.get());
     if (!st.ok()) return st;
     core::MixtureOfExpertsArgs args;
-    args.x = ws_.y->handle();
-    args.router_logits = ws_.router_logits->handle();
-    args.shared_logits = ws_.shared_logits->handle();
-    args.idx = ws_.moe_idx->handle();
-    args.weights = ws_.moe_w->handle();
-    args.sg = ws_.sg->handle();
-    args.gu = ws_.gu->handle();
-    args.act = ws_.act->handle();
-    args.ye = ws_.ye->handle();
-    args.shared_y = ws_.sh_y->handle();
-    args.y = ws_.mixer_out->handle();
+    args.x = ws_[0].y->handle();
+    args.router_logits = ws_[0].router_logits->handle();
+    args.shared_logits = ws_[0].shared_logits->handle();
+    args.idx = ws_[0].moe_idx->handle();
+    args.weights = ws_[0].moe_w->handle();
+    args.sg = ws_[0].sg->handle();
+    args.gu = ws_[0].gu->handle();
+    args.act = ws_[0].act->handle();
+    args.ye = ws_[0].ye->handle();
+    args.shared_y = ws_[0].sh_y->handle();
+    args.y = ws_[0].mixer_out->handle();
+    args.perm = hot_cold ? model_.expert_perm[static_cast<size_t>(l)]->handle() : nullptr;
     args.m = m;
     args.d = cfg.hidden;
     args.inter = cfg.inter;
     args.n_experts = cfg.n_experts;
     args.top_k = cfg.top_k;
     args.kind = 0;
-    st = CallOp(OpCode::kMixtureOfExperts, &args);
+    st = CallOp(0, OpCode::kMixtureOfExperts, &args);
     if (!st.ok()) return st;
 
-    args.kind = 1;
-    args.fmt_gu = ToKernelFmt(lw.ffn_gate_exps.format);
-    args.w_gate_exps = lw.ffn_gate_exps.buf->handle();
-    args.w_up_exps = lw.ffn_up_exps.buf->handle();
-    st = CallOp(OpCode::kMixtureOfExperts, &args);
-    if (!st.ok()) return st;
+    // Run each expert slice on its owning device; out-of-range slots write zero
+    // so the peer results can be summed directly in the merge kernel.
+    for (const Q4ExpertSlice& sl : lw.expert_slices) {
+        int dev = sl.device;
+        Workspace& wd = ws_[static_cast<size_t>(dev)];
+        if (dev != 0) {
+            AGSERVE_RETURN_IF_ERROR(wd.y->CopyFrom(*ws_[0].y,
+                static_cast<size_t>(m) * cfg.hidden * sizeof(float)));
+            AGSERVE_RETURN_IF_ERROR(wd.moe_idx->CopyFrom(*ws_[0].moe_idx,
+                static_cast<size_t>(m) * cfg.top_k * sizeof(int32_t)));
+        }
+        args.x = wd.y->handle();
+        args.idx = wd.moe_idx->handle();
+        args.gu = wd.gu->handle();
+        args.act = wd.act->handle();
+        args.ye = wd.ye->handle();
+        args.expert_begin = sl.expert_begin;
+        args.expert_end = sl.expert_end;
+        args.expert_shift = sl.expert_shift;
+        // Host-resident or partially-resident slices restrict the router output
+        // to the expert ids actually available on this device.
+        if (!sl.slots.empty()) {
+            const DeviceBuffer* slots = nullptr;
+            AGSERVE_RETURN_IF_ERROR(StagedInt32(dev, sl.slots, &slots));
+            args.expert_slots = slots->handle();
+            args.expert_count = static_cast<int32_t>(sl.slots.size());
+        } else {
+            args.expert_slots = nullptr;
+            args.expert_count = 0;
+        }
+        args.fmt_gu = ToKernelFmt(sl.gate.format);
+        const DeviceBuffer* gate_w = nullptr;
+        const DeviceBuffer* up_w = nullptr;
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.gate, &gate_w));
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.up, &up_w));
+        args.w_gate_exps = gate_w->handle();
+        args.w_up_exps = up_w->handle();
+        args.kind = 1;
+        st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+        if (!st.ok()) return st;
+        args.kind = 2;
+        st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+        if (!st.ok()) return st;
+        args.kind = 3;
+        args.fmt_down = ToKernelFmt(sl.down.format);
+        const DeviceBuffer* down_w = nullptr;
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.down, &down_w));
+        args.w_down_exps = down_w->handle();
+        st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+        if (!st.ok()) return st;
+        if (dev != 0) {
+            AGSERVE_RETURN_IF_ERROR(ws_[0].ye_other->CopyFrom(*wd.ye,
+                static_cast<size_t>(m) * cfg.top_k * cfg.hidden * sizeof(float)));
+        }
+    }
 
-    args.kind = 2;
-    st = CallOp(OpCode::kMixtureOfExperts, &args);
+    st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_gate_shexp, *ws_[0].y, ws_[0].sh_g.get());
     if (!st.ok()) return st;
-
-    st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_gate_shexp, *ws_.y, ws_.sh_g.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_up_shexp, *ws_.y, ws_.sh_u.get());
+    st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_up_shexp, *ws_[0].y, ws_[0].sh_u.get());
     if (!st.ok()) return st;
     {
         core::SwiGLUArgs sw;
-        sw.gate = ws_.sh_g->handle();
-        sw.up = ws_.sh_u->handle();
-        sw.out = ws_.sh_a->handle();
+        sw.gate = ws_[0].sh_g->handle();
+        sw.up = ws_[0].sh_u->handle();
+        sw.out = ws_[0].sh_a->handle();
         sw.n = static_cast<int64_t>(m) * cfg.inter;
-        st = CallOp(OpCode::kSwiGLU, &sw);
+        st = CallOp(0, OpCode::kSwiGLU, &sw);
         if (!st.ok()) return st;
     }
-    st = RunGemm(m, cfg.hidden, cfg.inter, lw.ffn_down_shexp, *ws_.sh_a, ws_.sh_y.get());
+    st = RunGemm(m, cfg.hidden, cfg.inter, lw.ffn_down_shexp, *ws_[0].sh_a, ws_[0].sh_y.get());
     if (!st.ok()) return st;
 
-    args.kind = 3;
-    args.fmt_down = ToKernelFmt(lw.ffn_down_exps.format);
-    args.w_down_exps = lw.ffn_down_exps.buf->handle();
-    st = CallOp(OpCode::kMixtureOfExperts, &args);
-    if (!st.ok()) return st;
-
+    args.x = ws_[0].y->handle();
+    args.idx = ws_[0].moe_idx->handle();
+    args.gu = ws_[0].gu->handle();
+    args.act = ws_[0].act->handle();
+    args.ye = ws_[0].ye->handle();
+    args.ye_other = hot_cold ? ws_[0].ye_other->handle() : nullptr;
     args.kind = 4;
-    return CallOp(OpCode::kMixtureOfExperts, &args);
+    return CallOp(0, OpCode::kMixtureOfExperts, &args);
 }
 
 Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
@@ -638,55 +798,64 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                               const std::vector<int32_t>& state_slots,
                               std::vector<Qwen4SlotState>& slots) {
     const Qwen4Config& cfg = model_.cfg;
-    AGSERVE_RETURN_IF_ERROR(ws_.tokens->Upload(tokens.data(), tokens.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_.positions->Upload(positions.data(), positions.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].tokens->Upload(tokens.data(), tokens.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].positions->Upload(positions.data(), positions.size() * sizeof(int32_t)));
     std::vector<int32_t> seq_local(static_cast<size_t>(m));
     std::vector<int32_t> tok_local(static_cast<size_t>(m), 0);
     std::vector<int32_t> ones(static_cast<size_t>(m), 1);
     for (int i = 0; i < m; ++i) seq_local[static_cast<size_t>(i)] = i;
-    AGSERVE_RETURN_IF_ERROR(ws_.seq_ids->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_.token_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_.token_local->Upload(tok_local.data(), tok_local.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_.seq_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_.seq_tok_start->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_.seq_tok_count->Upload(ones.data(), ones.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_ids->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].token_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].token_local->Upload(tok_local.data(), tok_local.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_start->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_count->Upload(ones.data(), ones.size() * sizeof(int32_t)));
 
     AGSERVE_RETURN_IF_ERROR(PreparePleEmbeddings(tokens, state_slots, slots));
-    AGSERVE_RETURN_IF_ERROR(RunEmbed(m, *ws_.tokens, ws_.x.get()));
+    AGSERVE_RETURN_IF_ERROR(RunEmbed(m, *ws_[0].tokens, ws_[0].x.get()));
     core::HyperConnectionArgs rep;
     rep.m = m;
     rep.d = cfg.hidden;
     rep.hc = cfg.hc;
-    rep.a = ws_.x->handle();
-    rep.out = ws_.h->handle();
+    rep.a = ws_[0].x->handle();
+    rep.out = ws_[0].h->handle();
     rep.kind = 0;
-    AGSERVE_RETURN_IF_ERROR(CallOp(OpCode::kHyperConnection, &rep));
+    AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kHyperConnection, &rep));
 
     Q4Tensor empty;
-    for (int l = 0; l < cfg.n_layers; ++l) {
+    const int l_begin = model_.layer_begin;
+    const int l_end = model_.layer_end > l_begin ? model_.layer_end : cfg.n_layers;
+    for (int l = l_begin; l < l_end; ++l) {
         const Q4Layer& lw = model_.layers[static_cast<size_t>(l)];
         if (l == cfg.ple_layer) {
             AGSERVE_RETURN_IF_ERROR(RunPle(m, lw));
         }
         AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_attn_norm, lw.hc_attn_down,
-                                         lw.hc_attn_inject, lw.hc_attn_up, ws_.y.get()));
+                                         lw.hc_attn_inject, lw.hc_attn_up, ws_[0].y.get()));
         if (lw.is_qsa) {
             AGSERVE_RETURN_IF_ERROR(RunQsa(qsa_ord_[static_cast<size_t>(l)], m));
         } else {
             AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m));
         }
-        AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_.h.get(), *ws_.mixer_out));
+        AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
 
         AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_ffn_norm, lw.hc_ffn_down,
-                                         lw.hc_ffn_inject, lw.hc_ffn_up, ws_.y.get()));
+                                         lw.hc_ffn_inject, lw.hc_ffn_up, ws_[0].y.get()));
         AGSERVE_RETURN_IF_ERROR(RunMoe(m, lw));
-        AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_.h.get(), *ws_.mixer_out));
+        AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+    }
+
+    // A layer-subset run (tight VRAM budget) stops at the loaded range: the
+    // output hyper-connection and LM head would consume an incomplete hidden
+    // state, so leave the logits buffer zeroed instead.
+    if (l_begin != 0 || l_end != cfg.n_layers) {
+        return ws_[0].logits->Zero();
     }
 
     // Final output hyper-connection: norm + down + up + mix (no inject).
     AGSERVE_RETURN_IF_ERROR(RunHcSub(m, model_.output_hc_norm, model_.output_hc_down,
-                                     empty, model_.output_hc_up, ws_.y.get()));
-    return RunGemm(m, cfg.vocab, cfg.hidden, model_.output, *ws_.y, ws_.logits.get());
+                                     empty, model_.output_hc_up, ws_[0].y.get()));
+    return RunGemm(m, cfg.vocab, cfg.hidden, model_.output, *ws_[0].y, ws_[0].logits.get());
 }
 
 Status Qwen4Executor::ForwardBatch(
@@ -754,7 +923,7 @@ Status Qwen4Executor::ForwardBatch(
             w_bt.insert(w_bt.end(), bt, bt + max_blocks_per_seq_);
         }
         int wm = static_cast<int>(w_tok.size());
-        AGSERVE_RETURN_IF_ERROR(ws_.block_table->Upload(
+        AGSERVE_RETURN_IF_ERROR(ws_[0].block_table->Upload(
             w_bt.data(), w_bt.size() * sizeof(int32_t)));
         AGSERVE_RETURN_IF_ERROR(RunWave(wm, w_tok, w_pos, w_slot, slots));
 
@@ -765,7 +934,7 @@ Status Qwen4Executor::ForwardBatch(
         }
         if (!picks.empty()) {
             std::vector<float> buf(static_cast<size_t>(wm) * cfg.vocab);
-            AGSERVE_RETURN_IF_ERROR(ws_.logits->Download(buf.data(), buf.size() * sizeof(float)));
+            AGSERVE_RETURN_IF_ERROR(ws_[0].logits->Download(buf.data(), buf.size() * sizeof(float)));
             for (int i : picks) {
                 int target_seq = sample_at[static_cast<size_t>(i)].second;
                 int local = 0;

@@ -14,8 +14,11 @@ struct EngineOptions {
     std::string model_path;
     // Comma-separated device spec: "auto", "cpu", "cuda:0", "cpu,cuda:0".
     std::string devices = "auto";
-    // "single" | "layer" (pipeline layers across devices) | "tensor" (row shards).
+    // "single" | "layer" (pipeline layers / Qwen4 hot-cold experts) | "tensor" (row shards).
     std::string placement = "single";
+    // Qwen4 hot/cold expert placement: hot experts on devices[0] (CUDA), cold on devices[1] (HIP).
+    std::string expert_profile;  // optional STRP v1 ranked (layer, expert) file
+    int32_t hot_experts = 32;    // hot experts per layer on the main device
     int32_t context_length = 0;   // 0 => model default
     int32_t max_batch_tokens = 128;
     int32_t max_sequences = 8;

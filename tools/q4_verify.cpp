@@ -7,35 +7,125 @@
 #include <memory>
 #include <vector>
 
+#include "agserve/core/op.h"
+
 #include "ace_context.h"
 #include "qwen4.h"
 
 using namespace agserve::runtime;
 
 int main(int argc, char** argv) {
-    std::string path = argc > 1 ? argv[1]
+    std::string path = argc > 1 && argv[1][0] != '\0'
+        ? argv[1]
         : "/home/bing/文档/Strata/Models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
     std::string spec = argc > 2 ? argv[2] : "cpu";
-    std::string kind_name = spec;
-    int device_index = 0;
-    size_t colon = spec.find(':');
-    if (colon != std::string::npos) {
-        kind_name = spec.substr(0, colon);
-        device_index = std::atoi(spec.substr(colon + 1).c_str());
-    }
-    agserve::core::DeviceKind kind = agserve::core::DeviceKind::kUnknown;
-    if (kind_name == "cpu") kind = agserve::core::DeviceKind::kCpu;
-    else if (kind_name == "cuda") kind = agserve::core::DeviceKind::kCuda;
-    else if (kind_name == "hip") kind = agserve::core::DeviceKind::kHip;
-    else if (kind_name == "vulkan") kind = agserve::core::DeviceKind::kVulkan;
-    else if (kind_name == "opencl") kind = agserve::core::DeviceKind::kOpenCL;
     AceRuntime& rt = AceRuntime::Instance();
-    const AceDeviceRef* dev = rt.Find(kind, device_index);
-    if (!dev) { std::fprintf(stderr, "device %s not found\n", spec.c_str()); return 1; }
-    std::printf("device = %s (%s:%d)\n", dev->name.c_str(), kind_name.c_str(), device_index);
+    auto parse_dev = [&](const std::string& s) -> const AceDeviceRef* {
+        std::string kind_name = s;
+        int device_index = 0;
+        size_t colon = s.find(':');
+        if (colon != std::string::npos) {
+            kind_name = s.substr(0, colon);
+            device_index = std::atoi(s.substr(colon + 1).c_str());
+        }
+        agserve::core::DeviceKind kind = agserve::core::DeviceKind::kUnknown;
+        if (kind_name == "cpu") kind = agserve::core::DeviceKind::kCpu;
+        else if (kind_name == "cuda") kind = agserve::core::DeviceKind::kCuda;
+        else if (kind_name == "hip") kind = agserve::core::DeviceKind::kHip;
+        else if (kind_name == "vulkan") kind = agserve::core::DeviceKind::kVulkan;
+        else if (kind_name == "opencl") kind = agserve::core::DeviceKind::kOpenCL;
+        return rt.Find(kind, device_index);
+    };
+    const char* env_place = std::getenv("Q4_VERIFY_PLACE");
+    const bool hot_cold = (env_place && std::string(env_place) == "hot_cold");
+    Qwen4Placement place;
+    place.mode = hot_cold ? Qwen4Placement::Mode::kHotCold : Qwen4Placement::Mode::kSingle;
+    const char* env_devs = std::getenv("Q4_VERIFY_DEVICES");
+    std::string dev_spec = env_devs ? env_devs : spec;
+    size_t start = 0;
+    while (start <= dev_spec.size()) {
+        size_t comma = dev_spec.find(',', start);
+        std::string tok = dev_spec.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        if (!tok.empty()) {
+            const AceDeviceRef* d = parse_dev(tok);
+            if (!d) { std::fprintf(stderr, "device %s not found\n", tok.c_str()); return 1; }
+            place.devices.push_back(d);
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    if (place.devices.empty()) { std::fprintf(stderr, "no devices selected\n"); return 1; }
+    const AceDeviceRef* dev = place.devices[0];
+    std::printf("device = %s (%s), placement = %s", dev->name.c_str(), dev_spec.c_str(),
+                hot_cold ? "hot_cold" : "single");
+    if (hot_cold && place.devices.size() > 1) {
+        std::printf(" cold = %s", place.devices[1]->name.c_str());
+    }
+    std::printf("\n");
+    // VRAM budget per device (MiB). Empty means unlimited. Accepts either a bare
+    // number (applied to every selected device, or per-device when several are
+    // comma-separated) or explicit "idx:mib" entries that override the bare value.
+    const char* env_budget = std::getenv("Q4_VERIFY_BUDGET_MIB");
+    if (env_budget && *env_budget) {
+        std::string spec_b(env_budget);
+        std::vector<std::pair<int, size_t>> indexed;
+        std::vector<size_t> bare;
+        size_t start = 0;
+        while (start <= spec_b.size()) {
+            size_t comma = spec_b.find(',', start);
+            std::string tok = spec_b.substr(start, comma == std::string::npos
+                                                 ? std::string::npos : comma - start);
+            size_t colon = tok.find(':');
+            if (colon != std::string::npos) {
+                int idx = std::atoi(tok.substr(0, colon).c_str());
+                size_t mib = static_cast<size_t>(std::strtoull(tok.c_str() + colon + 1, nullptr, 10));
+                indexed.push_back({idx, mib});
+            } else if (!tok.empty()) {
+                bare.push_back(static_cast<size_t>(std::strtoull(tok.c_str(), nullptr, 10)));
+            }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
+        size_t ndev = place.devices.size() < 1 ? 1 : place.devices.size();
+        if (!bare.empty()) {
+            place.vram_budget_mib.assign(ndev, 0);
+            if (bare.size() == 1) {
+                for (size_t i = 0; i < ndev; ++i) place.vram_budget_mib[i] = bare[0];
+            } else {
+                for (size_t i = 0; i < ndev && i < bare.size(); ++i) {
+                    place.vram_budget_mib[i] = bare[i];
+                }
+            }
+        }
+        for (const auto& kv : indexed) {
+            int idx = kv.first;
+            if (static_cast<size_t>(idx) + 1 > place.vram_budget_mib.size()) {
+                place.vram_budget_mib.resize(static_cast<size_t>(idx) + 1, 0);
+            }
+            place.vram_budget_mib[static_cast<size_t>(idx)] = kv.second;
+        }
+        std::printf("vram budget (MiB):");
+        for (size_t v : place.vram_budget_mib) std::printf(" %zu", v);
+        std::printf("\n");
+    }
+    if (const char* lb = std::getenv("Q4_VERIFY_LAYER_BEGIN")) place.layer_begin = std::atoi(lb);
+    if (const char* lc = std::getenv("Q4_VERIFY_LAYER_COUNT")) place.layer_count = std::atoi(lc);
+    if (const char* el = std::getenv("Q4_VERIFY_EXPERT_LIMIT")) {
+        place.expert_limit = std::atoi(el);
+    }
+
+    if (hot_cold) {
+        const char* h = std::getenv("Q4_VERIFY_HOT");
+        if (h) place.hot_experts = std::atoi(h);
+        const char* p = std::getenv("Q4_VERIFY_PROFILE");
+        if (p) place.expert_profile = p;
+        else place.expert_profile = "/home/bing/文档/Strata/Models/qwen4-35b-a3b/expert-profile-40x256.bin";
+        std::printf("hot_experts = %d/layer, profile = %s\n", place.hot_experts,
+                    place.expert_profile.c_str());
+    }
 
     std::unique_ptr<Qwen4Model> model;
-    auto st = LoadQwen4Runtime(path, *dev, &model, true);
+    auto st = LoadQwen4Runtime(path, place, &model, true);
     if (!st.ok()) { std::fprintf(stderr, "load failed: %s\n", st.ToString().c_str()); return 1; }
 
     int block_size = 16;
@@ -43,11 +133,12 @@ int main(int argc, char** argv) {
     for (auto& l : model->layers) if (l.is_qsa) ++n_qsa;
     int kv_blocks = 64;
     Qwen4KvCache kv;
-    st = kv.Init(*dev, n_qsa, model->cfg.qsa_kv_heads, model->cfg.qsa_head_dim,
+    std::vector<const AceDeviceRef*> kv_devs(static_cast<size_t>(n_qsa), dev);
+    st = kv.Init(kv_devs, model->cfg.qsa_kv_heads, model->cfg.qsa_head_dim,
                  block_size, kv_blocks);
     if (!st.ok()) { std::fprintf(stderr, "kv init failed: %s\n", st.ToString().c_str()); return 1; }
     int max_blocks = kv.max_blocks_per_seq(model->cfg.max_positions);
-    auto exec_res = Qwen4Executor::Create(*model, *dev, 16, 2, max_blocks, block_size, kv);
+    auto exec_res = Qwen4Executor::Create(*model, place, 16, 2, max_blocks, block_size, kv);
     if (!exec_res.ok()) { std::fprintf(stderr, "exec failed: %s\n", exec_res.status().ToString().c_str()); return 1; }
     auto exec = std::move(exec_res.value());
     std::vector<Qwen4SlotState> slots(2);
@@ -69,6 +160,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "unexpected logits size %zu vs %d\n", logits.size(), vocab);
         return 1;
     }
+    if (model->layer_begin != 0 || model->layer_end != model->cfg.n_layers) {
+        std::printf("partial layer run [%d, %d) of %d: forward OK (logits not produced)\n",
+                    model->layer_begin, model->layer_end, model->cfg.n_layers);
+        return 0;
+    }
     int best = 0;
     for (int i = 1; i < vocab; ++i) if (logits[static_cast<size_t>(i)] > logits[static_cast<size_t>(best)]) best = i;
     std::printf("argmax = %d, logit = %.6f\n", best, logits[static_cast<size_t>(best)]);
@@ -78,6 +174,22 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 10; ++i) std::printf("  top[%d] = %d  %.6f\n", i, top[static_cast<size_t>(i)].second, top[static_cast<size_t>(i)].first);
     std::printf("logit[5] = %.6f\n", logits[5]);
     std::printf("logit[984] = %.6f\n", logits[984]);
+    if (const char* ref_path = std::getenv("Q4_VERIFY_REF_LOGITS")) {
+        FILE* rf = std::fopen(ref_path, "rb");
+        if (rf) {
+            std::vector<float> ref(static_cast<size_t>(vocab));
+            if (std::fread(ref.data(), sizeof(float), ref.size(), rf) == ref.size()) {
+                float md = 0.0f;
+                for (int i = 0; i < vocab; ++i) {
+                    float d = logits[static_cast<size_t>(i)] - ref[static_cast<size_t>(i)];
+                    if (d < 0.0f) d = -d;
+                    if (d > md) md = d;
+                }
+                std::printf("ref maxdiff = %.6f (%s)\n", md, ref_path);
+            }
+            std::fclose(rf);
+        }
+    }
     if (argc > 3) {
         FILE* f = std::fopen(argv[3], "wb");
         std::fwrite(logits.data(), sizeof(float), logits.size(), f);

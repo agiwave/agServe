@@ -344,6 +344,8 @@ struct MixtureOfExpertsArgs {
     BufferHandle w_gate_exps = nullptr;    // quantized [E*inter, D]
     BufferHandle w_up_exps = nullptr;      // quantized [E*inter, D]
     BufferHandle w_down_exps = nullptr;    // quantized [E*D, inter]
+    BufferHandle perm = nullptr;           // optional I32 [E]: original expert id -> physical slot
+    BufferHandle ye_other = nullptr;       // optional F32 [M, top_k, D]: results from peer device
     int64_t m = 0;
     int64_t d = 2048;
     int64_t inter = 512;
@@ -351,6 +353,14 @@ struct MixtureOfExpertsArgs {
     int64_t top_k = 8;
     int32_t fmt_gu = 0;
     int32_t fmt_down = 0;
+    int32_t expert_begin = 0;              // physical slot range owned by this slice [begin, end)
+    int32_t expert_end = 256;
+    int32_t expert_shift = 0;              // physical slot -> local row offset
+    // When set, `expert_slots` (I32, [expert_count]) lists the expert ids this
+    // slice computes; every other expert is skipped with a zero contribution.
+    // Used for host-resident cold experts that stay outside VRAM.
+    BufferHandle expert_slots = nullptr;
+    int32_t expert_count = 0;
     int32_t kind = 0;
 };
 

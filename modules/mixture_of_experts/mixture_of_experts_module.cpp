@@ -3,6 +3,9 @@
 // with the sigmoid-gated shared expert.
 #include <ace.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "agserve/core/backend/ace_bridge.h"
 #include "agserve/core/module.h"
 #include "agserve/core/op.h"
@@ -10,7 +13,7 @@
 
 ACE_KERNEL(ags_moe_router,
     void ags_moe_router(int M, int E, int top_k, ACE_T* logits, ACE_T* shared_logits,
-                        int* idx, ACE_T* weights, ACE_T* sg) {
+                        int* idx, ACE_T* weights, ACE_T* sg, int* perm) {
         int t = GID;
         if (t >= M) return;
         float mx = k_to_float(logits[t * E]);
@@ -42,7 +45,9 @@ ACE_KERNEL(ags_moe_router,
                 }
             }
             if (rank < top_k) {
-                idx[t * top_k + rank] = e;
+                int slot = e;
+                if (perm) slot = perm[e];
+                idx[t * top_k + rank] = slot;
                 weights[t * top_k + rank] = k_from_float(pe);
             }
         }
@@ -230,7 +235,8 @@ ACE_KERNEL(ags_moe_expert_gu,
     }
     void ags_moe_expert_gu(int M, int D, int inter, int top_k, int fmt,
                            ACE_T* x, int* idx, unsigned char* w_gate, unsigned char* w_up,
-                           ACE_T* gu) {
+                           ACE_T* gu, int e_begin, int e_end, int e_shift,
+                           int* slot_list, int slot_count) {
         int gid = GID;
         int pair_n = M * top_k * inter;
         if (gid >= pair_n) return;
@@ -239,7 +245,22 @@ ACE_KERNEL(ags_moe_expert_gu,
         int k = tk % top_k;
         int t = tk / top_k;
         int e = idx[t * top_k + k];
-        int row = e * inter + n;
+        if (slot_count > 0) {
+            bool resident = false;
+            for (int i = 0; i < slot_count; ++i) {
+                if (slot_list[i] == e) { resident = true; break; }
+            }
+            if (!resident) {
+                gu[tk * 2 * inter + n] = k_from_float(0.0f);
+                gu[tk * 2 * inter + inter + n] = k_from_float(0.0f);
+                return;
+            }
+        } else if (e < e_begin || e >= e_end) {
+            gu[tk * 2 * inter + n] = k_from_float(0.0f);
+            gu[tk * 2 * inter + inter + n] = k_from_float(0.0f);
+            return;
+        }
+        int row = (e - e_shift) * inter + n;
         int nb = (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6) ? ((D + 255) >> 8) : ((D + 31) >> 5);
         int nchunks = (D + 7) >> 3;
         float ag = 0.0f;
@@ -370,7 +391,9 @@ ACE_KERNEL(ags_moe_expert_down,
         return d * (float)sc * (sq - 32.0f * sx);
     }
     void ags_moe_expert_down(int M, int D, int inter, int top_k, int fmt,
-                             ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye) {
+                             ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye,
+                             int e_begin, int e_end, int e_shift,
+                             int* slot_list, int slot_count) {
         int gid = GID;
         int total = M * top_k * D;
         if (gid >= total) return;
@@ -379,7 +402,20 @@ ACE_KERNEL(ags_moe_expert_down,
         int k = tk % top_k;
         int t = tk / top_k;
         int e = idx[t * top_k + k];
-        int row = e * D + d;
+        if (slot_count > 0) {
+            bool resident = false;
+            for (int i = 0; i < slot_count; ++i) {
+                if (slot_list[i] == e) { resident = true; break; }
+            }
+            if (!resident) {
+                ye[gid] = k_from_float(0.0f);
+                return;
+            }
+        } else if (e < e_begin || e >= e_end) {
+            ye[gid] = k_from_float(0.0f);
+            return;
+        }
+        int row = (e - e_shift) * D + d;
         int nb = (fmt == 3 || fmt == 4) ? ((inter + 255) >> 8) : ((inter + 31) >> 5);
         int nchunks = (inter + 7) >> 3;
         float acc = 0.0f;
@@ -398,14 +434,17 @@ ACE_KERNEL(ags_moe_expert_down,
 )
 
 ACE_KERNEL(ags_moe_merge,
-    void ags_moe_merge(int M, int D, int top_k, ACE_T* ye, ACE_T* w, ACE_T* shared_y,
-                       ACE_T* sg, ACE_T* y) {
+    void ags_moe_merge(int M, int D, int top_k, ACE_T* ye, ACE_T* ye_other, ACE_T* w,
+                       ACE_T* shared_y, ACE_T* sg, ACE_T* y) {
         int gid = GID;
         if (gid >= M * D) return;
         int t = gid / D;
         float s = 0.0f;
         for (int k = 0; k < top_k; ++k) {
-            s += k_to_float(w[t * top_k + k]) * k_to_float(ye[(t * top_k + k) * D + (gid - t * D)]);
+            int off = (t * top_k + k) * D + (gid - t * D);
+            float v = k_to_float(ye[off]);
+            if (ye_other) v += k_to_float(ye_other[off]);
+            s += k_to_float(w[t * top_k + k]) * v;
         }
         float sgv = k_to_float(sg[t]);
         y[gid] = k_from_float(s + sgv * k_to_float(shared_y[gid]));
@@ -451,20 +490,27 @@ public:
         void* stream = call.stream;
         ace_error_t err = ACE_ERROR;
 
+        int e_begin = static_cast<int>(a->expert_begin);
+        int e_end = static_cast<int>(a->expert_end);
+        int e_shift = static_cast<int>(a->expert_shift);
+        int slot_count = static_cast<int>(a->expert_count);
         if (a->kind == 0) {
             void* args[] = {&m, &e, &topk, AceBuffer(a->router_logits),
                             AceBuffer(a->shared_logits), AceBuffer(a->idx),
-                            AceBuffer(a->weights), AceBuffer(a->sg)};
-            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+                            AceBuffer(a->weights), AceBuffer(a->sg),
+                            AceBuffer(a->perm)};
+            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_router(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m), 64, args, sizes, 8);
+                                    static_cast<size_t>(m), 64, args, sizes, 9);
         } else if (a->kind == 1) {
             void* args[] = {&m, &d, &inter, &topk, &fmt_gu, AceBuffer(a->x), AceBuffer(a->idx),
-                            AceBuffer(a->w_gate_exps), AceBuffer(a->w_up_exps), AceBuffer(a->gu)};
+                            AceBuffer(a->w_gate_exps), AceBuffer(a->w_up_exps), AceBuffer(a->gu),
+                            &e_begin, &e_end, &e_shift,
+                            AceBuffer(a->expert_slots), &slot_count};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                           0, 0, 0, 0, 0};
+                           0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int)};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * topk * inter, 128, args, sizes, 10);
+                                    static_cast<size_t>(m) * topk * inter, 128, args, sizes, 15);
         } else if (a->kind == 2) {
             int total = m * topk * inter;
             void* args[] = {&total, &inter, AceBuffer(a->gu), AceBuffer(a->act)};
@@ -472,18 +518,23 @@ public:
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_act(), ACE_DTYPE_FLOAT32,
                                     static_cast<size_t>(total), 256, args, sizes, 4);
         } else if (a->kind == 3) {
+            // ags_moe_expert_down has 14 parameters: M, D, inter, top_k, fmt,
+            // act, idx, w_down, ye, e_begin, e_end, e_shift, slot_list, slot_count.
             void* args[] = {&m, &d, &inter, &topk, &fmt_down, AceBuffer(a->act),
-                            AceBuffer(a->idx), AceBuffer(a->w_down_exps), AceBuffer(a->ye)};
+                            AceBuffer(a->idx), AceBuffer(a->w_down_exps), AceBuffer(a->ye),
+                            &e_begin, &e_end, &e_shift,
+                            AceBuffer(a->expert_slots), &slot_count};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                           0, 0, 0, 0};
+                           0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int)};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * topk * d, 128, args, sizes, 9);
+                                    static_cast<size_t>(m) * topk * d, 128, args, sizes, 14);
         } else if (a->kind == 4) {
-            void* args[] = {&m, &d, &topk, AceBuffer(a->ye), AceBuffer(a->weights),
-                            AceBuffer(a->shared_y), AceBuffer(a->sg), AceBuffer(a->y)};
-            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+            void* args[] = {&m, &d, &topk, AceBuffer(a->ye), AceBuffer(a->ye_other),
+                            AceBuffer(a->weights), AceBuffer(a->shared_y),
+                            AceBuffer(a->sg), AceBuffer(a->y)};
+            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_merge(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * d, 256, args, sizes, 8);
+                                    static_cast<size_t>(m) * d, 256, args, sizes, 9);
         } else {
             return Status::Error(StatusCode::kInvalidArgument, "mixture_of_experts: unknown kind");
         }

@@ -25,13 +25,55 @@ core::Result<std::unique_ptr<Model>> LoadQwen4Meta(
 // A raw tensor uploaded to a single device, keeping its GGUF quantization type.
 struct Q4Tensor {
     std::unique_ptr<DeviceBuffer> buf;
+    // Host-resident quantized bytes. Used when a tensor does not fit in the
+    // per-device VRAM budget; the kernel then stages it per chunk (see
+    // Qwen4Executor::WeightStaging).
+    const uint8_t* host = nullptr;
+    size_t host_bytes = 0;
     core::QuantFormat format = core::QuantFormat::kF32;
     uint32_t ggml_type = 0;
     int64_t rows = 0;  // logical output rows (N)
     int64_t cols = 0;  // logical inner dim (K)
+    int device = 0;    // index into Qwen4Placement::devices
+};
+
+// A contiguous slice of expert weights placed on one device. Physical expert
+// slots are [expert_begin, expert_end); local rows are (slot - expert_shift).
+struct Q4ExpertSlice {
+    int device = 0;
+    int expert_begin = 0;
+    int expert_end = 256;
+    int expert_shift = 0;
+    // Expert slots resident on this device (ascending). Empty means "every slot
+    // in [expert_begin, expert_end)"; the rest are computed from host weights.
+    std::vector<int32_t> slots;
+    Q4Tensor gate, up, down;
+};
+
+// Qwen4 placement: dense weights + hot experts on devices[0] (A3000 CUDA),
+// cold experts on devices[1] (MI50 HIP) in kHotCold mode.
+struct Qwen4Placement {
+    enum class Mode { kSingle, kHotCold };
+    Mode mode = Mode::kSingle;
+    std::vector<const AceDeviceRef*> devices;
+    int32_t hot_experts = 32;  // per layer on the main device
+    std::string expert_profile;  // STRP v1 ranked (layer, expert) list
+    // Per-device VRAM budget in MiB (device index -> budget). A device with no
+    // entry is treated as unlimited. Weights that do not fit stay host-resident
+    // and are staged into the kernel in chunks. 0 disables the budget check.
+    std::vector<size_t> vram_budget_mib;
+    // Restrict loading to a half-open layer range [layer_begin, layer_begin+count).
+    // Layers outside the range get no weights at all; used to exercise a subset
+    // of the model inside a tight VRAM budget. Negative/empty means "all layers".
+    int layer_begin = 0;
+    int layer_count = -1;
+    // Load only the requested expert slots per layer (0 = all). Combined with
+    // expert_profile this keeps cold experts out of VRAM.
+    int32_t expert_limit = 0;
 };
 
 struct Q4Layer {
+    int device = 0;  // owning device for layer placement
     // Hyper-connection sub-weights.
     Q4Tensor hc_attn_norm, hc_attn_down, hc_attn_inject, hc_attn_up;
     Q4Tensor hc_ffn_norm, hc_ffn_down, hc_ffn_inject, hc_ffn_up;
@@ -43,7 +85,7 @@ struct Q4Layer {
     Q4Tensor idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
     // MoE weights.
     Q4Tensor router, shared_logit_vec;
-    Q4Tensor ffn_gate_exps, ffn_up_exps, ffn_down_exps;
+    std::vector<Q4ExpertSlice> expert_slices;  // 1 for single, 2 for hot/cold
     Q4Tensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
     // PLE (layer 1).
     Q4Tensor ple_conv1d, ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv;
@@ -92,6 +134,8 @@ class Qwen4KvCache {
 public:
     core::Status Init(const AceDeviceRef& dev, int n_qsa_layers, int kv_heads,
                       int head_dim, int block_size, int num_blocks);
+    core::Status Init(const std::vector<const AceDeviceRef*>& layer_devs, int kv_heads,
+                      int head_dim, int block_size, int num_blocks);
     int block_size() const { return block_size_; }
     int num_blocks() const { return num_blocks_; }
     int max_blocks_per_seq(int max_positions) const;
@@ -117,12 +161,22 @@ public:
     Q4Tensor output;
     Q4Tensor output_hc_norm, output_hc_down, output_hc_up;
     std::vector<Q4Layer> layers;
+    // Loaded layer range [layer_begin, layer_end); only layers inside it have
+    // weights and are executed. layer_end <= layer_begin means "all layers"
+    // ([0, cfg.n_layers)); the loader always fills both fields.
+    int layer_begin = 0;
+    int layer_end = 0;
+    std::vector<std::unique_ptr<DeviceBuffer>> expert_perm;  // per layer I32 [E]
+    // Host-side expert blobs for non-contiguous host-resident slices.
+    std::vector<std::vector<uint8_t>> host_expert_blobs;
     std::unique_ptr<DeviceBuffer> rope_cos;
     std::unique_ptr<DeviceBuffer> rope_sin;
 };
 
 // Uploads the original quantized GGUF weights and builds PLE/RoPE tables.
 core::Status LoadQwen4Runtime(const std::string& path, const AceDeviceRef& dev,
+                              std::unique_ptr<Qwen4Model>* model, bool verbose);
+core::Status LoadQwen4Runtime(const std::string& path, const Qwen4Placement& place,
                               std::unique_ptr<Qwen4Model>* model, bool verbose);
 
 // Per-sequence host-side PLE n-gram context. Device recurrent state lives in
@@ -137,6 +191,10 @@ class Qwen4Executor {
 public:
     static core::Result<std::unique_ptr<Qwen4Executor>> Create(
         const Qwen4Model& model, const AceDeviceRef& dev, int max_tokens,
+        int max_seqs, int max_blocks_per_seq, int kv_block_size,
+        const Qwen4KvCache& kv);
+    static core::Result<std::unique_ptr<Qwen4Executor>> Create(
+        const Qwen4Model& model, const Qwen4Placement& place, int max_tokens,
         int max_seqs, int max_blocks_per_seq, int kv_block_size,
         const Qwen4KvCache& kv);
 
@@ -155,8 +213,8 @@ public:
     int32_t max_positions() const { return model_.cfg.max_positions; }
 
 private:
-    Qwen4Executor(const Qwen4Model& model, const AceDeviceRef& dev, const Qwen4KvCache& kv)
-        : model_(model), dev_(dev), kv_(kv) {}
+    Qwen4Executor(const Qwen4Model& model, const Qwen4Placement& place, const Qwen4KvCache& kv)
+        : model_(model), place_(place), kv_(kv) {}
 
     struct Workspace {
         std::unique_ptr<DeviceBuffer> tokens, positions, seq_ids, block_table;
@@ -173,6 +231,19 @@ private:
         std::unique_ptr<DeviceBuffer> sh_g, sh_u, sh_a, sh_y;
         std::unique_ptr<DeviceBuffer> ple_emb, ple_key, ple_val, ple_gv, ple_gvn;
         std::unique_ptr<DeviceBuffer> scratch, zero_bias, logits;
+        // Staging pool for host-resident weights that exceed the VRAM budget.
+        // A kernel dispatch may read several host-resident weights at once (MoE
+        // gate+up; PLE/GDN/QSA each stage four norm/conv tensors), so staging
+        // cycles through a small pool instead of one shared scratch buffer.
+        // Groups of simultaneously-needed weights are always staged by
+        // consecutive WeightBuffer calls, and no dispatch needs more than
+        // kWeightStagePool weights, so round-robin keeps them in distinct slots.
+        static constexpr int kWeightStagePool = 4;
+        std::unique_ptr<DeviceBuffer> weight_pool[kWeightStagePool];
+        int weight_stage_idx = 0;
+        std::unique_ptr<DeviceBuffer> int_stage;
+        // Peer-device expert results for hot/cold merge (main device only).
+        std::unique_ptr<DeviceBuffer> ye_other;
         // Persistent per-slot recurrent state (slot * stride layout).
         std::vector<std::unique_ptr<DeviceBuffer>> gdn_state;  // 30 layers
         std::vector<std::unique_ptr<DeviceBuffer>> gdn_hist;   // 30 layers
@@ -181,7 +252,7 @@ private:
     };
 
     const Qwen4Model& model_;
-    const AceDeviceRef& dev_;
+    Qwen4Placement place_;
     const Qwen4KvCache& kv_;
     int max_tokens_ = 0;
     int max_seqs_ = 0;
@@ -200,13 +271,25 @@ private:
     std::vector<int> gdn_layers_;
     std::vector<int> qsa_ord_;  // layer -> QSA layer ordinal (-1 for GDN)
     std::vector<int> gdn_ord_;  // layer -> GDN layer ordinal (-1 for QSA)
-    Workspace ws_;
+    std::vector<Workspace> ws_;
+    int main_device_ = 0;
+    int cold_device_ = 0;
 
-    core::Status Alloc(size_t bytes, std::unique_ptr<DeviceBuffer>* out);
+    const AceDeviceRef& Dev(int d) const { return *place_.devices[static_cast<size_t>(d)]; }
+    core::Status Alloc(int dev, size_t bytes, std::unique_ptr<DeviceBuffer>* out);
+
+    // Resolves the device buffer holding `w`'s quantized rows on device `dev`.
+    // Resident weights are returned directly; host-resident ones are staged into
+    // a per-device scratch buffer (uploaded once per call site) and that buffer
+    // is returned instead.
+    core::Status WeightBuffer(int dev, const Q4Tensor& w, const DeviceBuffer** out);
+    // Uploads a small host int32 list into a per-device staging buffer.
+    core::Status StagedInt32(int dev, const std::vector<int32_t>& values,
+                             const DeviceBuffer** out);
     core::Status RunGemm(int m, int n, int k, const Q4Tensor& w,
                          const DeviceBuffer& x, DeviceBuffer* y);
     core::Status RunEmbed(int m, const DeviceBuffer& tokens, DeviceBuffer* out);
-    core::Status CallOp(core::OpCode op, const void* args);
+    core::Status CallOp(int dev, core::OpCode op, const void* args);
     core::Status PreparePleEmbeddings(const std::vector<int32_t>& tokens,
                                       const std::vector<int32_t>& state_slots,
                                       std::vector<Qwen4SlotState>& slots);
