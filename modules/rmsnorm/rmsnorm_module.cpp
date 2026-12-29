@@ -10,7 +10,7 @@
 #include "agserve/core/registry.h"
 
 ACE_KERNEL(ags_rmsnorm,
-    void ags_rmsnorm(int rows, int dim, float eps, T* x, T* w, T* y) {
+    void ags_rmsnorm(int rows, int dim, float eps, ACE_T* x, ACE_T* w, ACE_T* y) {
         int row = GID;
         if (row >= rows) return;
         int base = row * dim;
@@ -40,7 +40,7 @@ using agserve::core::StatusCode;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
-using agserve::modules::LaunchKernel;
+using agserve::modules::LaunchKernelAsync;
 
 class RMSNormModule final : public ComputeModule {
 public:
@@ -62,7 +62,7 @@ public:
         void* kargs[] = {&rows, &dim, &eps, AceBuffer(args->x), AceBuffer(args->weight),
                          AceBuffer(args->y)};
         int sizes[] = {sizeof(int), sizeof(int), sizeof(float), 0, 0, 0};
-        ace_error_t err = LaunchKernel(AceDevice(call.device), _ace_get_ags_rmsnorm(),
+        ace_error_t err = LaunchKernelAsync(AceDevice(call.device), call.stream, _ace_get_ags_rmsnorm(),
                                        ACE_DTYPE_FLOAT32, static_cast<size_t>(rows), 256,
                                        kargs, sizes, 6);
         return CheckAce(err, "rmsnorm launch");

@@ -55,12 +55,16 @@ enum class QuantFormat : int32_t {
     kQ5_K = 5,
     kQ6_K = 6,
     kQ5_0 = 7,
+    kIQ4_NL = 8,
+    kIQ4_XS = 9,
+    kBF16 = 10,
 };
 
 inline bool IsQuantized(QuantFormat f) {
     return f == QuantFormat::kQ8_0 || f == QuantFormat::kQ4_0 ||
            f == QuantFormat::kQ5_0 || f == QuantFormat::kQ4_K ||
-           f == QuantFormat::kQ5_K || f == QuantFormat::kQ6_K;
+           f == QuantFormat::kQ5_K || f == QuantFormat::kQ6_K ||
+           f == QuantFormat::kIQ4_NL || f == QuantFormat::kIQ4_XS;
 }
 
 }  // namespace agserve::core

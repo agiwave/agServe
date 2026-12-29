@@ -96,7 +96,7 @@ ACE_KERNEL(ags_embedding_lookup,
         return d * (float)sc * (float)(q - 32);
     }
     void ags_embedding_lookup(int n_tokens, int dim, int nb, int fmt, int* ids,
-                              unsigned char* Wq, T* out) {
+                              unsigned char* Wq, ACE_T* out) {
         int total = n_tokens * dim;
         int gid = GID;
         if (gid >= total) return;
@@ -108,7 +108,7 @@ ACE_KERNEL(ags_embedding_lookup,
 )
 
 ACE_KERNEL(ags_embedding_f32,
-    void ags_embedding_f32(int n_tokens, int dim, int* ids, T* W, T* out) {
+    void ags_embedding_f32(int n_tokens, int dim, int* ids, ACE_T* W, ACE_T* out) {
         int total = n_tokens * dim;
         int gid = GID;
         if (gid >= total) return;
@@ -120,7 +120,7 @@ ACE_KERNEL(ags_embedding_f32,
 )
 
 ACE_KERNEL_MIXED(ags_embedding_f16,
-    void ags_embedding_f16(int n_tokens, int dim, int* ids, T2* W, T* out) {
+    void ags_embedding_f16(int n_tokens, int dim, int* ids, ACE_T2* W, ACE_T* out) {
         int total = n_tokens * dim;
         int gid = GID;
         if (gid >= total) return;
@@ -144,7 +144,7 @@ using agserve::core::StatusCode;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
-using agserve::modules::LaunchKernel;
+using agserve::modules::LaunchKernelAsync;
 
 class EmbeddingModule final : public ComputeModule {
 public:
@@ -183,12 +183,12 @@ public:
         if (args->format == QuantFormat::kF32) {
             void* kargs[] = {&n_tokens, &dim, ids, w, out};
             int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
-            err = LaunchKernel(dev, _ace_get_ags_embedding_f32(), ACE_DTYPE_FLOAT32,
+            err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_embedding_f32(), ACE_DTYPE_FLOAT32,
                                total, 256, kargs, sizes, 5);
         } else if (args->format == QuantFormat::kF16) {
             void* kargs[] = {&n_tokens, &dim, ids, w, out};
             int sizes[] = {sizeof(int), sizeof(int), 0, 0, 0};
-            err = LaunchKernel(dev, _ace_get_ags_embedding_f16(), ACE_DTYPE_FLOAT32,
+            err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_embedding_f16(), ACE_DTYPE_FLOAT32,
                                total, 256, kargs, sizes, 5, ACE_DTYPE_FLOAT16);
         } else {
             if (fmt < 0) {
@@ -202,7 +202,7 @@ public:
             }
             void* kargs[] = {&n_tokens, &dim, &nb, &fmt, ids, w, out};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-            err = LaunchKernel(dev, _ace_get_ags_embedding_lookup(), ACE_DTYPE_FLOAT32,
+            err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_embedding_lookup(), ACE_DTYPE_FLOAT32,
                                total, 256, kargs, sizes, 7);
         }
         return CheckAce(err, "embedding launch");

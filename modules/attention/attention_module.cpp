@@ -14,8 +14,8 @@
 // Append new K/V rows into the paged KV cache.
 ACE_KERNEL(ags_paged_kv_append,
     void ags_paged_kv_append(int n_tokens, int n_kv_heads, int head_dim,
-                             int block_size, int max_blocks, T* k_new, T* v_new,
-                             T* k_cache, T* v_cache, int* seq_ids, int* positions,
+                             int block_size, int max_blocks, ACE_T* k_new, ACE_T* v_new,
+                             ACE_T* k_cache, ACE_T* v_cache, int* seq_ids, int* positions,
                              int* block_table) {
         int total = n_tokens * n_kv_heads * head_dim;
         int gid = GID;
@@ -38,8 +38,8 @@ ACE_KERNEL(ags_paged_kv_append,
 // Causal paged GQA attention over the paged KV cache.
 ACE_KERNEL(ags_paged_attention,
     void ags_paged_attention(int n_tokens, int n_heads, int n_kv_heads, int head_dim,
-                             int block_size, int max_blocks, float scale, T* q,
-                             T* k_cache, T* v_cache, T* out, int* seq_ids,
+                             int block_size, int max_blocks, float scale, ACE_T* q,
+                             ACE_T* k_cache, ACE_T* v_cache, ACE_T* out, int* seq_ids,
                              int* positions, int* block_table) {
         int total = n_tokens * n_heads;
         int gid = GID;
@@ -100,7 +100,7 @@ using agserve::core::StatusCode;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
-using agserve::modules::LaunchKernel;
+using agserve::modules::LaunchKernelAsync;
 
 class AttentionModule final : public ComputeModule {
 public:
@@ -138,7 +138,7 @@ private:
                        0, 0, 0, 0, 0, 0, 0};
         size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_kv_heads) *
                        static_cast<size_t>(head_dim);
-        ace_error_t err = LaunchKernel(AceDevice(call.device),
+        ace_error_t err = LaunchKernelAsync(AceDevice(call.device), call.stream,
                                        _ace_get_ags_paged_kv_append(), ACE_DTYPE_FLOAT32,
                                        total, 256, kargs, sizes, 12);
         return CheckAce(err, "paged_kv_append launch");
@@ -168,7 +168,7 @@ private:
         int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                        sizeof(int), sizeof(float), 0, 0, 0, 0, 0, 0, 0};
         size_t total = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_heads);
-        ace_error_t err = LaunchKernel(AceDevice(call.device), _ace_get_ags_paged_attention(),
+        ace_error_t err = LaunchKernelAsync(AceDevice(call.device), call.stream, _ace_get_ags_paged_attention(),
                                        ACE_DTYPE_FLOAT32, total, 256, kargs, sizes, 14);
         return CheckAce(err, "paged_attention launch");
     }

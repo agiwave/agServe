@@ -153,6 +153,20 @@ Status DeviceBuffer::Zero() {
     return Status::Ok();
 }
 
+Status DeviceBuffer::ZeroRange(size_t offset, size_t n) {
+    if (!buf_) return Status::Error(StatusCode::kFailedPrecondition, "zero: null buffer");
+    if (offset > bytes_ || n > bytes_ - offset) {
+        return Status::Error(StatusCode::kInvalidArgument, "zero: size overflow");
+    }
+    if (n == 0) return Status::Ok();
+    ace_error_t err = ace_buffer_memset(buf_, offset, 0, n);
+    if (err != ACE_OK) {
+        return Status::Error(StatusCode::kBackendError,
+                             std::string("ace_buffer_memset failed: ") + ace_error_string(err));
+    }
+    return Status::Ok();
+}
+
 Status DeviceBuffer::CopyFrom(DeviceBuffer& src, size_t n) {
     if (!buf_ || !src.buf_) {
         return Status::Error(StatusCode::kFailedPrecondition, "copy: null buffer");

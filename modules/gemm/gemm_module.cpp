@@ -1,5 +1,5 @@
 // Linear compute module: quantized / F32 / F16 matrix-vector and batched
-// matrix-matrix multiplication (y = x * W^T + bias) using AgCompute kernels.
+// matrix-matrix multiplication (y = x * W^ACE_T + bias) using AgCompute kernels.
 #include <ace.h>
 
 #include <algorithm>
@@ -182,8 +182,97 @@ ACE_KERNEL(ags_linear_quant,
                    x6 * (float)(q6 - 16) + x7 * (float)(q7 - 16);
         return d * sq;
     }
-    void ags_linear_quant(int M, int N, int K, int fmt, T* X, unsigned char* Wq,
-                          T* bias, T* Y, T* scratch, int split) {
+    float ags_iq4nl_value(int i) {
+        if (i == 0) return -127.0f;
+        if (i == 1) return -104.0f;
+        if (i == 2) return -83.0f;
+        if (i == 3) return -65.0f;
+        if (i == 4) return -49.0f;
+        if (i == 5) return -35.0f;
+        if (i == 6) return -22.0f;
+        if (i == 7) return -10.0f;
+        if (i == 8) return 1.0f;
+        if (i == 9) return 13.0f;
+        if (i == 10) return 25.0f;
+        if (i == 11) return 38.0f;
+        if (i == 12) return 53.0f;
+        if (i == 13) return 69.0f;
+        if (i == 14) return 89.0f;
+        return 113.0f;
+    }
+    float ags_dot_iq4xs(unsigned char* Wq, int row, int nb, int k0,
+                        float x0, float x1, float x2, float x3,
+                        float x4, float x5, float x6, float x7) {
+        int base = (row * nb + (k0 >> 8)) * 136;
+        int sub = (k0 & 255) >> 5;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int sh = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        int sbyte = (int)Wq[base + 4 + (sub >> 1)];
+        int sl = (sbyte >> ((sub & 1) * 4)) & 15;
+        int ls = sl | (((sh >> (2 * sub)) & 3) << 4);
+        float dl = d * (float)(ls - 32);
+        int qs = base + 8 + sub * 16;
+        int off = k0 & 31;
+        int i0 = off & 15;
+        int hi = off >> 4;
+        int idx0 = hi ? (((int)Wq[qs + i0]) >> 4) : (((int)Wq[qs + i0]) & 15);
+        int idx1 = hi ? (((int)Wq[qs + i0 + 1]) >> 4) : (((int)Wq[qs + i0 + 1]) & 15);
+        int idx2 = hi ? (((int)Wq[qs + i0 + 2]) >> 4) : (((int)Wq[qs + i0 + 2]) & 15);
+        int idx3 = hi ? (((int)Wq[qs + i0 + 3]) >> 4) : (((int)Wq[qs + i0 + 3]) & 15);
+        int idx4 = hi ? (((int)Wq[qs + i0 + 4]) >> 4) : (((int)Wq[qs + i0 + 4]) & 15);
+        int idx5 = hi ? (((int)Wq[qs + i0 + 5]) >> 4) : (((int)Wq[qs + i0 + 5]) & 15);
+        int idx6 = hi ? (((int)Wq[qs + i0 + 6]) >> 4) : (((int)Wq[qs + i0 + 6]) & 15);
+        int idx7 = hi ? (((int)Wq[qs + i0 + 7]) >> 4) : (((int)Wq[qs + i0 + 7]) & 15);
+        float sq = x0 * ags_iq4nl_value(idx0) + x1 * ags_iq4nl_value(idx1) +
+                   x2 * ags_iq4nl_value(idx2) + x3 * ags_iq4nl_value(idx3) +
+                   x4 * ags_iq4nl_value(idx4) + x5 * ags_iq4nl_value(idx5) +
+                   x6 * ags_iq4nl_value(idx6) + x7 * ags_iq4nl_value(idx7);
+        return dl * sq;
+    }
+    float ags_dot_iq4nl(unsigned char* Wq, int row, int nb, int k0,
+                        float x0, float x1, float x2, float x3,
+                        float x4, float x5, float x6, float x7) {
+        int base = (row * nb + (k0 >> 5)) * 18;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int qs = base + 2;
+        int l0 = k0 & 31;
+        int hi = l0 >> 4;
+        int i0 = l0 & 15;
+        int idx0 = hi ? (((int)Wq[qs + i0]) >> 4) : (((int)Wq[qs + i0]) & 15);
+        int idx1 = hi ? (((int)Wq[qs + i0 + 1]) >> 4) : (((int)Wq[qs + i0 + 1]) & 15);
+        int idx2 = hi ? (((int)Wq[qs + i0 + 2]) >> 4) : (((int)Wq[qs + i0 + 2]) & 15);
+        int idx3 = hi ? (((int)Wq[qs + i0 + 3]) >> 4) : (((int)Wq[qs + i0 + 3]) & 15);
+        int idx4 = hi ? (((int)Wq[qs + i0 + 4]) >> 4) : (((int)Wq[qs + i0 + 4]) & 15);
+        int idx5 = hi ? (((int)Wq[qs + i0 + 5]) >> 4) : (((int)Wq[qs + i0 + 5]) & 15);
+        int idx6 = hi ? (((int)Wq[qs + i0 + 6]) >> 4) : (((int)Wq[qs + i0 + 6]) & 15);
+        int idx7 = hi ? (((int)Wq[qs + i0 + 7]) >> 4) : (((int)Wq[qs + i0 + 7]) & 15);
+        float sq = x0 * ags_iq4nl_value(idx0) + x1 * ags_iq4nl_value(idx1) +
+                   x2 * ags_iq4nl_value(idx2) + x3 * ags_iq4nl_value(idx3) +
+                   x4 * ags_iq4nl_value(idx4) + x5 * ags_iq4nl_value(idx5) +
+                   x6 * ags_iq4nl_value(idx6) + x7 * ags_iq4nl_value(idx7);
+        return d * sq;
+    }
+    float ags_dot_bf16(unsigned char* Wq, int row, int k, int K,
+                       float x0, float x1, float x2, float x3,
+                       float x4, float x5, float x6, float x7) {
+        int base = (row * K + k) * 2;
+        int b0 = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        int b1 = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        int b2 = (int)Wq[base + 4] | ((int)Wq[base + 5] << 8);
+        int b3 = (int)Wq[base + 6] | ((int)Wq[base + 7] << 8);
+        int b4 = (int)Wq[base + 8] | ((int)Wq[base + 9] << 8);
+        int b5 = (int)Wq[base + 10] | ((int)Wq[base + 11] << 8);
+        int b6 = (int)Wq[base + 12] | ((int)Wq[base + 13] << 8);
+        int b7 = (int)Wq[base + 14] | ((int)Wq[base + 15] << 8);
+        return x0 * k_bf16_to_f32((unsigned short)b0) + x1 * k_bf16_to_f32((unsigned short)b1) +
+               x2 * k_bf16_to_f32((unsigned short)b2) + x3 * k_bf16_to_f32((unsigned short)b3) +
+               x4 * k_bf16_to_f32((unsigned short)b4) + x5 * k_bf16_to_f32((unsigned short)b5) +
+               x6 * k_bf16_to_f32((unsigned short)b6) + x7 * k_bf16_to_f32((unsigned short)b7);
+    }
+    void ags_linear_quant(int M, int N, int K, int fmt, ACE_T* X, unsigned char* Wq,
+                          ACE_T* bias, ACE_T* Y, ACE_T* scratch, int split) {
         int total = M * N * split;
         int gid = GID;
         if (gid >= total) return;
@@ -195,26 +284,89 @@ ACE_KERNEL(ags_linear_quant,
         int c0 = s * nchunks / split;
         int c1 = (s + 1) * nchunks / split;
         int nb = (K + 31) >> 5;
-        if (fmt >= 2 && fmt <= 4) nb = (K + 255) >> 8;
+        if (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6) nb = (K + 255) >> 8;
         float acc = 0.0f;
-        for (int c = c0; c < c1; c++) {
-            int k0 = c << 3;
-            float xv[8];
-            for (int u = 0; u < 8; u++) {
-                float v = 0.0f;
-                if (k0 + u < K) v = k_to_float(X[m * K + k0 + u]);
-                xv[u] = v;
+        if (fmt == 0) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q8_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
             }
-            float d = 0.0f;
-            switch (fmt) {
-                case 0: d = ags_dot_q8_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]); break;
-                case 1: d = ags_dot_q4_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]); break;
-                case 2: d = ags_dot_q4k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]); break;
-                case 3: d = ags_dot_q5k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]); break;
-                case 4: d = ags_dot_q6k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]); break;
-                default: d = ags_dot_q5_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]); break;
+        } else if (fmt == 1) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q4_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
             }
-            acc += d;
+        } else if (fmt == 2) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q4k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 3) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q5k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 4) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q6k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 5) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q5_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 6) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_iq4xs(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 7) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_iq4nl(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_bf16(Wq, row, k0, K, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
         }
         if (split == 1) {
             Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
@@ -225,7 +377,7 @@ ACE_KERNEL(ags_linear_quant,
 )
 
 ACE_KERNEL(ags_linear_reduce,
-    void ags_linear_reduce(int M, int N, int split, T* scratch, T* bias, T* Y) {
+    void ags_linear_reduce(int M, int N, int split, ACE_T* scratch, ACE_T* bias, ACE_T* Y) {
         int total = M * N;
         int gid = GID;
         if (gid >= total) return;
@@ -240,8 +392,8 @@ ACE_KERNEL(ags_linear_reduce,
 )
 
 ACE_KERNEL(ags_linear_f32,
-    void ags_linear_f32(int M, int N, int K, T* X, T* W, T* bias, T* Y,
-                        T* scratch, int split) {
+    void ags_linear_f32(int M, int N, int K, ACE_T* X, ACE_T* W, ACE_T* bias, ACE_T* Y,
+                        ACE_T* scratch, int split) {
         int total = M * N * split;
         int gid = GID;
         if (gid >= total) return;
@@ -271,8 +423,8 @@ ACE_KERNEL(ags_linear_f32,
 )
 
 ACE_KERNEL_MIXED(ags_linear_f16,
-    void ags_linear_f16(int M, int N, int K, T* X, T2* W, T* bias, T* Y,
-                        T* scratch, int split) {
+    void ags_linear_f16(int M, int N, int K, ACE_T* X, ACE_T2* W, ACE_T* bias, ACE_T* Y,
+                        ACE_T* scratch, int split) {
         int total = M * N * split;
         int gid = GID;
         if (gid >= total) return;
@@ -313,7 +465,7 @@ using agserve::core::StatusCode;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
-using agserve::modules::LaunchKernel;
+using agserve::modules::LaunchKernelAsync;
 
 class GemmModule final : public ComputeModule {
 public:
@@ -359,24 +511,24 @@ public:
         if (args->format == QuantFormat::kF32) {
             void* kargs[] = {&M, &N, &K, x, w, bias, y, scratch, &split_i};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, sizeof(int)};
-            err = LaunchKernel(dev, _ace_get_ags_linear_f32(), ACE_DTYPE_FLOAT32,
+            err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f32(), ACE_DTYPE_FLOAT32,
                                static_cast<size_t>(mn * split), 256, kargs, sizes, 9);
             if (err == ACE_OK && split > 1) {
                 void* rargs[] = {&M, &N, &split_i, scratch, bias, y};
                 int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-                err = LaunchKernel(dev, _ace_get_ags_linear_reduce(), ACE_DTYPE_FLOAT32,
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_reduce(), ACE_DTYPE_FLOAT32,
                                    static_cast<size_t>(mn), 256, rargs, rsizes, 6);
             }
         } else if (args->format == QuantFormat::kF16) {
             void* kargs[] = {&M, &N, &K, x, w, bias, y, scratch, &split_i};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, sizeof(int)};
-            err = LaunchKernel(dev, _ace_get_ags_linear_f16(), ACE_DTYPE_FLOAT32,
+            err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f16(), ACE_DTYPE_FLOAT32,
                                static_cast<size_t>(mn * split), 256, kargs, sizes, 9,
                                ACE_DTYPE_FLOAT16);
             if (err == ACE_OK && split > 1) {
                 void* rargs[] = {&M, &N, &split_i, scratch, bias, y};
                 int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-                err = LaunchKernel(dev, _ace_get_ags_linear_reduce(), ACE_DTYPE_FLOAT32,
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_reduce(), ACE_DTYPE_FLOAT32,
                                    static_cast<size_t>(mn), 256, rargs, rsizes, 6);
             }
         } else {
@@ -388,6 +540,9 @@ public:
                 case QuantFormat::kQ5_K: fmt = 3; break;
                 case QuantFormat::kQ6_K: fmt = 4; break;
                 case QuantFormat::kQ5_0: fmt = 5; break;
+                case QuantFormat::kIQ4_XS: fmt = 6; break;
+                case QuantFormat::kIQ4_NL: fmt = 7; break;
+                case QuantFormat::kBF16: fmt = 8; break;
                 default: break;
             }
             if (fmt < 0) {
@@ -396,12 +551,12 @@ public:
             void* kargs[] = {&M, &N, &K, &fmt, x, w, bias, y, scratch, &split_i};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                            0, 0, 0, 0, 0, sizeof(int)};
-            err = LaunchKernel(dev, _ace_get_ags_linear_quant(), ACE_DTYPE_FLOAT32,
+            err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_quant(), ACE_DTYPE_FLOAT32,
                                static_cast<size_t>(mn * split), 256, kargs, sizes, 10);
             if (err == ACE_OK && split > 1) {
                 void* rargs[] = {&M, &N, &split_i, scratch, bias, y};
                 int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-                err = LaunchKernel(dev, _ace_get_ags_linear_reduce(), ACE_DTYPE_FLOAT32,
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_reduce(), ACE_DTYPE_FLOAT32,
                                    static_cast<size_t>(mn), 256, rargs, rsizes, 6);
             }
         }

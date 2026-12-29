@@ -63,6 +63,7 @@ public:
     Status Upload(const void* data, size_t n);
     Status Download(void* data, size_t n) const;
     Status Zero();
+    Status ZeroRange(size_t offset, size_t n);
 
     // Copy `n` bytes from another device buffer into this buffer (supports
     // cross-device transport through agCompute's ace_buffer_copy).

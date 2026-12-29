@@ -8,7 +8,7 @@ agServe 是一个以 C++20 编写的大模型推理引擎，**以 [agCompute](..
 
 - **唯一后端**：所有算子内核通过 agCompute 的 `ACE_KERNEL` 编写并由其动态后端执行，引擎自身不直接调用 CUDA/Vulkan 等原生 API。
 - **分层架构**：`core` 纯接口层 → `modules` 自注册计算模块层 → `runtime` 运行时层 → `apps` 应用层。
-- **多模型**：支持 GGUF（v2/v3）格式，当前覆盖 Qwen2/Llama/Mistral 架构（RMSNorm + RoPE + GQA + SwiGLU）。
+- **多模型**：支持 GGUF（v2/v3）格式，覆盖 Qwen2/Llama/Mistral 架构（RMSNorm + RoPE + GQA + SwiGLU）与 Qwen4exp 混合架构（四流超连接 + GDN/QSA + 稀疏 MoE + PLE）；量化类型覆盖 F32/F16/Q8_0/Q4_0/Q5_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/BF16。
 - **多请求并发**：continuous batching 调度，prefill 按 token 预算分块，decode 多请求合批。
 - **分页 KV 缓存**：共享 block 池，按层/设备分片，块表按序列维护。
 - **多设备运行**：`single`（单设备）、`layer`（按层流水线）、`tensor`（按头/行切分）。
@@ -25,6 +25,7 @@ core/        # 纯接口层：Status/类型/算子契约/模块抽象/自注册�
   src/
 modules/     # 核心扩展目录：一个目录一个行业对齐的计算模块，模块自注册
   attention/ embedding/ elementwise/ feed_forward/ gemm/ rmsnorm/ rope/
+  hyper_connection/ gated_deltanet/ sparse_attention/ mixture_of_experts/ per_layer_embedding/
 runtime/     # 运行时：GGUF 解析、分词器、模型加载、分页 KV、调度、引擎
   include/agserve/runtime/engine.h
   src/
@@ -47,7 +48,7 @@ models/      # 本地模型文件（git 忽略）
 - 通过 `AGSERVE_REGISTER_MODULE(ModuleType)` 静态自注册；
 - 通过 `ModuleInfo.name` 声明行业对齐的模块名。
 
-当前已注册模块：`attention`（`paged_attention` + `paged_kv_append`）、`embedding`、`elementwise`、`feed_forward`、`gemm`、`rmsnorm`、`rope`。
+当前已注册模块：`attention`（`paged_attention` + `paged_kv_append`）、`embedding`、`elementwise`、`feed_forward`、`gemm`、`rmsnorm`、`rope`、`hyper_connection`、`gated_deltanet`、`sparse_attention`、`mixture_of_experts`、`per_layer_embedding`。
 
 > 说明：分页 KV 缓存的**存储与块管理**属于运行时（`runtime/src/kv_cache.*`），作为计算模块的 Attention 只负责 `paged_kv_append` 与 `paged_attention` 这两个算子内核。
 
@@ -60,7 +61,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-构建产物在 `build/bin/`（`agserve`、`agserve-server`、`test_modules`、`test_engine_e2e`）。
+构建产物在 `build/bin/`（`agserve`、`agserve-server`、`q4_verify`、`test_modules`、`test_engine_e2e`）。
 
 管理控制台（可选，需要 Node.js 与 npm）：
 

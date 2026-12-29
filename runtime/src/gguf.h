@@ -69,6 +69,37 @@ private:
 // GGML tensor type helpers.
 bool GgmlTypeToQuant(uint32_t ggml_type, core::QuantFormat* out);
 bool GgmlTypeBytes(uint32_t ggml_type, uint64_t n_elements, size_t* out_bytes);
+// Bytes needed for one row of `cols` elements (cols is the innermost GGML dim).
+bool GgmlTypeRowBytes(uint32_t ggml_type, uint64_t cols, size_t* out_bytes);
 const char* GgmlTypeName(uint32_t ggml_type);
+
+// A tensor located in one shard of a (possibly split) GGUF model.
+struct GgufTensorRef {
+    const GgufFile* file = nullptr;
+    const GgufTensorInfo* info = nullptr;
+};
+
+// Multi-shard GGUF model view: merges metadata (from the first shard) and
+// tensor directories of all shards into one virtual file. Shards are found
+// next to `path` either by split metadata or, for a directory path, by
+// scanning every *.gguf header for a matching split set.
+class GgufCollection {
+public:
+    static core::Result<std::unique_ptr<GgufCollection>> Open(const std::string& path);
+    ~GgufCollection();
+
+    const GgufValue* Get(const std::string& key) const;
+    const GgufTensorRef* Tensor(const std::string& name) const;
+    const uint8_t* Data(const GgufTensorRef& ref) const;
+    size_t Bytes(const GgufTensorRef& ref) const;
+    const std::vector<GgufTensorRef>& tensors() const { return tensors_; }
+    const GgufFile* primary() const { return files_.empty() ? nullptr : files_[0].get(); }
+
+private:
+    GgufCollection() = default;
+    std::vector<std::unique_ptr<GgufFile>> files_;
+    std::vector<GgufTensorRef> tensors_;
+    std::map<std::string, size_t> index_;
+};
 
 }  // namespace agserve::runtime

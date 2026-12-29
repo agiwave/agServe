@@ -6,6 +6,10 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <algorithm>
+#include <set>
 
 namespace agserve::runtime {
 
@@ -96,6 +100,9 @@ bool GgmlTypeToQuant(uint32_t ggml_type, core::QuantFormat* out) {
         case 12: *out = core::QuantFormat::kQ4_K; return true;
         case 13: *out = core::QuantFormat::kQ5_K; return true;
         case 14: *out = core::QuantFormat::kQ6_K; return true;
+        case 20: *out = core::QuantFormat::kIQ4_NL; return true;
+        case 23: *out = core::QuantFormat::kIQ4_XS; return true;
+        case 30: *out = core::QuantFormat::kBF16; return true;
         default: return false;
     }
 }
@@ -112,11 +119,18 @@ bool GgmlTypeBytes(uint32_t ggml_type, uint64_t n_elements, size_t* out_bytes) {
         case 12: block_elems = 256; block_bytes = 144; break;  // Q4_K
         case 13: block_elems = 256; block_bytes = 176; break;  // Q5_K
         case 14: block_elems = 256; block_bytes = 210; break;  // Q6_K
+        case 20: block_elems = 32; block_bytes = 18; break;    // IQ4_NL
+        case 23: block_elems = 256; block_bytes = 136; break;  // IQ4_XS
+        case 30: block_elems = 1; block_bytes = 2; break;      // BF16
         default: return false;
     }
     if (n_elements % block_elems != 0) return false;
     *out_bytes = static_cast<size_t>((n_elements / block_elems) * block_bytes);
     return true;
+}
+
+bool GgmlTypeRowBytes(uint32_t ggml_type, uint64_t cols, size_t* out_bytes) {
+    return GgmlTypeBytes(ggml_type, cols, out_bytes);
 }
 
 const char* GgmlTypeName(uint32_t ggml_type) {
@@ -134,6 +148,9 @@ const char* GgmlTypeName(uint32_t ggml_type) {
         case 12: return "Q4_K";
         case 13: return "Q5_K";
         case 14: return "Q6_K";
+        case 20: return "IQ4_NL";
+        case 23: return "IQ4_XS";
+        case 30: return "BF16";
         default: return TypeName(ggml_type);
     }
 }
@@ -282,6 +299,180 @@ size_t GgufFile::TensorBytes(const GgufTensorInfo& info) const {
     size_t bytes = 0;
     if (!GgmlTypeBytes(info.type, info.n_elements, &bytes)) return 0;
     return bytes;
+}
+
+// ---------------------------------------------------------------------------
+// GgufCollection: multi-shard GGUF model view
+// ---------------------------------------------------------------------------
+
+GgufCollection::~GgufCollection() = default;
+
+const GgufValue* GgufCollection::Get(const std::string& key) const {
+    const GgufFile* f = primary();
+    return f ? f->Get(key) : nullptr;
+}
+
+const GgufTensorRef* GgufCollection::Tensor(const std::string& name) const {
+    auto it = index_.find(name);
+    if (it == index_.end()) return nullptr;
+    return &tensors_[it->second];
+}
+
+const uint8_t* GgufCollection::Data(const GgufTensorRef& ref) const {
+    return ref.file->TensorData(*ref.info);
+}
+
+size_t GgufCollection::Bytes(const GgufTensorRef& ref) const {
+    return ref.file->TensorBytes(*ref.info);
+}
+
+namespace {
+
+int SplitNo(const GgufFile& f) {
+    if (const GgufValue* v = f.Get("split.no")) return static_cast<int>(v->AsI64());
+    return 0;
+}
+
+int SplitCount(const GgufFile& f) {
+    if (const GgufValue* v = f.Get("split.count")) return static_cast<int>(v->AsI64());
+    return 1;
+}
+
+bool FileIsGguf(const std::string& path) {
+    if (path.size() < 5 || path.compare(path.size() - 5, 5, ".gguf") != 0) return false;
+    return true;
+}
+
+std::vector<std::string> ListGgufFiles(const std::string& dir) {
+    std::vector<std::string> out;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return out;
+    while (dirent* e = readdir(d)) {
+        std::string name = e->d_name;
+        if (!FileIsGguf(name)) continue;
+        out.push_back((dir == "/" ? "" : dir) + "/" + name);
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::string DirName(const std::string& path) {
+    size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return path.substr(0, slash);
+}
+
+}  // namespace
+
+core::Result<std::unique_ptr<GgufCollection>> GgufCollection::Open(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) {
+        return core::Status::Error(core::StatusCode::kIOError, "cannot stat model path: " + path);
+    }
+    std::string dir = path;
+    std::vector<std::string> candidates;
+    if (S_ISDIR(st.st_mode)) {
+        dir = path;
+        candidates = ListGgufFiles(dir);
+    } else {
+        dir = DirName(path);
+        candidates = ListGgufFiles(dir);
+    }
+    if (candidates.empty()) {
+        return core::Status::Error(core::StatusCode::kIOError, "no .gguf files under: " + dir);
+    }
+    // Open headers of the shard set. For a file path, prefer the given file as
+    // shard 0; otherwise select the split.no==0 qwen4exp shard (or the first
+    // standalone file).
+    auto collection = std::unique_ptr<GgufCollection>(new GgufCollection());
+    struct Header {
+        std::string path;
+        std::unique_ptr<GgufFile> file;
+        int split_no = 0;
+        int split_count = 1;
+        bool is_qwen4 = false;
+        std::string arch;
+    };
+    std::vector<Header> headers;
+    // Avoid opening huge unrelated files unnecessarily: parse only header is
+    // not available, so mmap is cheap (virtual memory) and headers are tiny.
+    for (const auto& c : candidates) {
+        auto r = GgufFile::Open(c);
+        if (!r.ok()) continue;
+        Header h;
+        h.path = c;
+        h.file = std::move(r.value());
+        h.split_no = SplitNo(*h.file);
+        h.split_count = SplitCount(*h.file);
+        const GgufValue* arch = h.file->Get("general.architecture");
+        h.arch = arch ? arch->AsStr() : "";
+        h.is_qwen4 = h.arch == "qwen4exp";
+        headers.push_back(std::move(h));
+    }
+    if (headers.empty()) {
+        return core::Status::Error(core::StatusCode::kInvalidArgument, "no readable GGUF file under: " + dir);
+    }
+    // Choose shard 0.
+    int start_idx = -1;
+    if (S_ISDIR(st.st_mode)) {
+        // Prefer a qwen4exp split.no==0 shard, else any split.no==0, else first.
+        for (size_t i = 0; i < headers.size(); ++i) {
+            if (headers[i].is_qwen4 && headers[i].split_no == 0) { start_idx = static_cast<int>(i); break; }
+        }
+        if (start_idx < 0) {
+            for (size_t i = 0; i < headers.size(); ++i) {
+                if (headers[i].split_no == 0) { start_idx = static_cast<int>(i); break; }
+            }
+        }
+        if (start_idx < 0) start_idx = 0;
+    } else {
+        for (size_t i = 0; i < headers.size(); ++i) {
+            if (headers[i].path == path) { start_idx = static_cast<int>(i); break; }
+        }
+        if (start_idx < 0) start_idx = 0;
+    }
+    int split_count = headers[static_cast<size_t>(start_idx)].split_count;
+    bool start_is_qwen4 = headers[static_cast<size_t>(start_idx)].is_qwen4;
+    std::vector<int> chosen_index(static_cast<size_t>(split_count), -1);
+    chosen_index[0] = start_idx;
+    // Fill missing shards by matching split.no within same architecture family.
+    for (int no = 1; no < split_count; ++no) {
+        for (size_t i = 0; i < headers.size(); ++i) {
+            if (static_cast<int>(i) == start_idx) continue;
+            if (headers[i].split_no != no) continue;
+            if (headers[i].split_count != split_count) continue;
+            // Continuation shards may omit general.architecture entirely; only
+            // reject a shard that explicitly declares a different architecture.
+            if (start_is_qwen4 && !headers[i].arch.empty() && !headers[i].is_qwen4) continue;
+            chosen_index[static_cast<size_t>(no)] = static_cast<int>(i);
+            break;
+        }
+    }
+    // Keep only the selected shards (in split.no order) in collection->files_.
+    std::vector<std::unique_ptr<GgufFile>> ordered;
+    for (int no = 0; no < split_count; ++no) {
+        int idx = chosen_index[static_cast<size_t>(no)];
+        if (idx >= 0) ordered.push_back(std::move(headers[static_cast<size_t>(idx)].file));
+    }
+    if (ordered.empty()) {
+        return core::Status::Error(core::StatusCode::kInvalidArgument, "no usable GGUF shards under: " + dir);
+    }
+    collection->files_ = std::move(ordered);
+    for (const auto& f : collection->files_) {
+        for (const auto& t : f->tensors()) {
+            // First shard wins on duplicate names (split files should not have
+            // duplicates, but guard against directory sets with related files).
+            if (collection->index_.count(t.name)) continue;
+            GgufTensorRef ref;
+            ref.file = f.get();
+            ref.info = f->Tensor(t.name);
+            collection->index_[t.name] = collection->tensors_.size();
+            collection->tensors_.push_back(ref);
+        }
+    }
+    return collection;
 }
 
 }  // namespace agserve::runtime

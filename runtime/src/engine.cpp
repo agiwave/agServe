@@ -24,6 +24,7 @@
 #include "agserve/core/registry.h"
 #include "kv_cache.h"
 #include "model.h"
+#include "qwen4.h"
 #include "sampler.h"
 #include "tokenizer.h"
 
@@ -140,6 +141,7 @@ struct Engine::Impl {
         std::string pending_bytes;
         std::string output_text;
         int32_t prefill_tokens = 0;
+        int32_t q4_slot = -1;
         double enqueue_time = 0.0;
         double first_token_time = 0.0;
         double end_time = 0.0;
@@ -150,6 +152,12 @@ struct Engine::Impl {
     PlacementMode placement = PlacementMode::kSingle;
     std::unique_ptr<Model> model;
     std::unique_ptr<PagedKVCache> kv_cache;
+    // Qwen4 (qwen4exp) dedicated runtime path.
+    std::unique_ptr<Qwen4Model> q4_model;
+    std::unique_ptr<Qwen4KvCache> q4_kv;
+    std::unique_ptr<Qwen4Executor> q4_exec;
+    std::vector<Qwen4SlotState> q4_slots;
+    std::vector<int> q4_free_slots;
     std::vector<Workspace> ws;
 
     ComputeModule* gemm_mod = nullptr;
@@ -212,6 +220,7 @@ struct Engine::Impl {
                         const std::vector<int32_t>& positions,
                         const std::vector<int32_t>& seq_ids_host,
                         const std::vector<int32_t>& sample_rows,
+                        const std::vector<int32_t>& state_slots,
                         const std::vector<int32_t>& block_table_host, int n_batch_seqs,
                         std::vector<float>* logits_out);
 
@@ -280,6 +289,55 @@ Status Engine::Impl::Init(const EngineOptions& options) {
     if (placement == PlacementMode::kLayerPipeline && devices.size() > 1 &&
         static_cast<int>(devices.size()) > 0) {
         // Validated against layer count after model load.
+    }
+
+    // Qwen4 (qwen4exp) uses its own native GGUF weights, paged KV cache and
+    // stateful recurrent kernels through the same self-registered modules.
+    bool is_qwen4 = false;
+    {
+        auto coll = GgufCollection::Open(opts.model_path);
+        if (coll.ok()) {
+            const GgufFile* f = coll.value()->primary();
+            const GgufValue* arch = f ? f->Get("general.architecture") : nullptr;
+            is_qwen4 = arch && arch->AsStr() == "qwen4exp";
+        }
+    }
+    if (is_qwen4) {
+        auto meta = LoadQwen4Meta(opts.model_path, devices, opts.context_length, opts.verbose);
+        if (!meta.ok()) return meta.status();
+        model = std::move(meta.value());
+        const ModelConfig& cfg = model->config;
+        hidden = cfg.hidden_size;
+        n_heads = cfg.n_heads;
+        n_kv_heads = cfg.n_kv_heads;
+        head_dim = cfg.head_dim;
+        n_layers = cfg.n_layers;
+        vocab = cfg.vocab_size;
+        max_positions = model->max_positions;
+        max_tokens = std::max<int32_t>(1, opts.max_batch_tokens);
+        max_seqs = std::max<int32_t>(1, opts.max_sequences);
+        int kv_block_size = opts.kv_block_size > 0 ? opts.kv_block_size : 16;
+        int kv_blocks = opts.kv_blocks > 0 ? opts.kv_blocks : 256;
+        Status st = LoadQwen4Runtime(opts.model_path, *devices[0], &q4_model, opts.verbose);
+        if (!st.ok()) return st;
+        int n_qsa = 0;
+        for (const auto& lw : q4_model->layers) if (lw.is_qsa) ++n_qsa;
+        q4_kv = std::make_unique<Qwen4KvCache>();
+        st = q4_kv->Init(*devices[0], n_qsa, q4_model->cfg.qsa_kv_heads,
+                         q4_model->cfg.qsa_head_dim, kv_block_size, kv_blocks);
+        if (!st.ok()) return st;
+        max_blocks_per_seq = q4_kv->max_blocks_per_seq(max_positions);
+        if (max_blocks_per_seq <= 0) {
+            return Status::Error(StatusCode::kInvalidArgument, "invalid Qwen4 KV geometry");
+        }
+        auto exec_res = Qwen4Executor::Create(*q4_model, *devices[0], max_tokens, max_seqs,
+                                              max_blocks_per_seq, kv_block_size, *q4_kv);
+        if (!exec_res.ok()) return exec_res.status();
+        q4_exec = std::move(exec_res.value());
+        q4_slots.resize(static_cast<size_t>(max_seqs));
+        q4_free_slots.resize(static_cast<size_t>(max_seqs));
+        for (int i = 0; i < max_seqs; ++i) q4_free_slots[static_cast<size_t>(i)] = i;
+        return Status::Ok();
     }
 
     auto model_result = Model::Load(opts.model_path, devices, placement, opts.context_length,
@@ -759,8 +817,15 @@ Status Engine::Impl::ForwardBatch(const std::vector<int32_t>& tokens,
                                   const std::vector<int32_t>& positions,
                                   const std::vector<int32_t>& seq_ids_host,
                                   const std::vector<int32_t>& sample_rows,
+                                  const std::vector<int32_t>& state_slots,
                                   const std::vector<int32_t>& block_table_host, int n_batch_seqs,
                                   std::vector<float>* logits_out) {
+    if (q4_exec) {
+        return q4_exec->ForwardBatch(tokens, positions, seq_ids_host, sample_rows,
+                                     state_slots, block_table_host, n_batch_seqs,
+                                     q4_slots, logits_out);
+    }
+    (void)state_slots;
     (void)n_batch_seqs;
     const int m = static_cast<int>(tokens.size());
     const int ndev = static_cast<int>(devices.size());
@@ -921,10 +986,10 @@ Status Engine::Impl::ForwardBatch(const std::vector<int32_t>& tokens,
 }
 
 bool Engine::Impl::EnsureBlocks(SequenceState& seq, int end_pos) {
-    int block_size = kv_cache->block_size();
+    int block_size = q4_kv ? q4_kv->block_size() : kv_cache->block_size();
     int needed = (end_pos + block_size - 1) / block_size;
     while (static_cast<int>(seq.blocks.size()) < needed) {
-        int id = kv_cache->AllocBlock();
+        int id = q4_kv ? q4_kv->AllocBlock() : kv_cache->AllocBlock();
         if (id < 0) return false;
         seq.blocks.push_back(id);
         kv_blocks_used.fetch_add(1, std::memory_order_relaxed);
@@ -1007,10 +1072,18 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
         seq.callback(ev);
     }
     for (int b : seq.blocks) {
-        kv_cache->FreeBlock(b);
+        if (q4_kv) q4_kv->FreeBlock(b);
+        else kv_cache->FreeBlock(b);
         kv_blocks_used.fetch_sub(1, std::memory_order_relaxed);
     }
     seq.blocks.clear();
+    if (q4_exec && seq.q4_slot >= 0) {
+        q4_exec->ResetSlot(seq.q4_slot);
+        q4_slots[static_cast<size_t>(seq.q4_slot)] = Qwen4SlotState{};
+        q4_slots[static_cast<size_t>(seq.q4_slot)].in_use = false;
+        q4_free_slots.push_back(seq.q4_slot);
+        seq.q4_slot = -1;
+    }
     completed_text[seq.id] = seq.output_text;
     completed_stats[seq.id] = stats;
 }
@@ -1038,9 +1111,21 @@ Status Engine::Impl::Step() {
     std::vector<int32_t> tokens;
     std::vector<int32_t> positions;
     std::vector<int32_t> seq_ids;
+    std::vector<int32_t> state_slots;
     std::vector<int32_t> sample_rows;
     std::vector<Chosen> chosen;
     int n_batch_seqs = 0;
+    auto acquire_q4_slot = [&](SequenceState& seq) -> bool {
+        if (!q4_exec) return true;
+        if (seq.q4_slot >= 0) return true;
+        if (q4_free_slots.empty()) return false;
+        seq.q4_slot = q4_free_slots.back();
+        q4_free_slots.pop_back();
+        q4_exec->ResetSlot(seq.q4_slot);
+        q4_slots[static_cast<size_t>(seq.q4_slot)] = Qwen4SlotState{};
+        q4_slots[static_cast<size_t>(seq.q4_slot)].in_use = true;
+        return true;
+    };
 
     for (auto& up : active) {
         SequenceState& seq = *up;
@@ -1070,12 +1155,17 @@ Status Engine::Impl::Step() {
                 if (chosen.empty()) continue;
                 break;
             }
+            if (!acquire_q4_slot(seq)) {
+                if (chosen.empty()) continue;
+                break;
+            }
             int slot = n_batch_seqs++;
             bool sample = (seq.prompt_filled + take == static_cast<int>(seq.prompt.size()));
             for (int i = 0; i < take; ++i) {
                 tokens.push_back(seq.prompt[static_cast<size_t>(seq.prompt_filled + i)]);
                 positions.push_back(seq.kv_len + i);
                 seq_ids.push_back(slot);
+                state_slots.push_back(seq.q4_slot);
             }
             Chosen c;
             c.seq = &seq;
@@ -1100,10 +1190,12 @@ Status Engine::Impl::Step() {
                 continue;
             }
             if (!EnsureBlocks(seq, pos + 1)) continue;
+            if (!acquire_q4_slot(seq)) continue;
             int slot = n_batch_seqs++;
             tokens.push_back(seq.pending_token);
             positions.push_back(pos);
             seq_ids.push_back(slot);
+            state_slots.push_back(seq.q4_slot);
             Chosen c;
             c.seq = &seq;
             c.sample = true;
@@ -1154,8 +1246,8 @@ Status Engine::Impl::Step() {
     }
 
     std::vector<float> logits;
-    Status st = ForwardBatch(tokens, positions, seq_ids, sample_rows, block_table_host,
-                             n_batch_seqs, &logits);
+    Status st = ForwardBatch(tokens, positions, seq_ids, sample_rows, state_slots,
+                             block_table_host, n_batch_seqs, &logits);
     if (!st.ok()) return st;
 
     int sample_idx = 0;

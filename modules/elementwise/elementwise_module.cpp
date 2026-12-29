@@ -10,7 +10,7 @@
 #include "agserve/core/registry.h"
 
 ACE_KERNEL(ags_add,
-    void ags_add(int n, T* a, T* b, T* out) {
+    void ags_add(int n, ACE_T* a, ACE_T* b, ACE_T* out) {
         int i = GID;
         if (i >= n) return;
         out[i] = k_from_float(k_to_float(a[i]) + k_to_float(b[i]));
@@ -29,7 +29,7 @@ using agserve::core::StatusCode;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
-using agserve::modules::LaunchKernel;
+using agserve::modules::LaunchKernelAsync;
 
 class ElementwiseModule final : public ComputeModule {
 public:
@@ -48,7 +48,7 @@ public:
         int n = static_cast<int>(args->n);
         void* kargs[] = {&n, AceBuffer(args->a), AceBuffer(args->b), AceBuffer(args->out)};
         int sizes[] = {sizeof(int), 0, 0, 0};
-        ace_error_t err = LaunchKernel(AceDevice(call.device), _ace_get_ags_add(),
+        ace_error_t err = LaunchKernelAsync(AceDevice(call.device), call.stream, _ace_get_ags_add(),
                                        ACE_DTYPE_FLOAT32, static_cast<size_t>(n), 256,
                                        kargs, sizes, 4);
         return CheckAce(err, "add launch");

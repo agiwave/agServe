@@ -5,10 +5,12 @@
 // headers stay backend-agnostic.
 
 #include <ace.h>
+#include <ace_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "agserve/core/op.h"
 #include "agserve/core/status.h"
@@ -49,13 +51,59 @@ inline ace_launch_config_t MakeLaunch1D(size_t threads, size_t block) {
     return cfg;
 }
 
+inline std::vector<size_t> ToArgSizes(const int* sizes, int nargs) {
+    std::vector<size_t> out(static_cast<size_t>(nargs > 0 ? nargs : 0));
+    for (int i = 0; i < nargs; ++i) out[static_cast<size_t>(i)] = static_cast<size_t>(sizes[i]);
+    return out;
+}
+
 inline ace_error_t LaunchKernel(ace_device_t dev, ace_kernel_t kernel,
                                 ace_dtype_t dtype, size_t threads, size_t block,
-                                void** args, int* sizes, int nargs,
+                                void** args, const int* sizes, int nargs,
                                 ace_dtype_t dtype2 = ACE_DTYPE_AUTO) {
     ace_launch_config_t cfg = MakeLaunch1D(threads, block);
     cfg.dtype2 = dtype2;
-    return ace_kernel_launch(dev, kernel, dtype, &cfg, args, sizes, nargs);
+    std::vector<size_t> sz = ToArgSizes(sizes, nargs);
+    return ace_kernel_launch(dev, kernel, dtype, &cfg, args, sz.data(), nargs);
+}
+
+// Generic multi-dimensional launch configuration.
+inline ace_launch_config_t MakeLaunch3D(size_t gx, size_t gy, size_t gz,
+                                        size_t bx, size_t by, size_t bz,
+                                        size_t shared_mem = 0) {
+    ace_launch_config_t cfg{};
+    cfg.grid[0] = gx ? gx : 1;
+    cfg.grid[1] = gy ? gy : 1;
+    cfg.grid[2] = gz ? gz : 1;
+    cfg.block[0] = bx ? bx : 1;
+    cfg.block[1] = by ? by : 1;
+    cfg.block[2] = bz ? bz : 1;
+    cfg.shared_mem = shared_mem;
+    cfg.dtype2 = ACE_DTYPE_AUTO;
+    return cfg;
+}
+
+// Launch on an optional asynchronous stream. With a null stream this is the
+// synchronous default-stream launch; with a stream created by the host it
+// enqueues the kernel without blocking the caller.
+inline ace_error_t LaunchKernelEx(ace_device_t dev, void* stream, ace_kernel_t kernel,
+                                  ace_dtype_t dtype, ace_launch_config_t cfg,
+                                  void** args, const int* sizes, int nargs) {
+    std::vector<size_t> sz = ToArgSizes(sizes, nargs);
+    if (!stream) {
+        return ace_kernel_launch(dev, kernel, dtype, &cfg, args, sz.data(), nargs);
+    }
+    return ace_kernel_launch_async(dev, kernel, dtype, &cfg, args, sz.data(), nargs,
+                                   reinterpret_cast<ace_stream_t>(stream));
+}
+
+inline ace_error_t LaunchKernelAsync(ace_device_t dev, void* stream, ace_kernel_t kernel,
+                                     ace_dtype_t dtype, size_t threads, size_t block,
+                                     void** args, const int* sizes, int nargs,
+                                     ace_dtype_t dtype2 = ACE_DTYPE_AUTO) {
+    ace_launch_config_t cfg = MakeLaunch1D(threads, block);
+    cfg.dtype2 = dtype2;
+    return LaunchKernelEx(dev, stream, kernel, dtype, cfg, args, sizes, nargs);
 }
 
 inline core::Status CheckAce(ace_error_t err, const char* what) {

@@ -10,7 +10,7 @@
 #include "agserve/core/registry.h"
 
 ACE_KERNEL(ags_swiglu,
-    void ags_swiglu(int n, T* gate, T* up, T* out) {
+    void ags_swiglu(int n, ACE_T* gate, ACE_T* up, ACE_T* out) {
         int i = GID;
         if (i >= n) return;
         float g = k_to_float(gate[i]);
@@ -32,7 +32,7 @@ using agserve::core::SwiGLUArgs;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
-using agserve::modules::LaunchKernel;
+using agserve::modules::LaunchKernelAsync;
 
 class FeedForwardModule final : public ComputeModule {
 public:
@@ -51,7 +51,7 @@ public:
         int n = static_cast<int>(args->n);
         void* kargs[] = {&n, AceBuffer(args->gate), AceBuffer(args->up), AceBuffer(args->out)};
         int sizes[] = {sizeof(int), 0, 0, 0};
-        ace_error_t err = LaunchKernel(AceDevice(call.device), _ace_get_ags_swiglu(),
+        ace_error_t err = LaunchKernelAsync(AceDevice(call.device), call.stream, _ace_get_ags_swiglu(),
                                        ACE_DTYPE_FLOAT32, static_cast<size_t>(n), 256,
                                        kargs, sizes, 4);
         return CheckAce(err, "swiglu launch");

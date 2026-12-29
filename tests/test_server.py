@@ -260,8 +260,11 @@ def main():
         status, ov = http_json("GET", base + "/api/admin/overview")
         check(status == 200 and ov.get("service", {}).get("name") == "agServe", "admin overview works")
         mods = [m.get("name") for m in (ov.get("modules") or [])]
-        check(len(mods) == 7 and "attention" in mods and "gemm" in mods,
-              "overview lists 7 registered compute modules", str(mods))
+        expected_mods = {"attention", "embedding", "elementwise", "feed_forward", "gemm",
+                         "rmsnorm", "rope", "hyper_connection", "gated_deltanet",
+                         "sparse_attention", "mixture_of_experts", "per_layer_embedding"}
+        check(len(mods) == len(expected_mods) and expected_mods.issubset(set(mods)),
+              "overview lists 12 registered compute modules", str(mods))
         check((ov.get("kv_cache") or {}).get("blocks") == 48, "overview reports paged KV configuration",
               str(ov.get("kv_cache")))
         req_stats = ov.get("requests") or {}

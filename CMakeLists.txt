@@ -78,6 +78,11 @@ set(AGSERVE_MODULE_SOURCES
     modules/attention/attention_module.cpp
     modules/feed_forward/feed_forward_module.cpp
     modules/elementwise/elementwise_module.cpp
+    modules/hyper_connection/hyper_connection_module.cpp
+    modules/gated_deltanet/gated_deltanet_module.cpp
+    modules/sparse_attention/sparse_attention_module.cpp
+    modules/mixture_of_experts/mixture_of_experts_module.cpp
+    modules/per_layer_embedding/per_layer_embedding_module.cpp
 )
 
 add_library(agserve_modules STATIC ${AGSERVE_MODULE_SOURCES})
@@ -99,6 +104,8 @@ add_library(agserve_runtime SHARED
     runtime/src/kv_cache.cpp
     runtime/src/sampler.cpp
     runtime/src/engine.cpp
+    runtime/src/qwen4.cpp
+    runtime/src/qwen4_exec.cpp
 )
 target_include_directories(agserve_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
@@ -116,6 +123,15 @@ target_compile_options(agserve_runtime PRIVATE -Wall -Wextra)
 # ---------------------------------------------------------------------------
 add_subdirectory(apps/cli)
 add_subdirectory(apps/server)
+
+# Qwen4 numerical verification harness.
+add_executable(q4_verify tools/q4_verify.cpp)
+target_include_directories(q4_verify PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(q4_verify PRIVATE agserve_runtime agserve_ace_headers)
 
 # ---------------------------------------------------------------------------
 # Tests

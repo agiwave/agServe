@@ -17,6 +17,12 @@ enum class OpCode : int32_t {
     kPagedKVAppend = 6,
     kSwiGLU = 7,
     kAdd = 8,
+    kHyperConnection = 9,
+    kGatedDeltaNet = 10,
+    kSparseAttention = 11,
+    kMixtureOfExperts = 12,
+    kPerLayerEmbedding = 13,
+    kGatherRows = 14,
 };
 
 inline const char* OpCodeName(OpCode op) {
@@ -29,6 +35,12 @@ inline const char* OpCodeName(OpCode op) {
         case OpCode::kPagedKVAppend: return "paged_kv_append";
         case OpCode::kSwiGLU: return "swiglu";
         case OpCode::kAdd: return "add";
+        case OpCode::kHyperConnection: return "hyper_connection";
+        case OpCode::kGatedDeltaNet: return "gated_deltanet";
+        case OpCode::kSparseAttention: return "sparse_attention";
+        case OpCode::kMixtureOfExperts: return "mixture_of_experts";
+        case OpCode::kPerLayerEmbedding: return "per_layer_embedding";
+        case OpCode::kGatherRows: return "gather_rows";
         default: return "unknown";
     }
 }
@@ -146,6 +158,233 @@ struct OpCall {
     OpCode op = OpCode::kAdd;
     DeviceHandle device = nullptr;
     const void* args = nullptr;
+    // Optional asynchronous execution stream (opaque handle created through
+    // the backend bridge). nullptr means synchronous execution on the device's
+    // default stream.
+    void* stream = nullptr;
+};
+
+// Gather rows: dst[r, :] = src[idx[r], :].
+struct GatherRowsArgs {
+    BufferHandle src = nullptr;  // F32 [n_src_rows, dim]
+    BufferHandle idx = nullptr;  // I32 [n_rows]
+    BufferHandle dst = nullptr;  // F32 [n_rows, dim]
+    int64_t n_rows = 0;
+    int64_t dim = 0;
+};
+
+
+// ---------------------------------------------------------------------------
+// Hyper-connection ops (gated residual streams).
+// All buffers are F32. kind selects the sub-operation:
+//   0 repeat : src[M, D] -> out[M, hc, D]
+//   1 norm   : a=h[M, hc, D], b=weight[hc*D] -> out=hn[M, hc, D]
+//   2 down_act: in/out t[M*rank], out[i]=silu(out[i]/hc)
+//   3 mix    : a=u[M, hc, D], b=hn[M, hc, D] -> out=x[M, D]
+//   4 inject : a=h[M, hc, D] (in/out), b=y[M, D], c=raw[M, hc]
+//              h[c,d] += y[d] * 2*sigmoid(raw[c]/hc)
+// ---------------------------------------------------------------------------
+struct HyperConnectionArgs {
+    BufferHandle a = nullptr;
+    BufferHandle b = nullptr;
+    BufferHandle c = nullptr;
+    BufferHandle out = nullptr;
+    int64_t m = 0;       // tokens
+    int64_t d = 0;       // hidden size
+    int64_t hc = 4;      // stream count
+    int64_t rank = 0;    // low rank (down_act total elements derive from a/out size)
+    float eps = 1e-6f;
+    int32_t kind = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Gated delta-net mixer ops. kind selects the sub-operation:
+//   0 prep      : qkv[M, conv_dim] + conv_w[conv_dim*4] + hist -> h[M, conv_dim]
+//                 causal 4-tap conv then SiLU, plus L2 norm over the first
+//                 (hk+hk)*s_dim channels (per s_dim-wide head).
+//                 token_state_slot[M], token_local[M] identify per-sequence
+//                 state/history; hist has layout [state_slot][hist_stride]
+//                 (conv_dim*3 floats, channel-major [c*3+oldest..newest]).
+//   1 hist_upd  : advances conv history from qkv using per-batch-sequence
+//                 metadata (seq_state_slot, seq_tok_start, seq_tok_count).
+//   2 gates     : ba[M, 2*hv] (beta first, alpha second), dt_bias[hv],
+//                 ssm_a[hv] -> gate[M, hv], beta[M, hv]
+//   3 state_step: h[M, conv_dim], z[M, hv*S], gate[M,hv], beta[M,hv],
+//                 state[state_slot][state_stride] -> oc[M, hv*S]
+//                 (grouped q/k pairing qh = head / (hv/hk)).
+//   4 out_norm  : oc[M, hv*S], z[M, hv*S], norm[S] -> y[M, hv*S]
+// ---------------------------------------------------------------------------
+struct GatedDeltaNetArgs {
+    BufferHandle qkv = nullptr;        // F32 [M, conv_dim] or h
+    BufferHandle h = nullptr;          // F32 [M, conv_dim]
+    BufferHandle z = nullptr;          // F32 [M, hv*S]
+    BufferHandle oc = nullptr;         // F32 [M, hv*S]
+    BufferHandle y = nullptr;          // F32 [M, hv*S]
+    BufferHandle conv_w = nullptr;     // F32 [conv_dim * tap] or F16
+    BufferHandle hist = nullptr;       // F32 [state_slot][hist_stride]
+    BufferHandle state = nullptr;      // F32 [state_slot][state_stride]
+    BufferHandle ba = nullptr;         // F32 [M, 2*hv]
+    BufferHandle dt_bias = nullptr;    // F32 [hv]
+    BufferHandle ssm_a = nullptr;      // F32 [hv]
+    BufferHandle gate = nullptr;       // F32 [M, hv]
+    BufferHandle beta = nullptr;       // F32 [M, hv]
+    BufferHandle norm = nullptr;       // F32 [S]
+    BufferHandle token_state_slot = nullptr;  // I32 [M]
+    BufferHandle token_local = nullptr;       // I32 [M]
+    BufferHandle seq_state_slot = nullptr;    // I32 [n_batch_seqs]
+    BufferHandle seq_tok_start = nullptr;     // I32 [n_batch_seqs]
+    BufferHandle seq_tok_count = nullptr;     // I32 [n_batch_seqs]
+    int64_t m = 0;
+    int64_t conv_dim = 0;
+    int64_t hv = 32;
+    int64_t hk = 16;
+    int64_t s_dim = 128;
+    int64_t hist_stride = 0;   // elements per state slot
+    int64_t state_stride = 0;  // elements per state slot
+    int64_t layer_offset = 0;  // element offset for this layer within a slot
+    int64_t n_batch_seqs = 0;
+    int32_t tap = 4;
+    int32_t kind = 0;
+    int32_t conv_f16 = 0;      // 1 if conv_w is F16
+    float eps = 1e-6f;
+};
+
+// ---------------------------------------------------------------------------
+// Sparse attention (QSA + indexer) ops. kind selects:
+//   0 prep_qk      : normalize+rotate q and k from q_full / k_raw;
+//                    out q[M, n_head, D], k[M, kv_heads, D]
+//   1 prep_idx_q   : normalize+rotate indexer q -> idx_q[M, idx_heads, idx_dim]
+//   2 kv_append    : append fp16 k/v to paged cache ([block][kv_head][bs][D])
+//   3 index_append : raw indexer keys -> tail[3][idx_dim] + idx_mean[M, idx_dim]
+//   4 index_final  : idx_mean -> pooled/dead keys (normalize + NEOX RoPE)
+//   5 block_scores : per-token block scores into idx_scores[M, max_blocks+1]
+//   6 select       : per-token weighted top-k -> ids[M, width_cap], n_ids[M]
+//   7 attend_scores: softmax weights over selected cells -> attn_w[M, n_head, width_cap]
+//   8 attend_apply : weighted V sum + sigmoid gate on q_full second half -> out[M, n_head*D]
+// cos_table/sin_table are host-generated NEOX RoPE tables [max_pos, n_rot/2]
+// with angle = pos * theta^(-2*i/n_rot) (freq exponent -i/32 for n_rot=64).
+// ---------------------------------------------------------------------------
+struct SparseAttentionArgs {
+    BufferHandle q_full = nullptr;     // F32 [M, n_head*2*D]
+    BufferHandle k_raw = nullptr;      // F32 [M, kv_heads*D]
+    BufferHandle v_raw = nullptr;      // F32 [M, kv_heads*D]
+    BufferHandle q_norm = nullptr;     // F32 [D]
+    BufferHandle k_norm = nullptr;     // F32 [D]
+    BufferHandle q = nullptr;          // F32 [M, n_head, D]
+    BufferHandle k = nullptr;          // F32 [M, kv_heads, D]
+    BufferHandle idx_q_raw = nullptr;  // F32 [M, idx_heads*idx_dim]
+    BufferHandle idx_k_raw = nullptr;  // F32 [M, idx_dim]
+    BufferHandle idx_q_norm = nullptr; // F32 [idx_dim]
+    BufferHandle idx_k_norm = nullptr; // F32 [idx_dim]
+    BufferHandle idx_q = nullptr;      // F32 [M, idx_heads, idx_dim]
+    BufferHandle cos_table = nullptr;  // F32 [max_pos, n_rot/2]
+    BufferHandle sin_table = nullptr;  // F32 [max_pos, n_rot/2]
+    BufferHandle idx_mean = nullptr;   // F32 [M, idx_dim] scratch
+    BufferHandle k_cache = nullptr;    // uint16 paged [block][kv_head][bs][D]
+    BufferHandle v_cache = nullptr;
+    BufferHandle block_table = nullptr;  // I32 [n_batch_seqs, max_blocks]
+    BufferHandle positions = nullptr;    // I32 [M] absolute positions
+    BufferHandle seq_ids = nullptr;      // I32 [M] batch-local seq slot
+    BufferHandle token_state_slot = nullptr;  // I32 [M]
+    BufferHandle token_local = nullptr;       // I32 [M]
+    BufferHandle seq_state_slot = nullptr;    // I32 [n_batch_seqs]
+    BufferHandle seq_tok_start = nullptr;     // I32 [n_batch_seqs]
+    BufferHandle seq_tok_count = nullptr;     // I32 [n_batch_seqs]
+    BufferHandle idx_state = nullptr;         // F32 [state_slot][state_stride]
+    BufferHandle idx_scores = nullptr;        // F32 [M, max_blocks+1]
+    BufferHandle attn_w = nullptr;            // F32 [M, n_head, width_cap]
+    BufferHandle ids = nullptr;               // I32 [M, width_cap]
+    BufferHandle n_ids = nullptr;             // I32 [M]
+    BufferHandle out = nullptr;               // F32 [M, n_head*D]
+    int64_t m = 0;
+    int64_t n_head = 16;
+    int64_t kv_heads = 2;
+    int64_t head_dim = 256;
+    int64_t idx_heads = 4;
+    int64_t idx_dim = 128;
+    int64_t idx_block = 4;
+    int64_t idx_top_k = 2048;
+    int64_t n_rot = 64;
+    int64_t block_size = 16;
+    int64_t max_blocks = 0;
+    int64_t width_cap = 0;
+    int64_t n_batch_seqs = 0;
+    int64_t state_stride = 0;       // floats per state slot
+    int64_t tail_offset = 0;        // floats
+    int64_t dead_offset = 0;        // floats
+    int64_t pooled_offset = 0;      // floats
+    int64_t pooled_stride = 0;      // floats per pooled row (idx_dim)
+    float eps = 1e-6f;
+    int32_t kind = 0;
+};
+
+// ---------------------------------------------------------------------------
+// MoE ops. kind selects:
+//   0 router       : logits_packed[M, E + 1]? separate: router_logits[M,E] and
+//                    shared_logits[M,1] -> idx[M, top_k], w[M, top_k], sg[M]
+//   1 expert_gu    : x[M, D], idx[M, top_k], gate/up expert weights ->
+//                    gu[M, top_k, 2*inter]
+//   2 expert_act   : gu -> act[M, top_k, inter] (silu(gate)*up)
+//   3 expert_down  : act[M, top_k, inter], down expert weights ->
+//                    ye[M, top_k, D]
+//   4 merge        : ye, w, sg, shared_y -> y[M, D]
+// ---------------------------------------------------------------------------
+struct MixtureOfExpertsArgs {
+    BufferHandle x = nullptr;              // F32 [M, D]
+    BufferHandle router_logits = nullptr;  // F32 [M, E]
+    BufferHandle shared_logits = nullptr;  // F32 [M, 1]
+    BufferHandle idx = nullptr;            // I32 [M, top_k]
+    BufferHandle weights = nullptr;        // F32 [M, top_k]
+    BufferHandle sg = nullptr;             // F32 [M]
+    BufferHandle gu = nullptr;             // F32 [M, top_k, 2*inter]
+    BufferHandle act = nullptr;            // F32 [M, top_k, inter]
+    BufferHandle ye = nullptr;             // F32 [M, top_k, D]
+    BufferHandle shared_y = nullptr;       // F32 [M, D]
+    BufferHandle y = nullptr;              // F32 [M, D]
+    BufferHandle w_gate_exps = nullptr;    // quantized [E*inter, D]
+    BufferHandle w_up_exps = nullptr;      // quantized [E*inter, D]
+    BufferHandle w_down_exps = nullptr;    // quantized [E*D, inter]
+    int64_t m = 0;
+    int64_t d = 2048;
+    int64_t inter = 512;
+    int64_t n_experts = 256;
+    int64_t top_k = 8;
+    int32_t fmt_gu = 0;
+    int32_t fmt_down = 0;
+    int32_t kind = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Per-layer embedding (PLE) ops. kind selects:
+//   0 gate_norm : ple_key[M, hc*D], h[M, hc*D], ple_val[M, D],
+//                 norm_key[hc*D], norm_query[hc*D], norm_conv[hc*D]
+//                 -> gv[M, hc*D], gvn[M, hc*D]
+//   1 conv_add  : gvn, gv, conv_w (F16 [hc*D*4]), hist -> h += gv + silu(conv)
+//   2 hist_upd  : advance ple history from gvn
+// ---------------------------------------------------------------------------
+struct PerLayerEmbeddingArgs {
+    BufferHandle ple_key = nullptr;    // F32 [M, hc*D]
+    BufferHandle h = nullptr;          // F32 [M, hc*D] (in/out for conv_add)
+    BufferHandle ple_val = nullptr;    // F32 [M, D]
+    BufferHandle norm_key = nullptr;   // F32 [hc*D]
+    BufferHandle norm_query = nullptr; // F32 [hc*D]
+    BufferHandle norm_conv = nullptr;  // F32 [hc*D]
+    BufferHandle gv = nullptr;         // F32 [M, hc*D]
+    BufferHandle gvn = nullptr;        // F32 [M, hc*D]
+    BufferHandle conv_w = nullptr;     // F16 [hc*D*4]
+    BufferHandle hist = nullptr;       // F32 [state_slot][hist_stride]
+    BufferHandle token_state_slot = nullptr;
+    BufferHandle token_local = nullptr;
+    BufferHandle seq_state_slot = nullptr;
+    BufferHandle seq_tok_start = nullptr;
+    BufferHandle seq_tok_count = nullptr;
+    int64_t m = 0;
+    int64_t d = 2048;
+    int64_t hc = 4;
+    int64_t hist_stride = 0;
+    int64_t n_batch_seqs = 0;
+    int32_t kind = 0;
+    float eps = 1e-6f;
 };
 
 }  // namespace agserve::core
