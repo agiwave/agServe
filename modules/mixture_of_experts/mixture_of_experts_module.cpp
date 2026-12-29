@@ -254,6 +254,47 @@ ACE_KERNEL(ags_moe_expert_gu,
                x4 * k_bf16_to_f32((unsigned short)b4) + x5 * k_bf16_to_f32((unsigned short)b5) +
                x6 * k_bf16_to_f32((unsigned short)b6) + x7 * k_bf16_to_f32((unsigned short)b7);
     }
+    // Q4_K fast path: decode the block header (d/dmin fp16 and the 6-bit
+    // scale/min) once for a 32-element sub-block instead of re-decoding it in
+    // every 8-element dot. The 32 elements are still accumulated four chunks
+    // at a time in the original order, so results are bit-identical to
+    // ags_moe_dot(fmt=2). `k0` must be 32-aligned; `x` points at LDS xcache.
+    float ags_moe_q4k_dot32(unsigned char* Wq, int row, int nb, int K, int k0, ACE_T* x) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc = 0;
+        int mn = 0;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g;
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                if (k0 + cc + u < K) {
+                    int q = (((int)Wq[qbase + cc + u]) >> (nib * 4)) & 15;
+                    float xv = k_to_float(x[k0 + cc + u]);
+                    sq += xv * (float)q;
+                    sx += xv;
+                }
+            }
+            total += d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        return total;
+    }
     // Split-K variant of the gate/up expert GEMV. With split > 1 the K
     // reduction is cut into `split` contiguous chunk ranges; each work item
     // computes one (t, expert, n, split-slice) partial dot and stores it to
@@ -269,7 +310,6 @@ ACE_KERNEL(ags_moe_expert_gu,
         int gid = GID;
         int pair_n = M * top_k * inter;
         int total = (split > 1) ? pair_n * split : pair_n;
-        if (gid >= total) return;
         int s = 0;
         // NOTE: one declaration per line — a comma-separated declarator list
         // (e.g. `int n, tk;`) trips a GCC-15 preprocessor bug where the ACE_KERNEL
@@ -287,6 +327,19 @@ ACE_KERNEL(ags_moe_expert_gu,
         }
         int k = tk % top_k;
         int t = tk / top_k;
+        // LDS-resident activation. inter=512 is divisible by block=128 and the
+        // split factor is a power of two, so all 128 work items in a block map
+        // to the same (t,k) and read the same x[t]. Load it once cooperatively
+        // instead of every item re-reading 2048 floats from global memory.
+        // Every item (including out-of-range ones) must reach BARRIER, so the
+        // range check is deferred until after the load.
+        ACE_SHARED(ACE_T, xcache, 2048);
+        int tsafe = (t < M) ? t : 0;
+        for (int i = LID; i < D; i += BSIZE) {
+            xcache[i] = x[tsafe * D + i];
+        }
+        BARRIER();
+        if (gid >= total) return;
         int e = idx[t * top_k + k];
         bool resident = true;
         if (slot_count > 0) {
@@ -319,17 +372,33 @@ ACE_KERNEL(ags_moe_expert_gu,
         }
         float ag = 0.0f;
         float au = 0.0f;
-        for (int c = c0; c < c1; ++c) {
-            int k0 = c << 3;
-            float xv[8];
-            for (int u = 0; u < 8; ++u) {
-                if (k0 + u < D) xv[u] = k_to_float(x[t * D + k0 + u]);
-                else xv[u] = 0.0f;
+        if (fmt == 2) {
+            // Q4_K: iterate 32-element sub-blocks. c0/c1 are chunk (8-elem)
+            // indices; round them out to sub-block boundaries so the block
+            // header is decoded once per 32 elements. In split-K mode only
+            // split at sub-block boundaries (nchunks is a multiple of 4 for
+            // D=2048 and split a power of two <= 8), so no work is lost.
+            int sub0 = c0 >> 2;
+            int sub1 = (c1 + 3) >> 2;
+            int subn = (D + 31) >> 5;
+            for (int sb = sub0; sb < sub1 && sb < subn; ++sb) {
+                int k0 = sb << 5;
+                ag += ags_moe_q4k_dot32(w_gate, row, nb, D, k0, xcache);
+                au += ags_moe_q4k_dot32(w_up, row, nb, D, k0, xcache);
             }
-            ag += ags_moe_dot(w_gate, row, nb, D, fmt, k0,
-                              xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
-            au += ags_moe_dot(w_up, row, nb, D, fmt, k0,
-                              xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+        } else {
+            for (int c = c0; c < c1; ++c) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; ++u) {
+                    if (k0 + u < D) xv[u] = k_to_float(xcache[k0 + u]);
+                    else xv[u] = 0.0f;
+                }
+                ag += ags_moe_dot(w_gate, row, nb, D, fmt, k0,
+                                  xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+                au += ags_moe_dot(w_up, row, nb, D, fmt, k0,
+                                  xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
         }
         if (split > 1) {
             scratch[(o_base + n) * split + s] = k_from_float(ag);
@@ -460,7 +529,6 @@ ACE_KERNEL(ags_moe_expert_down,
         int gid = GID;
         int total_out = M * top_k * D;
         int total = (split > 1) ? total_out * split : total_out;
-        if (gid >= total) return;
         int s = 0;
         // NOTE: one declaration per line — see the gu kernel note above.
         int d = 0;
@@ -476,6 +544,18 @@ ACE_KERNEL(ags_moe_expert_down,
         }
         int k = tk % top_k;
         int t = tk / top_k;
+        // LDS-resident activation, same rationale as the gu kernel: D=2048 is
+        // divisible by block=128 and split is a power of two, so all items in
+        // a block share act[tk]. Load cooperatively before the range check so
+        // every item reaches BARRIER.
+        ACE_SHARED(ACE_T, acache, 512);
+        int tsafe = (t < M) ? t : 0;
+        int tksafe = tsafe * top_k + k;
+        for (int i = LID; i < inter; i += BSIZE) {
+            acache[i] = act[tksafe * inter + i];
+        }
+        BARRIER();
+        if (gid >= total) return;
         int e = idx[t * top_k + k];
         bool resident = true;
         if (slot_count > 0) {
@@ -506,7 +586,7 @@ ACE_KERNEL(ags_moe_expert_down,
             int k0 = c << 3;
             float xv[8];
             for (int u = 0; u < 8; ++u) {
-                if (k0 + u < inter) xv[u] = k_to_float(act[tk * inter + k0 + u]);
+                if (k0 + u < inter) xv[u] = k_to_float(acache[k0 + u]);
                 else xv[u] = 0.0f;
             }
             acc += ags_moe_down_dot(w_down, row, nb, inter, fmt, k0,

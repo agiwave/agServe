@@ -254,6 +254,46 @@ ACE_KERNEL(ags_linear_quant,
                    x6 * ags_iq4nl_value(idx6) + x7 * ags_iq4nl_value(idx7);
         return d * sq;
     }
+    // Q4_K fast path: decode the block header once per 32-element sub-block
+    // (four 8-element dots) instead of re-decoding it every dot. Accumulation
+    // stays in the original 8-element order so results are numerically the
+    // same as ags_dot_q4k. `x` is the row's activation slice; k0 is 32-aligned.
+    float ags_dot_q4k_32(unsigned char* Wq, int row, int nb, int K, int k0, ACE_T* x) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc = 0;
+        int mn = 0;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g;
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                if (k0 + cc + u < K) {
+                    int q = (((int)Wq[qbase + cc + u]) >> (nib * 4)) & 15;
+                    float xv = k_to_float(x[k0 + cc + u]);
+                    sq += xv * (float)q;
+                    sx += xv;
+                }
+            }
+            total += d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        return total;
+    }
     float ags_dot_bf16(unsigned char* Wq, int row, int k, int K,
                        float x0, float x1, float x2, float x3,
                        float x4, float x5, float x6, float x7) {
@@ -305,13 +345,16 @@ ACE_KERNEL(ags_linear_quant,
                 acc += ags_dot_q4_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
             }
         } else if (fmt == 2) {
-            for (int c = c0; c < c1; c++) {
-                int k0 = c << 3;
-                float xv[8];
-                for (int u = 0; u < 8; u++) {
-                    xv[u] = (k0 + u < K) ? k_to_float(X[m * K + k0 + u]) : 0.0f;
-                }
-                acc += ags_dot_q4k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            // 32-element sub-block fast path: one header decode per 32 values.
+            // c0/c1 are chunk (8-elem) indices; align out to sub-block edges.
+            // With K a multiple of 256 and split a power of two <= 16 the
+            // split boundaries already land on 32-elem edges.
+            int sb0 = c0 >> 2;
+            int sb1 = (c1 + 3) >> 2;
+            int sbn = (K + 31) >> 5;
+            ACE_T* xrow = X + m * K;
+            for (int sb = sb0; sb < sb1 && sb < sbn; sb++) {
+                acc += ags_dot_q4k_32(Wq, row, nb, K, sb << 5, xrow);
             }
         } else if (fmt == 3) {
             for (int c = c0; c < c1; c++) {
@@ -490,15 +533,24 @@ public:
 
         const int64_t mn = args->m * args->n;
         int64_t split = 1;
-        if (mn < 4096) {
+        if (mn < 8192) {
             // Small-batch (decode) GEMMs are latency-bound: each output row's
-            // K-reduction is a long serial chain. Split K across work items so
-            // the reduction parallelizes; on CPU this was already done, and the
-            // same trick helps GPU devices where per-item serial dot products
-            // dominate. The reduce pass folds the partials and adds the bias.
-            split = std::min<int64_t>(16, (4096 + mn - 1) / mn);
-            if (split < 2) split = 2;
-            if (mn * split > args->scratch_elems) split = 1;
+            // K-reduction is a long serial chain, and a tiny n (e.g. HC inject
+            // with n=4) leaves only a handful of work items that cannot fill a
+            // 36-CU GPU. Split K aggressively so the grid saturates the device;
+            // the reduce pass folds the partials and adds the bias. The split
+            // is bounded only by the scratch capacity and by K/8 (one chunk
+            // per split at minimum), not by a fixed small cap.
+            int64_t max_by_k = (args->k + 7) / 8;
+            int64_t max_by_scratch = args->scratch_elems / std::max<int64_t>(1, mn);
+            split = std::min<int64_t>(max_by_k, max_by_scratch);
+            if (split > 256) split = 256;
+            // Round down to a power of two: the split boundaries then land on
+            // whole quantization blocks for K that is a multiple of 256.
+            int64_t p = 1;
+            while (p * 2 <= split) p *= 2;
+            split = p;
+            if (split < 2) split = 1;
         }
 
         int M = static_cast<int>(args->m);
