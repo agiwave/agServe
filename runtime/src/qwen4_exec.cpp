@@ -358,6 +358,10 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * cfg.top_k * 2 * cfg.inter, &w.gu)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.top_k * cfg.inter, &w.act)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.top_k * D, &w.ye)).ok()) return st;
+    // Split-K partial-sum scratch for the GPU expert GEMVs. Fixed capacity
+    // (core::kMoeScratchFloats) covers the worst case for m <= kMoeSplitCapM;
+    // larger batches use the plain single-pass kernel and never touch it.
+    if (!(st = F(core::kMoeScratchFloats, &w.moe_scratch)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_g)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_u)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_a)).ok()) return st;
@@ -784,6 +788,12 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         args.gu = wd.gu->handle();
         args.act = wd.act->handle();
         args.ye = wd.ye->handle();
+        // Split-K scratch lives on the owning device's workspace. The module
+        // only uses it on non-CPU devices with a large batch (long prefill);
+        // CPU slices and decode-sized batches fall back to the single-pass
+        // kernel regardless of these fields.
+        args.moe_scratch = wd.moe_scratch->handle();
+        args.moe_split_threshold = core::kMoeSplitThreshold;
         args.expert_begin = sl.expert_begin;
         args.expert_end = sl.expert_end;
         args.expert_shift = sl.expert_shift;

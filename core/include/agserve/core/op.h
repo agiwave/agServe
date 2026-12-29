@@ -362,7 +362,32 @@ struct MixtureOfExpertsArgs {
     BufferHandle expert_slots = nullptr;
     int32_t expert_count = 0;
     int32_t kind = 0;
+    // Split-K acceleration for the quantized expert GEMVs on GPU devices.
+    // The expert GEMV behaves differently by batch size: decode (small m) is
+    // memory-bound — the weight matrix dominates traffic, so a single pass
+    // (no split) is best; long prefill (large m) has many work items but each
+    // one still carries a long serial K-chain and the grid under-fills the
+    // GPU, so splitting K shortens the chains and raises occupancy. The module
+    // picks `split` from `m` via the kMoeSplit* thresholds; when split > 1 the
+    // kernel writes per-slice partial sums into `moe_scratch` and a follow-up
+    // reduce kernel folds them into gu/ye. null/0 disables the path.
+    BufferHandle moe_scratch = nullptr;
+    int32_t moe_split_threshold = 0; // split when items >= this (0 = off)
 };
+
+// Split-K tuning constants shared by the Qwen4 executor (buffer sizing) and
+// the mixture-of-experts module (split decision). Decode (small m) is
+// memory-bound: the weight matrix dominates traffic, so a single pass (split
+// == 1) avoids re-reading block headers and activation vectors. Long prefill
+// (large m) has enough work items that the grid is not the bottleneck, but
+// each work item's serial K-reduction still limits occupancy, so splitting K
+// multiplies work items and shortens each chain. `kMoeScratchFloats` must
+// cover the worst case m*top_k*max(2*inter, D)*split at the threshold.
+inline constexpr int kMoeSplitThreshold = 65536;     // items >= this -> split (large-m prefill)
+inline constexpr int kMoeSplitTarget = 32768;        // aim for this many work items after split
+inline constexpr int kMoeSplitMaxGu = 8;             // gate/up D-dim split cap
+inline constexpr int kMoeSplitMaxDown = 2;           // down inter-dim split cap
+inline constexpr int64_t kMoeScratchFloats = 262144; // per-device scratch capacity
 
 // ---------------------------------------------------------------------------
 // Per-layer embedding (PLE) ops. kind selects:

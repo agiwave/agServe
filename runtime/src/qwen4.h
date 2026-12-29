@@ -228,6 +228,10 @@ private:
         std::unique_ptr<DeviceBuffer> qsa_out;
         std::unique_ptr<DeviceBuffer> router_logits, shared_logits, moe_idx, moe_w, sg;
         std::unique_ptr<DeviceBuffer> gu, act, ye;
+        // Split-K partial-sum scratch for the quantized MoE expert GEMVs
+        // (see core::kMoeScratchFloats). Shared by the gu and down split
+        // kernels of one layer; stream order keeps them from overlapping.
+        std::unique_ptr<DeviceBuffer> moe_scratch;
         std::unique_ptr<DeviceBuffer> sh_g, sh_u, sh_a, sh_y;
         std::unique_ptr<DeviceBuffer> ple_emb, ple_key, ple_val, ple_gv, ple_gvn;
         std::unique_ptr<DeviceBuffer> scratch, zero_bias, logits;

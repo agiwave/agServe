@@ -21,6 +21,9 @@ ACE_KERNEL(ags_moe_router,
             float v = k_to_float(logits[t * E + e]);
             if (v > mx) mx = v;
         }
+        // Softmax with max subtraction. Keep the un-normalized exp values in
+        // logits[] for now; top-k selection is monotonic under the positive
+        // scale, so ranking is identical whether or not we divide by `sum`.
         float sum = 0.0f;
         for (int e = 0; e < E; ++e) {
             float ex = kexp(k_to_float(logits[t * E + e]) - mx);
@@ -28,28 +31,41 @@ ACE_KERNEL(ags_moe_router,
             sum += ex;
         }
         float inv = 1.0f / sum;
-        for (int e = 0; e < E; ++e) {
-            logits[t * E + e] = k_from_float(k_to_float(logits[t * E + e]) * inv);
-        }
-        for (int k = 0; k < top_k; ++k) weights[t * top_k + k] = k_from_float(0.0f);
+        // Top-k via an insertion-maintained descending list of length top_k.
+        // The old implementation compared every pair of experts (O(E^2),
+        // 65536 iterations for E=256) inside a single work item — at decode
+        // M=1 that is one GPU thread doing 65536 serial branches (~360ms).
+        // Maintaining a bounded top-k list is O(E*top_k) (2048 iterations),
+        // ~32x less work with identical tie semantics: an expert outranks an
+        // already-selected one only when strictly greater (ties keep the
+        // smaller expert index, matching the stable descending order).
+        int k_idx[64];
+        float k_val[64];
+        int nk = 0;
         for (int e = 0; e < E; ++e) {
             float pe = k_to_float(logits[t * E + e]);
             if (pe != pe) continue;
-            int rank = 0;
-            for (int f = 0; f < E; ++f) {
-                float pf = k_to_float(logits[t * E + f]);
-                if (f < e) {
-                    if (pf >= pe) ++rank;
-                } else if (f > e) {
-                    if (pf > pe) ++rank;
+            if (nk < top_k || pe > k_val[nk - 1]) {
+                int pos = nk < top_k ? nk : top_k - 1;
+                while (pos > 0 && k_val[pos - 1] < pe) {
+                    k_val[pos] = k_val[pos - 1];
+                    k_idx[pos] = k_idx[pos - 1];
+                    --pos;
                 }
+                k_val[pos] = pe;
+                k_idx[pos] = e;
+                if (nk < top_k) ++nk;
             }
-            if (rank < top_k) {
-                int slot = e;
-                if (perm) slot = perm[e];
-                idx[t * top_k + rank] = slot;
-                weights[t * top_k + rank] = k_from_float(pe);
-            }
+        }
+        // Store normalized probabilities for the selected experts in rank
+        // order (already descending); unselected entries become zero.
+        for (int k = 0; k < top_k; ++k) {
+            int e = k_idx[k];
+            float pe = k < nk ? k_val[k] * inv : 0.0f;
+            int slot = e;
+            if (perm && k < nk) slot = perm[e];
+            idx[t * top_k + k] = slot;
+            weights[t * top_k + k] = k_from_float(pe);
         }
         float chosen_sum = 0.0f;
         for (int k = 0; k < top_k; ++k) {
@@ -59,6 +75,11 @@ ACE_KERNEL(ags_moe_router,
         float inv_chosen = 1.0f / chosen_sum;
         for (int k = 0; k < top_k; ++k) {
             weights[t * top_k + k] = k_from_float(k_to_float(weights[t * top_k + k]) * inv_chosen);
+        }
+        // Restore the full normalized distribution in logits[] so downstream
+        // consumers (if any) still see softmax probabilities.
+        for (int e = 0; e < E; ++e) {
+            logits[t * E + e] = k_from_float(k_to_float(logits[t * E + e]) * inv);
         }
         float s = k_to_float(shared_logits[t]);
         sg[t] = k_from_float(1.0f / (1.0f + kexp(-s)));
@@ -233,39 +254,72 @@ ACE_KERNEL(ags_moe_expert_gu,
                x4 * k_bf16_to_f32((unsigned short)b4) + x5 * k_bf16_to_f32((unsigned short)b5) +
                x6 * k_bf16_to_f32((unsigned short)b6) + x7 * k_bf16_to_f32((unsigned short)b7);
     }
+    // Split-K variant of the gate/up expert GEMV. With split > 1 the K
+    // reduction is cut into `split` contiguous chunk ranges; each work item
+    // computes one (t, expert, n, split-slice) partial dot and stores it to
+    // scratch[(tk*2*inter + o)*split + s]. A follow-up ags_moe_reduce kernel
+    // folds the partials into gu. split == 1 keeps the original single-pass
+    // behaviour (direct write to gu), so CPU and large-batch paths are
+    // unchanged. The residency check is repeated per slice; non-resident
+    // experts contribute zero partials so the reduce still yields zero.
     void ags_moe_expert_gu(int M, int D, int inter, int top_k, int fmt,
                            ACE_T* x, int* idx, unsigned char* w_gate, unsigned char* w_up,
                            ACE_T* gu, int e_begin, int e_end, int e_shift,
-                           int* slot_list, int slot_count) {
+                           int* slot_list, int slot_count, int split, ACE_T* scratch) {
         int gid = GID;
         int pair_n = M * top_k * inter;
-        if (gid >= pair_n) return;
-        int n = gid % inter;
-        int tk = gid / inter;
+        int total = (split > 1) ? pair_n * split : pair_n;
+        if (gid >= total) return;
+        int s = 0;
+        // NOTE: one declaration per line — a comma-separated declarator list
+        // (e.g. `int n, tk;`) trips a GCC-15 preprocessor bug where the ACE_KERNEL
+        // macro miscounts the code argument.
+        int n = 0;
+        int tk = 0;
+        if (split > 1) {
+            s = gid % split;
+            int rest = gid / split;
+            n = rest % inter;
+            tk = rest / inter;
+        } else {
+            n = gid % inter;
+            tk = gid / inter;
+        }
         int k = tk % top_k;
         int t = tk / top_k;
         int e = idx[t * top_k + k];
+        bool resident = true;
         if (slot_count > 0) {
-            bool resident = false;
+            resident = false;
             for (int i = 0; i < slot_count; ++i) {
                 if (slot_list[i] == e) { resident = true; break; }
             }
-            if (!resident) {
-                gu[tk * 2 * inter + n] = k_from_float(0.0f);
-                gu[tk * 2 * inter + inter + n] = k_from_float(0.0f);
-                return;
-            }
         } else if (e < e_begin || e >= e_end) {
-            gu[tk * 2 * inter + n] = k_from_float(0.0f);
-            gu[tk * 2 * inter + inter + n] = k_from_float(0.0f);
+            resident = false;
+        }
+        int o_base = tk * 2 * inter;
+        if (!resident) {
+            if (split > 1) {
+                scratch[(o_base + n) * split + s] = k_from_float(0.0f);
+                scratch[(o_base + inter + n) * split + s] = k_from_float(0.0f);
+            } else {
+                gu[o_base + n] = k_from_float(0.0f);
+                gu[o_base + inter + n] = k_from_float(0.0f);
+            }
             return;
         }
         int row = (e - e_shift) * inter + n;
         int nb = (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6) ? ((D + 255) >> 8) : ((D + 31) >> 5);
         int nchunks = (D + 7) >> 3;
+        int c0 = 0;
+        int c1 = nchunks;
+        if (split > 1) {
+            c0 = (int)((long long)nchunks * s / split);
+            c1 = (int)((long long)nchunks * (s + 1) / split);
+        }
         float ag = 0.0f;
         float au = 0.0f;
-        for (int c = 0; c < nchunks; ++c) {
+        for (int c = c0; c < c1; ++c) {
             int k0 = c << 3;
             float xv[8];
             for (int u = 0; u < 8; ++u) {
@@ -277,8 +331,13 @@ ACE_KERNEL(ags_moe_expert_gu,
             au += ags_moe_dot(w_up, row, nb, D, fmt, k0,
                               xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
         }
-        gu[tk * 2 * inter + n] = k_from_float(ag);
-        gu[tk * 2 * inter + inter + n] = k_from_float(au);
+        if (split > 1) {
+            scratch[(o_base + n) * split + s] = k_from_float(ag);
+            scratch[(o_base + inter + n) * split + s] = k_from_float(au);
+        } else {
+            gu[o_base + n] = k_from_float(ag);
+            gu[o_base + inter + n] = k_from_float(au);
+        }
     }
 )
 
@@ -390,36 +449,60 @@ ACE_KERNEL(ags_moe_expert_down,
         }
         return d * (float)sc * (sq - 32.0f * sx);
     }
+    // Split-K variant of the down-proj expert GEMV. Same scheme as the gu
+    // kernel: split > 1 cuts the inter-dim reduction into contiguous chunk
+    // ranges, each work item stores one partial to scratch[(tk*D + d)*split + s],
+    // and ags_moe_reduce folds them into ye. split == 1 is the original path.
     void ags_moe_expert_down(int M, int D, int inter, int top_k, int fmt,
                              ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye,
                              int e_begin, int e_end, int e_shift,
-                             int* slot_list, int slot_count) {
+                             int* slot_list, int slot_count, int split, ACE_T* scratch) {
         int gid = GID;
-        int total = M * top_k * D;
+        int total_out = M * top_k * D;
+        int total = (split > 1) ? total_out * split : total_out;
         if (gid >= total) return;
-        int d = gid % D;
-        int tk = gid / D;
+        int s = 0;
+        // NOTE: one declaration per line — see the gu kernel note above.
+        int d = 0;
+        int tk = 0;
+        if (split > 1) {
+            s = gid % split;
+            int rest = gid / split;
+            d = rest % D;
+            tk = rest / D;
+        } else {
+            d = gid % D;
+            tk = gid / D;
+        }
         int k = tk % top_k;
         int t = tk / top_k;
         int e = idx[t * top_k + k];
+        bool resident = true;
         if (slot_count > 0) {
-            bool resident = false;
+            resident = false;
             for (int i = 0; i < slot_count; ++i) {
                 if (slot_list[i] == e) { resident = true; break; }
             }
-            if (!resident) {
-                ye[gid] = k_from_float(0.0f);
-                return;
-            }
         } else if (e < e_begin || e >= e_end) {
-            ye[gid] = k_from_float(0.0f);
+            resident = false;
+        }
+        int out_idx = tk * D + d;
+        if (!resident) {
+            if (split > 1) scratch[out_idx * split + s] = k_from_float(0.0f);
+            else ye[out_idx] = k_from_float(0.0f);
             return;
         }
         int row = (e - e_shift) * D + d;
         int nb = (fmt == 3 || fmt == 4) ? ((inter + 255) >> 8) : ((inter + 31) >> 5);
         int nchunks = (inter + 7) >> 3;
+        int c0 = 0;
+        int c1 = nchunks;
+        if (split > 1) {
+            c0 = (int)((long long)nchunks * s / split);
+            c1 = (int)((long long)nchunks * (s + 1) / split);
+        }
         float acc = 0.0f;
-        for (int c = 0; c < nchunks; ++c) {
+        for (int c = c0; c < c1; ++c) {
             int k0 = c << 3;
             float xv[8];
             for (int u = 0; u < 8; ++u) {
@@ -429,7 +512,21 @@ ACE_KERNEL(ags_moe_expert_down,
             acc += ags_moe_down_dot(w_down, row, nb, inter, fmt, k0,
                                     xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
         }
-        ye[gid] = k_from_float(acc);
+        if (split > 1) scratch[out_idx * split + s] = k_from_float(acc);
+        else ye[out_idx] = k_from_float(acc);
+    }
+)
+
+// Folds split-K partial sums: out[gid] = sum_s scratch[gid*split + s]. Shared
+// by the gu and down split paths (the output buffer is passed in).
+ACE_KERNEL(ags_moe_reduce,
+    void ags_moe_reduce(int total, int split, ACE_T* scratch, ACE_T* out) {
+        int gid = GID;
+        if (gid >= total) return;
+        int base = gid * split;
+        float acc = 0.0f;
+        for (int s = 0; s < split; ++s) acc += k_to_float(scratch[base + s]);
+        out[gid] = k_from_float(acc);
     }
 )
 
@@ -463,7 +560,25 @@ using agserve::core::StatusCode;
 using agserve::modules::AceBuffer;
 using agserve::modules::AceDevice;
 using agserve::modules::CheckAce;
+using agserve::modules::IsCpuDevice;
 using agserve::modules::LaunchKernelAsync;
+using agserve::core::kMoeSplitMaxDown;
+using agserve::core::kMoeSplitMaxGu;
+
+// Choose a split-K factor for `items` work items on large batches. Decode
+// (small items, below `threshold`) is memory-bound and returns 1 (single
+// pass — no block-header / activation re-reads). Long prefill (large items)
+// is latency-bound: each work item still carries a long serial K-chain, so we
+// split K into a fixed factor to shorten the chains and raise occupancy. The
+// factor is capped at `max_split` and rounded down to a power of two (keeps
+// the K chunks aligned to the quantization block boundaries).
+int MoeSplitFor(int64_t items, int64_t threshold, int max_split) {
+    if (items <= 0 || items < threshold) return 1;
+    int s = max_split;
+    int p = 1;
+    while (p * 2 <= s) p *= 2;
+    return p;
+}
 
 class MixtureOfExpertsModule final : public ComputeModule {
 public:
@@ -503,14 +618,31 @@ public:
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_router(), ACE_DTYPE_FLOAT32,
                                     static_cast<size_t>(m), 64, args, sizes, 9);
         } else if (a->kind == 1) {
+            // Split-K on GPU devices only for large batches (long prefill);
+            // decode (small m) is memory-bound and stays single-pass.
+            int split = 1;
+            if (a->moe_scratch && a->moe_split_threshold > 0 && !IsCpuDevice(dev)) {
+                split = MoeSplitFor(static_cast<int64_t>(m) * topk * inter,
+                                    a->moe_split_threshold, kMoeSplitMaxGu);
+            }
             void* args[] = {&m, &d, &inter, &topk, &fmt_gu, AceBuffer(a->x), AceBuffer(a->idx),
                             AceBuffer(a->w_gate_exps), AceBuffer(a->w_up_exps), AceBuffer(a->gu),
                             &e_begin, &e_end, &e_shift,
-                            AceBuffer(a->expert_slots), &slot_count};
+                            AceBuffer(a->expert_slots), &slot_count, &split,
+                            AceBuffer(a->moe_scratch)};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                           0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int)};
+                           0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int),
+                           sizeof(int), 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * topk * inter, 128, args, sizes, 15);
+                                    static_cast<size_t>(m) * topk * inter * split, 128,
+                                    args, sizes, 17);
+            if (err == ACE_OK && split > 1) {
+                int total_out = m * topk * 2 * inter;
+                void* rargs[] = {&total_out, &split, AceBuffer(a->moe_scratch), AceBuffer(a->gu)};
+                int rsizes[] = {sizeof(int), sizeof(int), 0, 0};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_reduce(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(total_out), 256, rargs, rsizes, 4);
+            }
         } else if (a->kind == 2) {
             int total = m * topk * inter;
             void* args[] = {&total, &inter, AceBuffer(a->gu), AceBuffer(a->act)};
@@ -518,16 +650,34 @@ public:
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_act(), ACE_DTYPE_FLOAT32,
                                     static_cast<size_t>(total), 256, args, sizes, 4);
         } else if (a->kind == 3) {
-            // ags_moe_expert_down has 14 parameters: M, D, inter, top_k, fmt,
-            // act, idx, w_down, ye, e_begin, e_end, e_shift, slot_list, slot_count.
+            // ags_moe_expert_down has 16 parameters: M, D, inter, top_k, fmt,
+            // act, idx, w_down, ye, e_begin, e_end, e_shift, slot_list,
+            // slot_count, split, scratch. Split-K mirrors the gu path.
+            // Split-K on GPU devices only for large batches (long prefill);
+            // decode (small m) is memory-bound and stays single-pass.
+            int split = 1;
+            if (a->moe_scratch && a->moe_split_threshold > 0 && !IsCpuDevice(dev)) {
+                split = MoeSplitFor(static_cast<int64_t>(m) * topk * d,
+                                    a->moe_split_threshold, kMoeSplitMaxDown);
+            }
             void* args[] = {&m, &d, &inter, &topk, &fmt_down, AceBuffer(a->act),
                             AceBuffer(a->idx), AceBuffer(a->w_down_exps), AceBuffer(a->ye),
                             &e_begin, &e_end, &e_shift,
-                            AceBuffer(a->expert_slots), &slot_count};
+                            AceBuffer(a->expert_slots), &slot_count, &split,
+                            AceBuffer(a->moe_scratch)};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                           0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int)};
+                           0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int),
+                           sizeof(int), 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * topk * d, 128, args, sizes, 14);
+                                    static_cast<size_t>(m) * topk * d * split, 128,
+                                    args, sizes, 16);
+            if (err == ACE_OK && split > 1) {
+                int total_out = m * topk * d;
+                void* rargs[] = {&total_out, &split, AceBuffer(a->moe_scratch), AceBuffer(a->ye)};
+                int rsizes[] = {sizeof(int), sizeof(int), 0, 0};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_reduce(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(total_out), 256, rargs, rsizes, 4);
+            }
         } else if (a->kind == 4) {
             void* args[] = {&m, &d, &topk, AceBuffer(a->ye), AceBuffer(a->ye_other),
                             AceBuffer(a->weights), AceBuffer(a->shared_y),
