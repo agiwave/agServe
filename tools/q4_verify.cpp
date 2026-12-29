@@ -281,5 +281,190 @@ int main(int argc, char** argv) {
         ok = ok && amR == asA && dR < 1e-2f;
         return ok ? 0 : 2;
     }
+    if (std::getenv("Q4_VERIFY_DECODE")) {
+        // Incremental-decode consistency suite:
+        //  A. one decode step must equal a fresh full prefill of the same tokens;
+        //  B. chunked prefill must equal single-chunk prefill (KV append + positions);
+        //  C. a multi-block sequence decoded past the first KV block must match a
+        //     freshly built sequence using different chunk boundaries.
+        int vocab_l = vocab;
+        auto argmax_row = [&](const std::vector<float>& v, size_t row) {
+            int mxi = 0;
+            for (int i = 1; i < vocab_l; ++i) {
+                if (v[row * static_cast<size_t>(vocab_l) + static_cast<size_t>(i)] >
+                    v[row * static_cast<size_t>(vocab_l) + static_cast<size_t>(mxi)]) mxi = i;
+            }
+            return mxi;
+        };
+        auto maxdiff_row = [&](const std::vector<float>& a, size_t ra,
+                               const std::vector<float>& b, size_t rb) {
+            float d = 0.0f;
+            size_t base_a = ra * static_cast<size_t>(vocab_l);
+            size_t base_b = rb * static_cast<size_t>(vocab_l);
+            for (int i = 0; i < vocab_l; ++i) {
+                float x = a[base_a + static_cast<size_t>(i)] - b[base_b + static_cast<size_t>(i)];
+                if (x < 0.0f) x = -x;
+                if (x > d) d = x;
+            }
+            return d;
+        };
+        auto bt_for = [&](const std::vector<int>& blocks) {
+            std::vector<int32_t> bt(static_cast<size_t>(max_blocks), 0);
+            for (size_t i = 0; i < blocks.size() && i < bt.size(); ++i) {
+                bt[i] = blocks[i];
+            }
+            return bt;
+        };
+        bool ok = true;
+        std::vector<float> logits_buf;
+        // The golden run above left recurrent state in slot 0; every test below
+        // starts from explicitly zeroed slots.
+        exec->ResetSlot(0);
+        exec->ResetSlot(1);
+
+        // ---- Test A: incremental decode step vs fresh prefill ----
+        std::vector<Qwen4SlotState> slotsA(2);
+        std::vector<int> blocksA0(2, 0), blocksA1(2, 0);
+        blocksA0[0] = kv.AllocBlock();
+        blocksA1[0] = kv.AllocBlock();
+        std::vector<int32_t> btA = bt_for(blocksA0);
+        {
+            std::vector<int32_t> tok = {1, 2, 3, 4};
+            std::vector<int32_t> pos = {0, 1, 2, 3};
+            std::vector<int32_t> sq(4, 0), sl(4, 0), sr = {3};
+            std::vector<float> l1;
+            Status r = exec->ForwardBatch(tok, pos, sq, sr, sl, btA, 1, slotsA, &l1);
+            if (!r.ok()) { std::fprintf(stderr, "A prefill failed: %s\n", r.ToString().c_str()); return 1; }
+            int t1 = argmax_row(l1, 0);
+            std::vector<int32_t> tokD = {t1}, posD = {4}, sqD = {0}, slD = {0}, srD = {0};
+            std::vector<float> l2;
+            r = exec->ForwardBatch(tokD, posD, sqD, srD, slD, btA, 1, slotsA, &l2);
+            if (!r.ok()) { std::fprintf(stderr, "A decode failed: %s\n", r.ToString().c_str()); return 1; }
+            int t2 = argmax_row(l2, 0);
+            std::vector<int32_t> btB = bt_for(blocksA1);
+            std::vector<Qwen4SlotState> slotsB(2);
+            // Zero slot 0's device state so the fresh prefill starts clean.
+            exec->ResetSlot(0);
+            std::vector<int32_t> tokF = {1, 2, 3, 4, t1};
+            std::vector<int32_t> posF = {0, 1, 2, 3, 4};
+            std::vector<int32_t> sqF(5, 0), slF(5, 0), srF = {4};
+            std::vector<float> l3;
+            r = exec->ForwardBatch(tokF, posF, sqF, srF, slF, btB, 1, slotsB, &l3);
+            if (!r.ok()) { std::fprintf(stderr, "A fresh failed: %s\n", r.ToString().c_str()); return 1; }
+            int t3 = argmax_row(l3, 0);
+            float dA = maxdiff_row(l2, 0, l3, 0);
+            std::printf("decode A: t1=%d t2=%d fresh=%d maxdiff=%.6f\n", t1, t2, t3, dA);
+            ok = ok && t2 == t3 && dA < 5e-2f;
+        }
+
+        // ---- Test B: chunked prefill invariance (16 tokens as 16 vs 8+8) ----
+        {
+            exec->ResetSlot(0);
+            exec->ResetSlot(1);
+            std::vector<int32_t> tok16, pos16;
+            for (int i = 0; i < 16; ++i) {
+                tok16.push_back(1000 + i * 37);
+                pos16.push_back(i);
+            }
+            std::vector<int> blk(4, 0);
+            blk[0] = kv.AllocBlock();
+            blk[1] = kv.AllocBlock();
+            std::vector<int> blk2(4, 0);
+            blk2[0] = kv.AllocBlock();
+            blk2[1] = kv.AllocBlock();
+            std::vector<int32_t> bt = bt_for(blk);
+            std::vector<int32_t> bt2 = bt_for(blk2);
+            // Single 16-token chunk in slot 0.
+            std::vector<Qwen4SlotState> s1(2);
+            std::vector<int32_t> sq(16, 0), sl(16, 0), sr = {15};
+            std::vector<float> l_one;
+            Status r = exec->ForwardBatch(tok16, pos16, sq, sr, sl, bt, 1, s1, &l_one);
+            if (!r.ok()) { std::fprintf(stderr, "B one failed: %s\n", r.ToString().c_str()); return 1; }
+            // Two 8-token chunks in slot 1.
+            exec->ResetSlot(1);
+            std::vector<Qwen4SlotState> s2(2);
+            std::vector<float> l_two;
+            {
+                std::vector<int32_t> tok(tok16.begin(), tok16.begin() + 8);
+                std::vector<int32_t> pos(pos16.begin(), pos16.begin() + 8);
+                std::vector<int32_t> sqq(8, 0), sll(8, 1), srr = {7};
+                r = exec->ForwardBatch(tok, pos, sqq, srr, sll, bt2, 1, s2, &l_two);
+                if (!r.ok()) { std::fprintf(stderr, "B chunk1 failed: %s\n", r.ToString().c_str()); return 1; }
+                std::vector<int32_t> tok2(tok16.begin() + 8, tok16.end());
+                std::vector<int32_t> pos2(pos16.begin() + 8, pos16.end());
+                std::vector<int32_t> sqq2(8, 0), sll2(8, 1), srr2 = {7};
+                r = exec->ForwardBatch(tok2, pos2, sqq2, srr2, sll2, bt2, 1, s2, &l_two);
+                if (!r.ok()) { std::fprintf(stderr, "B chunk2 failed: %s\n", r.ToString().c_str()); return 1; }
+            }
+            int a1 = argmax_row(l_one, 0), a2 = argmax_row(l_two, 0);
+            float dB = maxdiff_row(l_one, 0, l_two, 0);
+            std::printf("decode B: one=%d chunked=%d maxdiff=%.6f\n", a1, a2, dB);
+            ok = ok && a1 == a2 && dB < 5e-2f;
+        }
+
+        // ---- Test C: multi-block decode with different chunking ----
+        {
+            exec->ResetSlot(0);
+            exec->ResetSlot(1);
+            std::vector<int32_t> tok20, pos20;
+            for (int i = 0; i < 20; ++i) {
+                tok20.push_back(2000 + i * 53);
+                pos20.push_back(i);
+            }
+            std::vector<int> blkC(2, 0), blkD(2, 0);
+            blkC[0] = kv.AllocBlock();
+            blkC[1] = kv.AllocBlock();
+            blkD[0] = kv.AllocBlock();
+            blkD[1] = kv.AllocBlock();
+            std::vector<int32_t> btC = bt_for(blkC);
+            std::vector<int32_t> btD = bt_for(blkD);
+            // Sequence C: chunks 16+4 in slot 0, then one decode step at pos 20.
+            std::vector<Qwen4SlotState> sC(2);
+            std::vector<float> lC;
+            {
+                std::vector<int32_t> sq(16, 0), sl(16, 0), sr = {15};
+                Status r = exec->ForwardBatch(
+                    std::vector<int32_t>(tok20.begin(), tok20.begin() + 16),
+                    std::vector<int32_t>(pos20.begin(), pos20.begin() + 16),
+                    sq, sr, sl, btC, 1, sC, &lC);
+                if (!r.ok()) { std::fprintf(stderr, "C prefill1 failed: %s\n", r.ToString().c_str()); return 1; }
+                std::vector<int32_t> sq2(4, 0), sl2(4, 0), sr2 = {3};
+                r = exec->ForwardBatch(
+                    std::vector<int32_t>(tok20.begin() + 16, tok20.end()),
+                    std::vector<int32_t>(pos20.begin() + 16, pos20.end()),
+                    sq2, sr2, sl2, btC, 1, sC, &lC);
+                if (!r.ok()) { std::fprintf(stderr, "C prefill2 failed: %s\n", r.ToString().c_str()); return 1; }
+                std::vector<int32_t> tokD = {3000 + 7}, posD = {20}, sqD = {0}, slD = {0}, srD = {0};
+                r = exec->ForwardBatch(tokD, posD, sqD, srD, slD, btC, 1, sC, &lC);
+                if (!r.ok()) { std::fprintf(stderr, "C decode failed: %s\n", r.ToString().c_str()); return 1; }
+            }
+            // Sequence D (fresh slot 1): chunks 8+4+4+4, then the same decode step.
+            exec->ResetSlot(1);
+            std::vector<Qwen4SlotState> sD(2);
+            std::vector<float> lD;
+            {
+                const int bounds[] = {0, 8, 12, 16, 20};
+                for (int c = 0; c < 4; ++c) {
+                    int a = bounds[c], b = bounds[c + 1];
+                    std::vector<int32_t> tok(tok20.begin() + a, tok20.begin() + b);
+                    std::vector<int32_t> pos(pos20.begin() + a, pos20.begin() + b);
+                    std::vector<int32_t> sq(b - a, 0), sl(b - a, 1);
+                    std::vector<int32_t> sr = {b - 1};
+                    Status r = exec->ForwardBatch(tok, pos, sq, sr, sl, btD, 1, sD, &lD);
+                    if (!r.ok()) { std::fprintf(stderr, "D chunk %d failed: %s\n", c, r.ToString().c_str()); return 1; }
+                }
+                std::vector<int32_t> tokD = {3000 + 7}, posD = {20}, sqD = {0}, slD = {1}, srD = {0};
+                Status r = exec->ForwardBatch(tokD, posD, sqD, srD, slD, btD, 1, sD, &lD);
+                if (!r.ok()) { std::fprintf(stderr, "D decode failed: %s\n", r.ToString().c_str()); return 1; }
+            }
+            int aC = argmax_row(lC, 0), aD = argmax_row(lD, 0);
+            float dC = maxdiff_row(lC, 0, lD, 0);
+            std::printf("decode C: chunked16+4=%d chunked8x=%d maxdiff=%.6f\n", aC, aD, dC);
+            ok = ok && aC == aD && dC < 5e-2f;
+        }
+
+        std::printf("decode suite: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 2;
+    }
     return 0;
 }

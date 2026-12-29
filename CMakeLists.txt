@@ -133,6 +133,23 @@ target_include_directories(q4_verify PRIVATE
 )
 target_link_libraries(q4_verify PRIVATE agserve_runtime agserve_ace_headers)
 
+# Qwen4 engine throughput benchmark (prefill/decode tok/s vs concurrency).
+add_executable(q4_bench tools/q4_bench.cpp)
+target_include_directories(q4_bench PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(q4_bench PRIVATE agserve_runtime agserve_ace_headers)
+
+# Kernel launch overhead microbenchmark (sync vs async fast-stream path).
+add_executable(q4_launchbench tools/q4_launchbench.cpp)
+target_include_directories(q4_launchbench PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+)
+target_link_libraries(q4_launchbench PRIVATE agserve_runtime agserve_ace_headers)
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
