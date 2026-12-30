@@ -433,11 +433,19 @@ BenchOut BenchDense(const DenseShape& s, int M, int iters, bool verify, bool use
             int R = ags_q8_0_merged_r(Nv, Kv);
             if (const char* e = std::getenv("Q4_MODR")) R = std::atoi(e);
             int lanes = 256 / R;
-            void* kargs[] = {&Mv, &Nv, &Kv, &R, &lanes, xh, wh, bh, yh};
+            int sp = ags_q8_0_merged_split(Nv, Kv);
+            if (const char* e = std::getenv("Q4_MODSPLIT")) sp = std::atoi(e);
+            void* kargs[] = {&Mv, &Nv, &Kv, &R, &lanes, &sp, xh, wh, bh, yh, sh};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                           0, 0, 0, 0};
-            Launch(_ace_get_ags_linear_q8_0_merged(), ((size_t)mn + R - 1) / R * 256, 256,
-                   kargs, sizes, 9, s.name);
+                           sizeof(int), 0, 0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_merged(), ((size_t)mn + R - 1) / R * sp * 256, 256,
+                   kargs, sizes, 11, s.name);
+            if (sp > 1) {
+                void* rargs[] = {&Mv, &Nv, &sp, sh, bh, yh};
+                int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+                Launch(_ace_get_ags_linear_reduce(), (size_t)mn, 256, rargs, rsizes, 6,
+                       s.name);
+            }
         } else {
             void* kargs[] = {&Mv, &Nv, &Kv, &fmt, xh, wh, bh, yh, sh, &split};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0,

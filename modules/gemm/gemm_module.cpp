@@ -131,13 +131,22 @@ public:
             if (fmt == 0 && args->m == 1 && K <= 8192 && (K % 32) == 0) {
                 int R = ags_q8_0_merged_r(N, K);
                 int lanes = 256 / R;
-                void* margs[] = {&M, &N, &K, &R, &lanes, x, w, bias, y};
+                int sp = ags_q8_0_merged_split(N, K);
+                if (sp > 1 && args->scratch_elems < mn * sp) sp = 1;
+                void* margs[] = {&M, &N, &K, &R, &lanes, &sp, x, w, bias, y, scratch};
                 int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                                sizeof(int), 0, 0, 0, 0};
+                                sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
                 err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_q8_0_merged(),
                                         ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>((mn + R - 1) / R * 256), 256,
-                                        margs, msizes, 9);
+                                        static_cast<size_t>((mn + R - 1) / R * sp * 256), 256,
+                                        margs, msizes, 11);
+                if (err == ACE_OK && sp > 1) {
+                    void* rargs[] = {&M, &N, &sp, scratch, bias, y};
+                    int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_reduce(),
+                                            ACE_DTYPE_FLOAT32, static_cast<size_t>(mn), 256,
+                                            rargs, rsizes, 6);
+                }
                 return CheckAce(err, "gemm launch");
             }
             void* kargs[] = {&M, &N, &K, &fmt, x, w, bias, y, scratch, &split_i};

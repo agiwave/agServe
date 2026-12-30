@@ -636,31 +636,39 @@ ACE_KERNEL_MIXED(ags_linear_f16,
 // lanes per row based on the problem shape, never on the device). M must be 1
 // for the shared activation row; decode GEMV is M=1 by construction.
 ACE_KERNEL(ags_linear_q8_0_merged,
-    void ags_linear_q8_0_merged(int M, int N, int K, int R, int lanes, ACE_T* X,
-                                unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+    void ags_linear_q8_0_merged(int M, int N, int K, int R, int lanes, int split,
+                                ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y,
+                                ACE_T* scratch) {
         ACE_SHARED(ACE_T, xcache, 8192);
         ACE_SHARED(float, part, 256);
         int lid = LID;
         int bid = GID / BSIZE;
+        int sp = bid % split;
+        int bg = bid / split;
         int rg = lid / lanes;           // row group within the block (0..R-1)
         int ln = lid % lanes;           // lane within the row (0..lanes-1)
-        int t0 = bid * R;
+        int t0 = bg * R;
         int m0 = t0 / N;
         int tsafe = (m0 < M) ? m0 : 0;
-        for (int i = lid; i < K && i < 8192; i += BSIZE) {
-            xcache[i] = X[tsafe * K + i];
+        int nb = (K + 31) >> 5;
+        int sb0 = nb * sp / split;
+        int sb1 = nb * (sp + 1) / split;
+        int kb0 = sb0 << 5;
+        int kb1 = sb1 << 5;
+        if (kb1 > K) kb1 = K;
+        for (int i = lid; i < kb1 - kb0 && i < 8192; i += BSIZE) {
+            xcache[i] = X[tsafe * K + kb0 + i];
         }
         BARRIER();
         int t = t0 + rg;
         if (t >= M * N) return;
         int row = t % N;
-        int nb = (K + 31) >> 5;
         float acc = 0.0f;
-        for (int blk = ln; blk < nb; blk += lanes) {
+        for (int blk = sb0 + ln; blk < sb1; blk += lanes) {
             int base = (row * nb + blk) * 34;
             int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
             float d = k_f16_to_f32((unsigned short)hb);
-            int k0 = blk << 5;
+            int kk = (blk << 5) - kb0;
             const unsigned char* qp = Wq + base + 2;
             float sq = 0.0f;
             /* Assemble 4 offset bytes into one word so the compiler emits a
@@ -670,10 +678,10 @@ ACE_KERNEL(ags_linear_q8_0_merged,
                 int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
                         ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
                 int u = w * 4;
-                sq += k_to_float(xcache[k0 + u + 0]) * (float)(((v & 255) ^ 128) - 128)
-                    + k_to_float(xcache[k0 + u + 1]) * (float)((((v >> 8) & 255) ^ 128) - 128)
-                    + k_to_float(xcache[k0 + u + 2]) * (float)((((v >> 16) & 255) ^ 128) - 128)
-                    + k_to_float(xcache[k0 + u + 3]) * (float)((((v >> 24) & 255) ^ 128) - 128);
+                sq += k_to_float(xcache[kk + u + 0]) * (float)(((v & 255) ^ 128) - 128)
+                    + k_to_float(xcache[kk + u + 1]) * (float)((((v >> 8) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[kk + u + 2]) * (float)((((v >> 16) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[kk + u + 3]) * (float)((((v >> 24) & 255) ^ 128) - 128);
             }
             acc += d * sq;
         }
@@ -682,7 +690,8 @@ ACE_KERNEL(ags_linear_q8_0_merged,
         if (ln == 0) {
             float sum = 0.0f;
             for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
-            Y[t] = k_from_float(sum + k_to_float(bias[row]));
+            if (split == 1) Y[t] = k_from_float(sum + k_to_float(bias[row]));
+            else scratch[t * split + sp] = k_from_float(sum);
         }
     }
 )
@@ -700,4 +709,13 @@ inline int ags_q8_0_merged_r(int N, int K) {
     if (K <= 256 && N >= 4096) R = 256;
     if (N >= 65536) R = 128;
     return R;
+}
+
+// K-split factor for ags_linear_q8_0_merged. Small-N, large-K decode GEMVs
+// (e.g. HC down n=256 / inject n=4, K=8192) leave too few blocks to fill the
+// device; splitting K across blocks adds parallelism at the cost of a small
+// reduce pass. Purely a function of (N, K), never of the device.
+inline int ags_q8_0_merged_split(int N, int K) {
+    if (K >= 8192 && N <= 16) return 8;
+    return 1;
 }
