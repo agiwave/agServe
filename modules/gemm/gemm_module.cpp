@@ -1225,58 +1225,291 @@ ACE_KERNEL(ags_linear_bf16_mm,
 ACE_KERNEL(ags_quant_act_i8,
 void ags_quant_act_i8(int M, int K, ACE_T* X, signed char* Xq, float* Xs,
                       float* Xsum) {
-    ACE_SHARED(float, xs_t, 4224);
-    ACE_SHARED(int, q_t, 4096);
-    int lid = LID;
+    int bid = GID;
     int total = M * (K >> 5);
-    int g0 = GID - lid;
-    for (int t = 0; t < 2; ++t) {
-        int gt = g0 + t * 128;
-        if (gt >= total) break;
-        for (int i = 0; i < 16; ++i) {
-            int l = i * 256 + lid;
-            int qq = l >> 5;
-            int jj = l - qq * 32;
-            float val = 0.0f;
-            if (gt + qq < total) val = k_to_float(X[gt * 32 + l]);
-            xs_t[qq * 33 + jj] = val;
-        }
-        BARRIER();
-        if (lid < 128 && gt + lid < total) {
-            int b = lid * 33;
-            float amax = 0.0f;
-            for (int j = 0; j < 32; ++j) {
-                float v = xs_t[b + j];
-                float a = v;
-                if (a < 0.0f) a = -a;
-                if (a > amax) amax = a;
-            }
-            float scale = amax / 127.0f;
-            float inv = 0.0f;
-            if (amax > 0.0f) inv = 127.0f / amax;
-            int sum = 0;
-            for (int j = 0; j < 32; ++j) {
-                float v = xs_t[b + j] * inv;
-                int qv = 0;
-                if (v >= 0.0f) qv = (int)(v + 0.5f);
-                else qv = (int)(v - 0.5f);
-                if (qv > 127) qv = 127;
-                if (qv < -127) qv = -127;
-                q_t[lid * 32 + j] = qv;
-                sum += qv;
-            }
-            Xs[gt + lid] = scale;
-            Xsum[gt + lid] = (float)sum;
-        }
-        BARRIER();
-        for (int i = 0; i < 16; ++i) {
-            int l = i * 256 + lid;
-            if (l < 4096 && gt * 32 + l < total * 32) {
-                Xq[gt * 32 + l] = (signed char)q_t[l];
-            }
-        }
-        BARRIER();
-    }
+    if (bid >= total) return;
+    int base = bid * 8;
+    float f0;
+    float f1;
+    float f2;
+    float f3;
+    k_vload4f(X, base + 0, f0, f1, f2, f3);
+    float f4;
+    float f5;
+    float f6;
+    float f7;
+    k_vload4f(X, base + 1, f4, f5, f6, f7);
+    float f8;
+    float f9;
+    float f10;
+    float f11;
+    k_vload4f(X, base + 2, f8, f9, f10, f11);
+    float f12;
+    float f13;
+    float f14;
+    float f15;
+    k_vload4f(X, base + 3, f12, f13, f14, f15);
+    float f16;
+    float f17;
+    float f18;
+    float f19;
+    k_vload4f(X, base + 4, f16, f17, f18, f19);
+    float f20;
+    float f21;
+    float f22;
+    float f23;
+    k_vload4f(X, base + 5, f20, f21, f22, f23);
+    float f24;
+    float f25;
+    float f26;
+    float f27;
+    k_vload4f(X, base + 6, f24, f25, f26, f27);
+    float f28;
+    float f29;
+    float f30;
+    float f31;
+    k_vload4f(X, base + 7, f28, f29, f30, f31);
+    float amax = 0.0f;
+    { float av = f0; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f1; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f2; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f3; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f4; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f5; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f6; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f7; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f8; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f9; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f10; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f11; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f12; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f13; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f14; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f15; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f16; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f17; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f18; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f19; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f20; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f21; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f22; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f23; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f24; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f25; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f26; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f27; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f28; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f29; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f30; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    { float av = f31; if (av < 0.0f) av = -av; if (av > amax) amax = av; }
+    float scale = amax / 127.0f;
+    float inv = 0.0f;
+    if (amax > 0.0f) inv = 127.0f / amax;
+    int sum = 0;
+    float s0 = f0 * inv;
+    int q0 = 0;
+    if (s0 >= 0.0f) q0 = (int)(s0 + 0.5f); else q0 = (int)(s0 - 0.5f);
+    if (q0 > 127) q0 = 127;
+    if (q0 < -127) q0 = -127;
+    sum += q0;
+    float s1 = f1 * inv;
+    int q1 = 0;
+    if (s1 >= 0.0f) q1 = (int)(s1 + 0.5f); else q1 = (int)(s1 - 0.5f);
+    if (q1 > 127) q1 = 127;
+    if (q1 < -127) q1 = -127;
+    sum += q1;
+    float s2 = f2 * inv;
+    int q2 = 0;
+    if (s2 >= 0.0f) q2 = (int)(s2 + 0.5f); else q2 = (int)(s2 - 0.5f);
+    if (q2 > 127) q2 = 127;
+    if (q2 < -127) q2 = -127;
+    sum += q2;
+    float s3 = f3 * inv;
+    int q3 = 0;
+    if (s3 >= 0.0f) q3 = (int)(s3 + 0.5f); else q3 = (int)(s3 - 0.5f);
+    if (q3 > 127) q3 = 127;
+    if (q3 < -127) q3 = -127;
+    sum += q3;
+    float s4 = f4 * inv;
+    int q4 = 0;
+    if (s4 >= 0.0f) q4 = (int)(s4 + 0.5f); else q4 = (int)(s4 - 0.5f);
+    if (q4 > 127) q4 = 127;
+    if (q4 < -127) q4 = -127;
+    sum += q4;
+    float s5 = f5 * inv;
+    int q5 = 0;
+    if (s5 >= 0.0f) q5 = (int)(s5 + 0.5f); else q5 = (int)(s5 - 0.5f);
+    if (q5 > 127) q5 = 127;
+    if (q5 < -127) q5 = -127;
+    sum += q5;
+    float s6 = f6 * inv;
+    int q6 = 0;
+    if (s6 >= 0.0f) q6 = (int)(s6 + 0.5f); else q6 = (int)(s6 - 0.5f);
+    if (q6 > 127) q6 = 127;
+    if (q6 < -127) q6 = -127;
+    sum += q6;
+    float s7 = f7 * inv;
+    int q7 = 0;
+    if (s7 >= 0.0f) q7 = (int)(s7 + 0.5f); else q7 = (int)(s7 - 0.5f);
+    if (q7 > 127) q7 = 127;
+    if (q7 < -127) q7 = -127;
+    sum += q7;
+    float s8 = f8 * inv;
+    int q8 = 0;
+    if (s8 >= 0.0f) q8 = (int)(s8 + 0.5f); else q8 = (int)(s8 - 0.5f);
+    if (q8 > 127) q8 = 127;
+    if (q8 < -127) q8 = -127;
+    sum += q8;
+    float s9 = f9 * inv;
+    int q9 = 0;
+    if (s9 >= 0.0f) q9 = (int)(s9 + 0.5f); else q9 = (int)(s9 - 0.5f);
+    if (q9 > 127) q9 = 127;
+    if (q9 < -127) q9 = -127;
+    sum += q9;
+    float s10 = f10 * inv;
+    int q10 = 0;
+    if (s10 >= 0.0f) q10 = (int)(s10 + 0.5f); else q10 = (int)(s10 - 0.5f);
+    if (q10 > 127) q10 = 127;
+    if (q10 < -127) q10 = -127;
+    sum += q10;
+    float s11 = f11 * inv;
+    int q11 = 0;
+    if (s11 >= 0.0f) q11 = (int)(s11 + 0.5f); else q11 = (int)(s11 - 0.5f);
+    if (q11 > 127) q11 = 127;
+    if (q11 < -127) q11 = -127;
+    sum += q11;
+    float s12 = f12 * inv;
+    int q12 = 0;
+    if (s12 >= 0.0f) q12 = (int)(s12 + 0.5f); else q12 = (int)(s12 - 0.5f);
+    if (q12 > 127) q12 = 127;
+    if (q12 < -127) q12 = -127;
+    sum += q12;
+    float s13 = f13 * inv;
+    int q13 = 0;
+    if (s13 >= 0.0f) q13 = (int)(s13 + 0.5f); else q13 = (int)(s13 - 0.5f);
+    if (q13 > 127) q13 = 127;
+    if (q13 < -127) q13 = -127;
+    sum += q13;
+    float s14 = f14 * inv;
+    int q14 = 0;
+    if (s14 >= 0.0f) q14 = (int)(s14 + 0.5f); else q14 = (int)(s14 - 0.5f);
+    if (q14 > 127) q14 = 127;
+    if (q14 < -127) q14 = -127;
+    sum += q14;
+    float s15 = f15 * inv;
+    int q15 = 0;
+    if (s15 >= 0.0f) q15 = (int)(s15 + 0.5f); else q15 = (int)(s15 - 0.5f);
+    if (q15 > 127) q15 = 127;
+    if (q15 < -127) q15 = -127;
+    sum += q15;
+    float s16 = f16 * inv;
+    int q16 = 0;
+    if (s16 >= 0.0f) q16 = (int)(s16 + 0.5f); else q16 = (int)(s16 - 0.5f);
+    if (q16 > 127) q16 = 127;
+    if (q16 < -127) q16 = -127;
+    sum += q16;
+    float s17 = f17 * inv;
+    int q17 = 0;
+    if (s17 >= 0.0f) q17 = (int)(s17 + 0.5f); else q17 = (int)(s17 - 0.5f);
+    if (q17 > 127) q17 = 127;
+    if (q17 < -127) q17 = -127;
+    sum += q17;
+    float s18 = f18 * inv;
+    int q18 = 0;
+    if (s18 >= 0.0f) q18 = (int)(s18 + 0.5f); else q18 = (int)(s18 - 0.5f);
+    if (q18 > 127) q18 = 127;
+    if (q18 < -127) q18 = -127;
+    sum += q18;
+    float s19 = f19 * inv;
+    int q19 = 0;
+    if (s19 >= 0.0f) q19 = (int)(s19 + 0.5f); else q19 = (int)(s19 - 0.5f);
+    if (q19 > 127) q19 = 127;
+    if (q19 < -127) q19 = -127;
+    sum += q19;
+    float s20 = f20 * inv;
+    int q20 = 0;
+    if (s20 >= 0.0f) q20 = (int)(s20 + 0.5f); else q20 = (int)(s20 - 0.5f);
+    if (q20 > 127) q20 = 127;
+    if (q20 < -127) q20 = -127;
+    sum += q20;
+    float s21 = f21 * inv;
+    int q21 = 0;
+    if (s21 >= 0.0f) q21 = (int)(s21 + 0.5f); else q21 = (int)(s21 - 0.5f);
+    if (q21 > 127) q21 = 127;
+    if (q21 < -127) q21 = -127;
+    sum += q21;
+    float s22 = f22 * inv;
+    int q22 = 0;
+    if (s22 >= 0.0f) q22 = (int)(s22 + 0.5f); else q22 = (int)(s22 - 0.5f);
+    if (q22 > 127) q22 = 127;
+    if (q22 < -127) q22 = -127;
+    sum += q22;
+    float s23 = f23 * inv;
+    int q23 = 0;
+    if (s23 >= 0.0f) q23 = (int)(s23 + 0.5f); else q23 = (int)(s23 - 0.5f);
+    if (q23 > 127) q23 = 127;
+    if (q23 < -127) q23 = -127;
+    sum += q23;
+    float s24 = f24 * inv;
+    int q24 = 0;
+    if (s24 >= 0.0f) q24 = (int)(s24 + 0.5f); else q24 = (int)(s24 - 0.5f);
+    if (q24 > 127) q24 = 127;
+    if (q24 < -127) q24 = -127;
+    sum += q24;
+    float s25 = f25 * inv;
+    int q25 = 0;
+    if (s25 >= 0.0f) q25 = (int)(s25 + 0.5f); else q25 = (int)(s25 - 0.5f);
+    if (q25 > 127) q25 = 127;
+    if (q25 < -127) q25 = -127;
+    sum += q25;
+    float s26 = f26 * inv;
+    int q26 = 0;
+    if (s26 >= 0.0f) q26 = (int)(s26 + 0.5f); else q26 = (int)(s26 - 0.5f);
+    if (q26 > 127) q26 = 127;
+    if (q26 < -127) q26 = -127;
+    sum += q26;
+    float s27 = f27 * inv;
+    int q27 = 0;
+    if (s27 >= 0.0f) q27 = (int)(s27 + 0.5f); else q27 = (int)(s27 - 0.5f);
+    if (q27 > 127) q27 = 127;
+    if (q27 < -127) q27 = -127;
+    sum += q27;
+    float s28 = f28 * inv;
+    int q28 = 0;
+    if (s28 >= 0.0f) q28 = (int)(s28 + 0.5f); else q28 = (int)(s28 - 0.5f);
+    if (q28 > 127) q28 = 127;
+    if (q28 < -127) q28 = -127;
+    sum += q28;
+    float s29 = f29 * inv;
+    int q29 = 0;
+    if (s29 >= 0.0f) q29 = (int)(s29 + 0.5f); else q29 = (int)(s29 - 0.5f);
+    if (q29 > 127) q29 = 127;
+    if (q29 < -127) q29 = -127;
+    sum += q29;
+    float s30 = f30 * inv;
+    int q30 = 0;
+    if (s30 >= 0.0f) q30 = (int)(s30 + 0.5f); else q30 = (int)(s30 - 0.5f);
+    if (q30 > 127) q30 = 127;
+    if (q30 < -127) q30 = -127;
+    sum += q30;
+    float s31 = f31 * inv;
+    int q31 = 0;
+    if (s31 >= 0.0f) q31 = (int)(s31 + 0.5f); else q31 = (int)(s31 - 0.5f);
+    if (q31 > 127) q31 = 127;
+    if (q31 < -127) q31 = -127;
+    sum += q31;
+    unsigned int u0 = (unsigned int)(q0 & 255) | (unsigned int)(q1 & 255) << 8 | (unsigned int)(q2 & 255) << 16 | (unsigned int)(q3 & 255) << 24;
+    unsigned int u1 = (unsigned int)(q4 & 255) | (unsigned int)(q5 & 255) << 8 | (unsigned int)(q6 & 255) << 16 | (unsigned int)(q7 & 255) << 24;
+    unsigned int u2 = (unsigned int)(q8 & 255) | (unsigned int)(q9 & 255) << 8 | (unsigned int)(q10 & 255) << 16 | (unsigned int)(q11 & 255) << 24;
+    unsigned int u3 = (unsigned int)(q12 & 255) | (unsigned int)(q13 & 255) << 8 | (unsigned int)(q14 & 255) << 16 | (unsigned int)(q15 & 255) << 24;
+    unsigned int u4 = (unsigned int)(q16 & 255) | (unsigned int)(q17 & 255) << 8 | (unsigned int)(q18 & 255) << 16 | (unsigned int)(q19 & 255) << 24;
+    unsigned int u5 = (unsigned int)(q20 & 255) | (unsigned int)(q21 & 255) << 8 | (unsigned int)(q22 & 255) << 16 | (unsigned int)(q23 & 255) << 24;
+    unsigned int u6 = (unsigned int)(q24 & 255) | (unsigned int)(q25 & 255) << 8 | (unsigned int)(q26 & 255) << 16 | (unsigned int)(q27 & 255) << 24;
+    unsigned int u7 = (unsigned int)(q28 & 255) | (unsigned int)(q29 & 255) << 8 | (unsigned int)(q30 & 255) << 16 | (unsigned int)(q31 & 255) << 24;
+    k_vstore4u(Xq, bid * 2, u0, u1, u2, u3);
+    k_vstore4u(Xq, bid * 2 + 1, u4, u5, u6, u7);
+    Xs[bid] = scale;
+    Xsum[bid] = (float)sum;
 }
 )
 
