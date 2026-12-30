@@ -2,6 +2,7 @@
 // All compute runs through AgCompute kernels; state layouts are paged by
 // sequence slot so one forward batch may mix prefill chunks and decode steps.
 #include <ace.h>
+#include <ace_compile_config.h>
 
 #include "agserve/core/backend/ace_bridge.h"
 #include "agserve/core/module.h"
@@ -211,15 +212,16 @@ ACE_KERNEL(ags_gdn_state_step,
 // multi-thread CPU execution is race-free with a single barrier per token.
 ACE_KERNEL(ags_gdn_state_step_wv,
     void ags_gdn_state_step_wv(int nb, int C, int hv, int hk, int S, int state_stride,
-                              ACE_T* h, ACE_T* gate_e, ACE_T* beta_e,
-                              int* seq_state_slot, int* seq_tok_start, int* seq_tok_count,
-                              ACE_T* state, ACE_T* oc) {
-        ACE_SHARED(float, pkv, 128);
-        ACE_SHARED(float, poq, 128);
-        ACE_SHARED(float, pqk, 128);
+                          ACE_T* h, ACE_T* gate_e, ACE_T* beta_e,
+                          int* seq_state_slot, int* seq_tok_start, int* seq_tok_count,
+                          ACE_T* state, ACE_T* oc) {
+        ACE_SHARED(float, pkv, 256);
+        ACE_SHARED(float, poq, 256);
+        ACE_SHARED(float, pqk, 256);
+        ACE_SHARED(float, kq, 512);
         int bid = GID / BSIZE;
         int lid = LID;
-        int cpb = BSIZE >> 3;
+        int cpb = BSIZE >> 2;
         int col_blocks = S / cpb;
         int s = bid / (hv * col_blocks);
         int rem = bid - s * (hv * col_blocks);
@@ -228,67 +230,94 @@ ACE_KERNEL(ags_gdn_state_step_wv,
         if (s >= nb) return;
         int col_sub = lid & (cpb - 1);
         int row_grp = lid / cpb;
-        int col = cb * 8 + col_sub;
+        int col = cb * cpb + col_sub;
         int slot = (int)seq_state_slot[s];
         int start = (int)seq_tok_start[s];
         int count = (int)seq_tok_count[s];
         int qh = head % hk;
         int st = slot * state_stride;
-        int rbase = row_grp * 16;
-        float sreg[16];
-        for (int j = 0; j < 16; ++j) {
+        int rbase = row_grp * 32;
+        float sreg[32];
+        for (int j = 0; j < 32; ++j) {
             sreg[j] = k_to_float(state[st + ((rbase + j) * hv + head) * S + col]);
         }
         float inv_sqrt = krsqrt((float)S);
+        int is_k = (lid >> 5) ^ 1;
+        int l4 = lid & 31;
+        {
+            int o0 = start * C + qh * S + is_k * (hk * S) + l4 * 4;
+            float a0; float a1; float a2; float a3;
+            k_vload4f_a(h, o0 >> 2, a0, a1, a2, a3);
+            k_vstore4f_a(kq, lid, a0, a1, a2, a3);
+        }
+        float gc = k_to_float(gate_e[start * hv + head]);
+        float bc = k_to_float(beta_e[start * hv + head]);
+        float vc = k_to_float(h[start * C + 2 * hk * S + head * S + col]);
+        BARRIER();
         for (int i = 0; i < count; ++i) {
-            int t = start + i;
-            int q_off = t * C + qh * S + rbase;
-            int k_off = t * C + hk * S + qh * S + rbase;
-            float kreg[16];
-            float qreg[16];
-            for (int v = 0; v < 4; ++v) {
-                float k0; float k1; float k2; float k3; float q0; float q1; float q2; float q3;
-                k_vload4f(h, (k_off >> 2) + v, k0, k1, k2, k3);
-                k_vload4f(h, (q_off >> 2) + v, q0, q1, q2, q3);
-                kreg[v * 4 + 0] = k_to_float(k0); kreg[v * 4 + 1] = k_to_float(k1);
-                kreg[v * 4 + 2] = k_to_float(k2); kreg[v * 4 + 3] = k_to_float(k3);
-                qreg[v * 4 + 0] = k_to_float(q0); qreg[v * 4 + 1] = k_to_float(q1);
-                qreg[v * 4 + 2] = k_to_float(q2); qreg[v * 4 + 3] = k_to_float(q3);
-            }
-            float g = kexp(k_to_float(gate_e[t * hv + head]));
-            float b = k_to_float(beta_e[t * hv + head]);
-            float vv = k_to_float(h[t * C + 2 * hk * S + head * S + col]);
+            int buf = i & 1;
+            int kb = buf * 64 + (rbase >> 2);
+            float g = kexp(gc);
+            float kreg[32];
+            float qreg[32];
+            k_vload4f_a(kq, kb + 0, kreg[0], kreg[1], kreg[2], kreg[3]);
+            k_vload4f_a(kq, kb + 1, kreg[4], kreg[5], kreg[6], kreg[7]);
+            k_vload4f_a(kq, kb + 2, kreg[8], kreg[9], kreg[10], kreg[11]);
+            k_vload4f_a(kq, kb + 3, kreg[12], kreg[13], kreg[14], kreg[15]);
+            k_vload4f_a(kq, kb + 4, kreg[16], kreg[17], kreg[18], kreg[19]);
+            k_vload4f_a(kq, kb + 5, kreg[20], kreg[21], kreg[22], kreg[23]);
+            k_vload4f_a(kq, kb + 6, kreg[24], kreg[25], kreg[26], kreg[27]);
+            k_vload4f_a(kq, kb + 7, kreg[28], kreg[29], kreg[30], kreg[31]);
+            k_vload4f_a(kq, kb + 32, qreg[0], qreg[1], qreg[2], qreg[3]);
+            k_vload4f_a(kq, kb + 33, qreg[4], qreg[5], qreg[6], qreg[7]);
+            k_vload4f_a(kq, kb + 34, qreg[8], qreg[9], qreg[10], qreg[11]);
+            k_vload4f_a(kq, kb + 35, qreg[12], qreg[13], qreg[14], qreg[15]);
+            k_vload4f_a(kq, kb + 36, qreg[16], qreg[17], qreg[18], qreg[19]);
+            k_vload4f_a(kq, kb + 37, qreg[20], qreg[21], qreg[22], qreg[23]);
+            k_vload4f_a(kq, kb + 38, qreg[24], qreg[25], qreg[26], qreg[27]);
+            k_vload4f_a(kq, kb + 39, qreg[28], qreg[29], qreg[30], qreg[31]);
             float a_kv = 0.0f;
             float a_oq = 0.0f;
             float a_qk = 0.0f;
-            for (int j = 0; j < 16; ++j) {
+            ACE_LOOP_UNROLL
+            for (int j = 0; j < 32; ++j) {
                 a_kv = k_fma(sreg[j], kreg[j], a_kv);
                 a_oq = k_fma(sreg[j], qreg[j], a_oq);
                 a_qk = k_fma(qreg[j], kreg[j], a_qk);
             }
-            int pbase = (i & 1) * 64;
-            pkv[pbase + lid] = a_kv;
-            poq[pbase + lid] = a_oq;
-            pqk[pbase + lid] = a_qk;
+            int tn = start + i + 1;
+            if (tn >= start + count) tn = start + i;
+            float a0; float a1; float a2; float a3;
+            int o0 = tn * C + qh * S + is_k * (hk * S) + l4 * 4;
+            k_vload4f_a(h, o0 >> 2, a0, a1, a2, a3);
+            float gn_raw = k_to_float(gate_e[tn * hv + head]);
+            float bn = k_to_float(beta_e[tn * hv + head]);
+            float vn = k_to_float(h[tn * C + 2 * hk * S + head * S + col]);
+            int pb = buf * 128 + col_sub * 4 + row_grp;
+            pkv[pb] = a_kv; poq[pb] = a_oq; pqk[pb] = a_qk;
             BARRIER();
-            float kv = 0.0f;
-            float oq = 0.0f;
-            float qk = 0.0f;
-            for (int g8 = 0; g8 < 8; ++g8) {
-                int ix = pbase + col_sub + cpb * g8;
-                kv += pkv[ix];
-                oq += poq[ix];
-                qk += pqk[ix];
-            }
-            float dlt = (vv - g * kv) * b;
+            int rbv = buf * 32 + col_sub;
+            float kv0; float kv1; float kv2; float kv3;
+            float oq0; float oq1; float oq2; float oq3;
+            float qk0; float qk1; float qk2; float qk3;
+            k_vload4f_a(pkv, rbv, kv0, kv1, kv2, kv3);
+            k_vload4f_a(poq, rbv, oq0, oq1, oq2, oq3);
+            k_vload4f_a(pqk, rbv, qk0, qk1, qk2, qk3);
+            float kv = (kv0 + kv1) + (kv2 + kv3);
+            float oq = (oq0 + oq1) + (oq2 + oq3);
+            float qk = (qk0 + qk1) + (qk2 + qk3);
+            float dlt = (vc - g * kv) * bc;
             if (row_grp == 0) {
-                oc[(t * hv + head) * S + col] = k_from_float((g * oq + qk * dlt) * inv_sqrt);
+                oc[((start + i) * hv + head) * S + col] = k_from_float((g * oq + qk * dlt) * inv_sqrt);
             }
-            for (int j = 0; j < 16; ++j) {
+            for (int j = 0; j < 32; ++j) {
                 sreg[j] = k_fma(g, sreg[j], kreg[j] * dlt);
             }
+            gc = gn_raw; bc = bn; vc = vn;
+            k_vstore4f_a(kq, ((buf ^ 1) * 64) + lid, a0, a1, a2, a3);
+            BARRIER();
         }
-        for (int j = 0; j < 16; ++j) {
+        for (int j = 0; j < 32; ++j) {
             state[st + ((rbase + j) * hv + head) * S + col] = k_from_float(sreg[j]);
         }
     }
@@ -408,9 +437,21 @@ public:
             int ws = (int)agserve::modules::DeviceProps(dev).warp_size;
             int blk = (ws == 32 || ws == 64) ? ws : 64;
             if (s == 128) {
-                int cpb = blk / 8;
+                // 4 row-groups x 32 rows/thread mapping: 64-thread CTA is a multiple of
+                // both 32- and 64-lane hardware waves; cross-lane reduction uses LDS+BARRIER.
+                int blk_wv = 64;
+                int cpb = blk_wv / 4;
+                static bool wv_cfg_done = false;
+                if (!wv_cfg_done) {
+                    wv_cfg_done = true;
+                    if (agserve::modules::DeviceProps(dev).type == ACE_DEVICE_HIP) {
+                        ace_compile_config_t wv_cfg = ace_compile_default();
+                        wv_cfg.max_threads = 384;
+                        ace_kernel_set_config(_ace_get_ags_gdn_state_step_wv(), &wv_cfg);
+                    }
+                }
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_state_step_wv(), ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(n_batch_seqs) * hv * (s / cpb) * blk, blk,
+                                        static_cast<size_t>(n_batch_seqs) * hv * (s / cpb) * blk_wv, blk_wv,
                                         args, sizes, 14);
             } else {
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_state_step(), ACE_DTYPE_FLOAT32,
