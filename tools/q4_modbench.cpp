@@ -428,6 +428,16 @@ BenchOut BenchDense(const DenseShape& s, int M, int iters, bool verify, bool use
                 Launch(_ace_get_ags_linear_reduce(), (size_t)mn, 256, rargs, rsizes, 6,
                        s.name);
             }
+        } else if (s.fmt == 0 && M == 1 && Kv <= 8192 && (Kv % 32) == 0 &&
+                   !std::getenv("Q4_MODNOMERGED")) {
+            int R = ags_q8_0_merged_r(Nv, Kv);
+            if (const char* e = std::getenv("Q4_MODR")) R = std::atoi(e);
+            int lanes = 256 / R;
+            void* kargs[] = {&Mv, &Nv, &Kv, &R, &lanes, xh, wh, bh, yh};
+            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                           0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_merged(), ((size_t)mn + R - 1) / R * 256, 256,
+                   kargs, sizes, 9, s.name);
         } else {
             void* kargs[] = {&Mv, &Nv, &Kv, &fmt, xh, wh, bh, yh, sh, &split};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0,

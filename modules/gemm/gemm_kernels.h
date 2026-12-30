@@ -620,3 +620,84 @@ ACE_KERNEL_MIXED(ags_linear_f16,
         }
     }
 )
+
+// Coalesced Q8_0 decode GEMV: the scalar ags_linear_quant assigns one global
+// thread to one output row, so the 32 threads of a warp read 32 different rows
+// strided by nb*34 bytes (e.g. 2176 B for head) -- only ~10 B of each 128 B
+// cache line is used, capping HBM efficiency around 160 GB/s on MI50.
+// Here a workgroup cooperates on 4 rows, with 64 lanes per row splitting the
+// K dimension on 32-element Q8_0 block boundaries. Lanes of one row read
+// consecutive 34-byte blocks from the SAME row (coalesced), and the activation
+// X[m] is loaded once into LDS and reused by all 4 rows. Partial sums are
+// reduced through LDS. All primitives are backend-neutral (ACE_SHARED/BARRIER),
+// so CPU/CUDA/HIP/OpenCL/Vulkan share the identical code path.
+// Launch with block=256, grid=ceil(M*N/R)*256 where R*lanes=256 (R is a
+// runtime parameter so the host can trade activation reuse against K-parallel
+// lanes per row based on the problem shape, never on the device). M must be 1
+// for the shared activation row; decode GEMV is M=1 by construction.
+ACE_KERNEL(ags_linear_q8_0_merged,
+    void ags_linear_q8_0_merged(int M, int N, int K, int R, int lanes, ACE_T* X,
+                                unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+        ACE_SHARED(ACE_T, xcache, 8192);
+        ACE_SHARED(float, part, 256);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int rg = lid / lanes;           // row group within the block (0..R-1)
+        int ln = lid % lanes;           // lane within the row (0..lanes-1)
+        int t0 = bid * R;
+        int m0 = t0 / N;
+        int tsafe = (m0 < M) ? m0 : 0;
+        for (int i = lid; i < K && i < 8192; i += BSIZE) {
+            xcache[i] = X[tsafe * K + i];
+        }
+        BARRIER();
+        int t = t0 + rg;
+        if (t >= M * N) return;
+        int row = t % N;
+        int nb = (K + 31) >> 5;
+        float acc = 0.0f;
+        for (int blk = ln; blk < nb; blk += lanes) {
+            int base = (row * nb + blk) * 34;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int k0 = blk << 5;
+            const unsigned char* qp = Wq + base + 2;
+            float sq = 0.0f;
+            /* Assemble 4 offset bytes into one word so the compiler emits a
+             * single 32-bit load per 4 weights instead of 4 byte loads; all
+             * decode K are multiples of 32, so the tail check is unnecessary. */
+            for (int w = 0; w < 8; ++w) {
+                int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
+                        ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
+                int u = w * 4;
+                sq += k_to_float(xcache[k0 + u + 0]) * (float)(((v & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 1]) * (float)((((v >> 8) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 2]) * (float)((((v >> 16) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 3]) * (float)((((v >> 24) & 255) ^ 128) - 128);
+            }
+            acc += d * sq;
+        }
+        part[rg * lanes + ln] = acc;
+        BARRIER();
+        if (ln == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
+            Y[t] = k_from_float(sum + k_to_float(bias[row]));
+        }
+    }
+)
+
+// Host-side launch geometry for ags_linear_q8_0_merged. Purely a function of
+// the GEMM shape (N, K) -- never of the device name or type -- so every
+// backend runs identical code and callers need no device-specific logic.
+// R = rows per 256-thread block; lanes = 256/R split the K dimension on
+// 32-element Q8_0 block boundaries. Larger N amortizes the shared activation
+// LDS load over more rows; smaller K leaves more room to raise R.
+inline int ags_q8_0_merged_r(int N, int K) {
+    int R = 8;
+    if (N >= 512) R = 16;
+    if (N >= 2048) R = 64;
+    if (K <= 256 && N >= 4096) R = 256;
+    if (N >= 65536) R = 128;
+    return R;
+}

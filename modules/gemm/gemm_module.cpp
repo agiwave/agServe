@@ -123,6 +123,23 @@ public:
             if (fmt < 0) {
                 return Status::Error(StatusCode::kUnsupported, "gemm module: unsupported format");
             }
+            // Q8_0 decode GEMV (M=1) uses the coalesced K-parallel merged
+            // kernel: warp lanes read consecutive 34-byte Q8_0 blocks from the
+            // same row, and R rows share one cooperative activation LDS load.
+            // Geometry is chosen purely from (N, K) by ags_q8_0_merged_r, so
+            // no device-specific logic is needed at this call site.
+            if (fmt == 0 && args->m == 1 && K <= 8192 && (K % 32) == 0) {
+                int R = ags_q8_0_merged_r(N, K);
+                int lanes = 256 / R;
+                void* margs[] = {&M, &N, &K, &R, &lanes, x, w, bias, y};
+                int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                sizeof(int), 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_q8_0_merged(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>((mn + R - 1) / R * 256), 256,
+                                        margs, msizes, 9);
+                return CheckAce(err, "gemm launch");
+            }
             void* kargs[] = {&M, &N, &K, &fmt, x, w, bias, y, scratch, &split_i};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                            0, 0, 0, 0, 0, sizeof(int)};
