@@ -416,6 +416,221 @@ ACE_KERNEL(ags_moe_expert_gu,
     }
 )
 
+// Coalesced, K-parallel decode (M=1) variant of ags_moe_expert_gu. The scalar
+// kernel above assigns one thread to one (tk, n) output and serially reduces
+// all D=2048 K elements while reading two rows (gate + up) strided by nb*bsize
+// bytes -- warp loads are scattered and only one 128B line per 10-20 B is used.
+// Here one 256-thread block cooperates on R rows of the SAME (t,k), sharing a
+// single cooperative activation load, and `lanes = 256/R` lanes split K on
+// 32-element quantization sub-block boundaries so each lane reads consecutive
+// weight bytes from the same row. Partial gate/up sums are reduced via LDS.
+// Geometry (R, lanes) is chosen purely by the host from the shape, never by
+// device. Launch with block=256, grid=top_k*(inter/R)*256.
+ACE_KERNEL(ags_moe_expert_gu_merged,
+    float ags_moe_iq4nl_value(int i, float* tab) {
+        return tab[i];
+    }
+    float ags_moe_q4k_dot32(unsigned char* Wq, int row, int nb, int K, int k0, ACE_T* x) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc;
+        int mn;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g;
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                if (k0 + cc + u < K) {
+                    int q = (((int)Wq[qbase + cc + u]) >> (nib * 4)) & 15;
+                    float xv = k_to_float(x[k0 + cc + u]);
+                    sq += xv * (float)q;
+                    sx += xv;
+                }
+            }
+            total += d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        return total;
+    }
+    float ags_moe_dot32(int fmt, unsigned char* Wq, int row, int nb, int K, int k0,
+                        ACE_T* x, float* tab) {
+        if (fmt == 2) return ags_moe_q4k_dot32(Wq, row, nb, K, k0, x);
+        if (fmt == 6) {
+            int base = (row * nb + (k0 >> 8)) * 136;
+            int sub = (k0 & 255) >> 5;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int sh = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            int sbyte = (int)Wq[base + 4 + (sub >> 1)];
+            int sl = (sbyte >> ((sub & 1) * 4)) & 15;
+            int ls = sl | (((sh >> (2 * sub)) & 3) << 4);
+            float dl = d * (float)(ls - 32);
+            int qs = base + 8 + sub * 16;
+            float sq = 0.0f;
+            for (int u = 0; u < 32; ++u) {
+                int lo = u & 15;
+                int hi = u >> 4;
+                int idx = (hi != 0) ? (((int)Wq[qs + lo]) >> 4) : (((int)Wq[qs + lo]) & 15);
+                sq += k_to_float(x[k0 + u]) * ags_moe_iq4nl_value(idx, tab);
+            }
+            return dl * sq;
+        }
+        /* fmt 3 (Q5_K) / fmt 4 (Q6_K): four 8-element dots, identical to the
+         * scalar path so verification is bit-comparable. */
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            int kk = k0 + cc;
+            int j;
+            int l0;
+            int base;
+            int bsize;
+            if (fmt == 3) {
+                j = (kk & 255) >> 5;
+                l0 = kk & 31;
+                bsize = 176;
+            } else {
+                j = (kk & 255) >> 5;
+                l0 = kk & 31;
+                bsize = 210;
+            }
+            base = (row * nb + (kk >> 8)) * bsize;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                float xv = k_to_float(x[kk + u]);
+                int q;
+                if (fmt == 3) {
+                    int g = j >> 1;
+                    int nib = j & 1;
+                    int qlbase = base + 48 + 32 * g + l0;
+                    int qhbase = base + 16 + l0;
+                    q = ((((int)Wq[qlbase + u]) >> (nib * 4)) & 15) +
+                        ((((int)Wq[qhbase + u] >> j) & 1) * 16);
+                } else {
+                    int nseg = j >> 2;
+                    int seg = j & 3;
+                    int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
+                    int qhbase = base + 128 + nseg * 32 + l0;
+                    int shift = seg * 2;
+                    int hi_nib = seg >> 1;
+                    q = ((((int)Wq[qlbase + u]) >> (hi_nib * 4)) & 15) |
+                        ((((int)Wq[qhbase + u] >> shift) & 3) << 4);
+                }
+                sq += xv * (float)q;
+                sx += xv;
+            }
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            if (fmt == 3) {
+                int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+                float dmin = k_f16_to_f32((unsigned short)mb);
+                int sc;
+                int mn;
+                if (j < 4) {
+                    sc = ((int)Wq[base + 4 + j]) & 63;
+                    mn = ((int)Wq[base + 8 + j]) & 63;
+                } else {
+                    sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                    mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+                }
+                total += d * (float)sc * sq - dmin * (float)mn * sx;
+            } else {
+                int nseg = j >> 2;
+                int seg = j & 3;
+                int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
+                int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+                total += d * (float)sc * (sq - 32.0f * sx);
+            }
+        }
+        return total;
+    }
+    void ags_moe_expert_gu_merged(int M, int D, int inter, int top_k, int fmt,
+                                  ACE_T* x, int* idx, unsigned char* w_gate,
+                                  unsigned char* w_up, ACE_T* gu,
+                                  int e_begin, int e_end, int e_shift,
+                                  int* slot_list, int slot_count,
+                                  int R, int lanes) {
+        ACE_SHARED(ACE_T, xcache, 2048);
+        ACE_SHARED(float, part, 512);
+        ACE_SHARED(float, iq4tab, 16);
+        int lid = LID;
+        if (lid == 0) {
+            iq4tab[0] = -127.0f; iq4tab[1] = -104.0f; iq4tab[2] = -83.0f; iq4tab[3] = -65.0f;
+            iq4tab[4] = -49.0f;  iq4tab[5] = -35.0f;  iq4tab[6] = -22.0f; iq4tab[7] = -10.0f;
+            iq4tab[8] = 1.0f;    iq4tab[9] = 13.0f;   iq4tab[10] = 25.0f; iq4tab[11] = 38.0f;
+            iq4tab[12] = 53.0f;  iq4tab[13] = 69.0f;  iq4tab[14] = 89.0f; iq4tab[15] = 113.0f;
+        }
+        int bid = GID / BSIZE;
+        int ngrp = inter / R;
+        int tk = bid / ngrp;
+        int ng = bid - tk * ngrp;
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int t = tk / top_k;
+        int tsafe = (t < M) ? t : 0;
+        for (int i = lid; i < D; i += BSIZE) {
+            xcache[i] = x[tsafe * D + i];
+        }
+        BARRIER();
+        int k = tk - t * top_k;
+        int n = ng * R + rg;
+        int o_base = tk * 2 * inter;
+        int row = 0;
+        float ag = 0.0f;
+        float au = 0.0f;
+        if (t < M && n < inter) {
+            int e = idx[t * top_k + k];
+            bool resident = true;
+            if (slot_count > 0) {
+                resident = false;
+                for (int i = 0; i < slot_count; ++i) {
+                    if (slot_list[i] == e) { resident = true; break; }
+                }
+            } else if (e < e_begin || e >= e_end) {
+                resident = false;
+            }
+            if (resident) {
+                row = (e - e_shift) * inter + n;
+                int nb = (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6)
+                    ? ((D + 255) >> 8) : ((D + 31) >> 5);
+                int subn = (D + 31) >> 5;
+                for (int sb = ln; sb < subn; sb += lanes) {
+                    int k0 = sb << 5;
+                    ag += ags_moe_dot32(fmt, w_gate, row, nb, D, k0, xcache, iq4tab);
+                    au += ags_moe_dot32(fmt, w_up, row, nb, D, k0, xcache, iq4tab);
+                }
+            }
+        }
+        part[rg * lanes + ln] = ag;
+        part[256 + rg * lanes + ln] = au;
+        BARRIER();
+        if (ln == 0 && t < M && n < inter) {
+            float sg = 0.0f;
+            float su = 0.0f;
+            for (int i = 0; i < lanes; ++i) {
+                sg += part[rg * lanes + i];
+                su += part[256 + rg * lanes + i];
+            }
+            gu[o_base + n] = k_from_float(sg);
+            gu[o_base + inter + n] = k_from_float(su);
+        }
+    }
+)
+
 ACE_KERNEL(ags_moe_expert_act,
     void ags_moe_expert_act(int total, int inter, ACE_T* gu, ACE_T* act) {
         int gid = GID;
@@ -643,3 +858,13 @@ ACE_KERNEL(ags_moe_merge,
         y[gid] = k_from_float(s + sgv * k_to_float(shared_y[gid]));
     }
 )
+
+// Host-side launch geometry for ags_moe_expert_gu_merged. A function of the
+// quantization format and inter size only -- never of the device -- so all
+// backends run identical code. R is rows per 256-thread block (must divide
+// inter); lanes = 256/R split the K reduction on 32-element sub-blocks.
+inline int ags_moe_gu_merged_r(int fmt, int inter) {
+    int R = (fmt == 6) ? 64 : 32;
+    while (R > 8 && (inter % R) != 0) R >>= 1;
+    return R;
+}

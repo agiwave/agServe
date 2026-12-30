@@ -112,9 +112,33 @@ public:
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                            0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int),
                            sizeof(int), 0};
-            err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * topk * inter * split, 128,
-                                    args, sizes, 17);
+            // Decode (m=1) gate/up GEMV uses the coalesced K-parallel merged
+            // kernel: R rows of one (t,k) share one activation LDS load and
+            // 256/R lanes read consecutive 32-element weight sub-blocks.
+            // R is chosen purely from (fmt, inter) by ags_moe_gu_merged_r, so
+            // no device-specific logic is needed here.
+            int R = ags_moe_gu_merged_r(fmt_gu, inter);
+            if (m == 1 && split == 1 && (d % 32) == 0 &&
+                (fmt_gu == 2 || fmt_gu == 3 || fmt_gu == 4 || fmt_gu == 6)) {
+                int lanes = 256 / R;
+                void* margs[] = {&m, &d, &inter, &topk, &fmt_gu, AceBuffer(a->x),
+                                 AceBuffer(a->idx), AceBuffer(a->w_gate_exps),
+                                 AceBuffer(a->w_up_exps), AceBuffer(a->gu),
+                                 &e_begin, &e_end, &e_shift,
+                                 a->expert_slots ? AceBuffer(a->expert_slots) : AceBuffer(a->idx),
+                                 &slot_count, &R, &lanes};
+                int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
+                                sizeof(int), sizeof(int), sizeof(int)};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu_merged(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(m) * topk * (inter / R) * 256, 256,
+                                        margs, msizes, 17);
+            } else {
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(m) * topk * inter * split, 128,
+                                        args, sizes, 17);
+            }
             if (err == ACE_OK && split > 1) {
                 int total_out = m * topk * 2 * inter;
                 void* rargs[] = {&total_out, &split, AceBuffer(a->moe_scratch), AceBuffer(a->gu)};

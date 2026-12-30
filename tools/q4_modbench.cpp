@@ -604,6 +604,17 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
     // (a non-owning view whose data pointer starts at the chunk) so the
     // kernel still receives a valid ace_buffer_t -- adding a byte offset to
     // the ace_buffer_ struct pointer would point past the struct and crash.
+    bool prof = std::getenv("Q4_MOEPROF") != nullptr;
+    static double g_prof[4] = {0, 0, 0, 0};
+    auto timed = [&](int p, auto&& fn) {
+        if (prof) modules::SyncFastStream(g_dev);
+        double t0 = prof ? NowMs() : 0.0;
+        fn();
+        if (prof) {
+            modules::SyncFastStream(g_dev);
+            g_prof[p] += NowMs() - t0;
+        }
+    };
     auto run_once = [&]() {
         for (int m0 = 0; m0 < M; m0 += kMoeChunkM) {
             const int rem = M - m0;
@@ -635,24 +646,41 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
             void* guh_c = gu_view->handle();
             void* acth_c = act_view->handle();
             void* yeh_c = ye_view->handle();
-            {
+            timed(0, [&]() {
                 int mc2 = mc;
                 void* a[] = {&mc2, &d, &inter, &topk, &fg, xh_c, idxh_c, wguh, wguh, guh_c,
                              &e_begin, &e_end, &e_shift, slh, &slot_count, &split_gu, sch};
                 int sz[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                             0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
                             sizeof(int), sizeof(int), 0};
-                Launch(_ace_get_ags_moe_expert_gu(), (size_t)mc * topk * inter * split_gu, 128,
-                       a, sz, 17, "moe_gu");
-            }
-            {
+                size_t blk = 128;
+                if (const char* e = std::getenv("Q4_MOEBLK")) blk = (size_t)std::atoi(e);
+                int R = ags_moe_gu_merged_r(fg, inter);
+                if (const char* e = std::getenv("Q4_MOER")) R = std::atoi(e);
+                if (!std::getenv("Q4_MODNOMERGED") && M == 1 && (inter % R) == 0 &&
+                    (d % 32) == 0 && (fg == 2 || fg == 3 || fg == 4 || fg == 6)) {
+                    int lanes = 256 / R;
+                    void* am[] = {&mc2, &d, &inter, &topk, &fg, xh_c, idxh_c, wguh, wguh,
+                                  guh_c, &e_begin, &e_end, &e_shift, slh, &slot_count,
+                                  &R, &lanes};
+                    int szm[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                 sizeof(int), 0, 0, 0, 0, 0, sizeof(int), sizeof(int),
+                                 sizeof(int), 0, sizeof(int), sizeof(int), sizeof(int)};
+                    Launch(_ace_get_ags_moe_expert_gu_merged(),
+                           (size_t)mc * topk * (inter / R) * 256, 256, am, szm, 17, "moe_gu");
+                } else {
+                    Launch(_ace_get_ags_moe_expert_gu(), (size_t)mc * topk * inter * split_gu, blk,
+                           a, sz, 17, "moe_gu");
+                }
+            });
+            timed(1, [&]() {
                 int total = mc * topk * inter;
                 void* a[] = {&total, &inter, guh_c, acth_c};
                 int sz[] = {sizeof(int), sizeof(int), 0, 0};
                 Launch(_ace_get_ags_moe_expert_act(), (size_t)total, 256, a, sz, 4,
                        "moe_act");
-            }
-            {
+            });
+            timed(2, [&]() {
                 int mc2 = mc;
                 void* a[] = {&mc2, &d, &inter, &topk, &fd, acth_c, idxh_c, wdnh, yeh_c,
                              &e_begin, &e_end, &e_shift, slh, &slot_count, &split_dn, sch};
@@ -661,16 +689,16 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
                             sizeof(int), 0};
                 Launch(_ace_get_ags_moe_expert_down(), (size_t)mc * topk * d * split_dn, 128,
                        a, sz, 16, "moe_down");
-            }
+            });
         }
-        {
+        timed(3, [&]() {
             // ye_other is aliased to ye; has_other = 0 so the kernel skips it.
             // w/sg are the full chunk-stride buffers, y is the full-batch output.
             void* a[] = {&m, &d, &topk, ye_c->handle(), ye_c->handle(), &has_other,
                          w_c->handle(), shyh, sg_c->handle(), yh};
             int sz[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, sizeof(int), 0, 0, 0, 0};
             Launch(_ace_get_ags_moe_merge(), (size_t)M * d, 256, a, sz, 10, "moe_merge");
-        }
+        });
     };
 
     run_once();
@@ -678,11 +706,17 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
     modules::SyncFastStream(g_dev);
 
     MoeResult out;
+    if (prof) { g_prof[0] = g_prof[1] = g_prof[2] = g_prof[3] = 0.0; }
     double t0 = NowMs();
     for (int i = 0; i < iters; ++i) run_once();
     modules::SyncFastStream(g_dev);
     double t1 = NowMs();
     out.total_ms = (t1 - t0) / iters;
+    if (prof) {
+        std::printf("  [moeprof] M=%d gu=%.4f act=%.4f down=%.4f merge=%.4f ms\n",
+                    M, g_prof[0] / iters, g_prof[1] / iters, g_prof[2] / iters,
+                    g_prof[3] / iters);
+    }
     // Routed bytes actually touched: topk experts' gate+up+down. Per-phase
     // breakdown is deferred; v1 reports the combined MoE-block bandwidth.
     double gu_expert_bytes = (double)c.topk * 2 * (double)(gu_bytes / gu_rows);
@@ -830,8 +864,12 @@ int main(int argc, char** argv) {
             MoeResult r = BenchMoe(1, g.fmt_gu, g.fmt_down, 30, verify);
             double step = r.total_ms * g.layers;
             moe_total += step;
-            std::printf("%-18s %8.4f ms/layer  %8.1f GB/s  x%d = %8.3f ms\n", g.name,
+            std::printf("%-18s %8.4f ms/layer  %8.1f GB/s  x%d = %8.3f ms", g.name,
                         r.total_ms, r.gu_gbs, g.layers, step);
+            if (verify) {
+                std::printf("  verify=%.3e %s", r.relerr, r.relerr < 1e-3 ? "OK" : "FAIL");
+            }
+            std::printf("\n");
         }
         std::printf("%-18s %34.3f ms\n", "moe subtotal", moe_total);
     }
