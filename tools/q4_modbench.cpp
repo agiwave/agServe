@@ -802,6 +802,50 @@ void RunVerify() {
         BenchOut o = BenchDense(ds, 1, 1, true, false);
         std::printf("%-28s %10.3e %10s\n", name, o.relerr, o.relerr < 1e-3 ? "OK" : "FAIL");
     }
+    // Fused HC pair (down n=256 + inject n=4, K=8192) against host reference.
+    {
+        const int K = 8192, N1 = 256, N2 = 4;
+        int Mv = 1, N1v = N1, N2v = N2, Kv = K;
+        Rng rng(0x1234);
+        auto w1 = GenW(0, N1, K, &rng);
+        auto w2 = GenW(0, N2, K, &rng);
+        std::vector<float> x(K);
+        for (auto& v : x) v = rng.Unit();
+        std::vector<float> bias(N1 + N2, 0.0f);
+        int64_t nb = (K + 31) / 32;
+        auto w1b = Alloc(w1.size(), "w1"); w1b->Upload(w1.data(), w1.size());
+        auto w2b = Alloc(w2.size(), "w2"); w2b->Upload(w2.data(), w2.size());
+        auto xb = Alloc(x.size() * 4, "x"); xb->Upload(x.data(), x.size() * 4);
+        auto bb = Alloc(bias.size() * 4, "b"); bb->Upload(bias.data(), bias.size() * 4);
+        auto y1b = Alloc(N1 * 4, "y1");
+        auto y2b = Alloc(N2 * 4, "y2");
+        int R = ags_q8_0_merged_pair2_r(N1, N2, K);
+        int lanes = 256 / R;
+        int g1b = (N1 + R - 1) / R, g2b = (N2 + R - 1) / R;
+        void* a[] = {&Mv, &N1v, &N2v, &Kv, &R, &lanes, xb->handle(), w1b->handle(),
+                     w2b->handle(), bb->handle(), y1b->handle(), y2b->handle()};
+        int sz[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                    sizeof(int), 0, 0, 0, 0, 0, 0};
+        Launch(_ace_get_ags_linear_q8_0_merged_pair2(), (size_t)(g1b + g2b) * 256, 256,
+               a, sz, 12, "hc_pair");
+        modules::SyncFastStream(g_dev);
+        std::vector<float> y1(N1), y2(N2);
+        y1b->Download(y1.data(), y1.size() * 4);
+        y2b->Download(y2.data(), y2.size() * 4);
+        double maxe = 0.0;
+        for (int r = 0; r < 8; ++r) {
+            double ref = RefRowDot(0, w1.data(), nb, r, x.data(), K);
+            double denom = std::fabs(ref) > 1e-6 ? std::fabs(ref) : 1.0;
+            maxe = std::max(maxe, std::fabs(y1[r] - ref) / denom);
+        }
+        for (int r = 0; r < N2; ++r) {
+            double ref = RefRowDot(0, w2.data(), nb, r, x.data(), K);
+            double denom = std::fabs(ref) > 1e-6 ? std::fabs(ref) : 1.0;
+            maxe = std::max(maxe, std::fabs(y2[r] - ref) / denom);
+        }
+        std::printf("%-28s %10.3e %10s\n", "hc_pair(256+4,k=8192)", maxe,
+                    maxe < 1e-3 ? "OK" : "FAIL");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +908,40 @@ int main(int argc, char** argv) {
         }
         std::printf("%-14s %36.3f ms  (%.2f GB weights/step)\n", "dense subtotal",
                     step_total, step_bytes / 1e9);
+        if (std::getenv("Q4_PAIRBENCH")) {
+            const int K = 8192, N1 = 256, N2 = 4, M = 1;
+            Rng rng(0x1234);
+            auto w1 = GenW(0, N1, K, &rng);
+            auto w2 = GenW(0, N2, K, &rng);
+            std::vector<float> x(M * K);
+            for (auto& v : x) v = rng.Unit();
+            std::vector<float> bias(N1 + N2, 0.0f);
+            auto w1b = Alloc(w1.size(), "w1"); w1b->Upload(w1.data(), w1.size());
+            auto w2b = Alloc(w2.size(), "w2"); w2b->Upload(w2.data(), w2.size());
+            auto xb = Alloc(x.size() * 4, "x"); xb->Upload(x.data(), x.size() * 4);
+            auto bb = Alloc(bias.size() * 4, "b"); bb->Upload(bias.data(), bias.size() * 4);
+            auto y1b = Alloc(N1 * 4, "y1");
+            auto y2b = Alloc(N2 * 4, "y2");
+            int R = ags_q8_0_merged_pair2_r(N1, N2, K);
+            int lanes = 256 / R;
+            int g1b = (N1 + R - 1) / R, g2b = (N2 + R - 1) / R;
+            int Mv = M, N1v = N1, N2v = N2, Kv = K;
+            auto run = [&]() {
+                void* a[] = {&Mv, &N1v, &N2v, &Kv, &R, &lanes, xb->handle(), w1b->handle(),
+                             w2b->handle(), bb->handle(), y1b->handle(), y2b->handle()};
+                int sz[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                            sizeof(int), 0, 0, 0, 0, 0, 0};
+                Launch(_ace_get_ags_linear_q8_0_merged_pair2(),
+                       (size_t)(g1b + g2b) * 256, 256, a, sz, 12, "hc_pair");
+            };
+            run(); modules::SyncFastStream(g_dev);
+            int iters = 100;
+            double t0 = NowMs();
+            for (int i = 0; i < iters; ++i) run();
+            modules::SyncFastStream(g_dev);
+            std::printf("hcsub_pair fused R=%d: %.4f ms (vs separate ~0.0677 ms)\n", R,
+                        (NowMs() - t0) / iters);
+        }
     }
 
     if (mode == "all" || mode == "moe") {

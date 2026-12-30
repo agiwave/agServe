@@ -550,15 +550,46 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     args.kind = 1;
     Status st = CallOp(0, OpCode::kHyperConnection, &args);
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.hc_rank, cfg.hc_dim, down, *ws_[0].hn, ws_[0].t.get());
-    if (!st.ok()) return st;
-    // Run the inject projection whenever an inject tensor exists. Under a VRAM
-    // budget the inject weight may be host-resident (buf == null, host != null),
-    // so gate on host data too; RunGemm stages it via WeightBuffer. The final
-    // output HC passes an empty tensor (both null) and correctly skips this.
-    if (inject.buf || inject.host) {
-        st = RunGemm(m, cfg.hc, cfg.hc_dim, inject, *ws_[0].hn, ws_[0].raw.get());
+    // HC down (n=hc_rank) and inject (n=hc) share the same activation hn and
+    // K=hc_dim; fuse them into one Q8_0 GEMV launch (saves ~80 launches/step).
+    // Under a VRAM budget inject may be host-resident (buf null, host non-null),
+    // so gate on host data too; WeightBuffer stages it. The final output HC
+    // passes an empty tensor (both null) and correctly skips this.
+    bool has_inject = (inject.buf || inject.host);
+    bool fuse_pair = has_inject && m == 1 &&
+                     down.format == core::QuantFormat::kQ8_0 &&
+                     inject.format == core::QuantFormat::kQ8_0;
+    if (fuse_pair) {
+        const DeviceBuffer* down_b = nullptr;
+        Status dst = WeightBuffer(0, down, &down_b);
+        if (!dst.ok()) return dst;
+        const DeviceBuffer* inject_b = nullptr;
+        Status ist = WeightBuffer(0, inject, &inject_b);
+        if (!ist.ok()) return ist;
+        core::GemmArgs ga;
+        Workspace& wsd = ws_[0];
+        ga.x = ws_[0].hn->handle();
+        ga.weight = down_b->handle();
+        ga.weight2 = inject_b->handle();
+        ga.bias = wsd.zero_bias->handle();
+        ga.y = ws_[0].t->handle();
+        ga.y2 = ws_[0].raw->handle();
+        ga.scratch = wsd.scratch->handle();
+        ga.m = m;
+        ga.n = cfg.hc_rank;
+        ga.n2 = cfg.hc;
+        ga.k = cfg.hc_dim;
+        ga.scratch_elems = 16384;
+        ga.format = down.format;
+        st = CallOp(0, OpCode::kGemm, &ga);
         if (!st.ok()) return st;
+    } else {
+        st = RunGemm(m, cfg.hc_rank, cfg.hc_dim, down, *ws_[0].hn, ws_[0].t.get());
+        if (!st.ok()) return st;
+        if (has_inject) {
+            st = RunGemm(m, cfg.hc, cfg.hc_dim, inject, *ws_[0].hn, ws_[0].raw.get());
+            if (!st.ok()) return st;
+        }
     }
     args.kind = 2;
     args.a = nullptr;

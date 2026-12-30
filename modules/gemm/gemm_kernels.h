@@ -719,3 +719,66 @@ inline int ags_q8_0_merged_split(int N, int K) {
     if (K >= 8192 && N <= 16) return 8;
     return 1;
 }
+
+// Fused pair of Q8_0 decode GEMVs sharing the same activation X and K (e.g.
+// HC down n=256 + inject n=4, both K=8192). One launch writes both outputs,
+// halving launch/LDS overhead for small-N pairs. Blocks in [0, ceil(N1/R))
+// map to (W1, Y1) and the rest to (W2, Y2); all primitives are backend-neutral.
+ACE_KERNEL(ags_linear_q8_0_merged_pair2,
+    void ags_linear_q8_0_merged_pair2(int M, int N1, int N2, int K, int R, int lanes,
+                                      ACE_T* X, unsigned char* W1, unsigned char* W2,
+                                      ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+        ACE_SHARED(ACE_T, xcache, 8192);
+        ACE_SHARED(float, part, 256);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int g1b = (N1 + R - 1) / R;
+        int g = (bid < g1b) ? 0 : 1;
+        int bg = (g == 0) ? bid : (bid - g1b);
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int row0 = bg * R;
+        int N = (g == 0) ? N1 : N2;
+        int m0 = row0 / N;
+        int tsafe = (m0 < M) ? m0 : 0;
+        for (int i = lid; i < K && i < 8192; i += BSIZE) {
+            xcache[i] = X[tsafe * K + i];
+        }
+        BARRIER();
+        int row = row0 + rg;
+        if (row >= N) return;
+        unsigned char* W = (g == 0) ? W1 : W2;
+        ACE_T* Y = (g == 0) ? Y1 : Y2;
+        int nb = (K + 31) >> 5;
+        float acc = 0.0f;
+        for (int blk = ln; blk < nb; blk += lanes) {
+            int base = (row * nb + blk) * 34;
+            int hb = (int)W[base] | ((int)W[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int k0 = blk << 5;
+            const unsigned char* qp = W + base + 2;
+            float sq = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
+                        ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
+                int u = w * 4;
+                sq += k_to_float(xcache[k0 + u + 0]) * (float)(((v & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 1]) * (float)((((v >> 8) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 2]) * (float)((((v >> 16) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 3]) * (float)((((v >> 24) & 255) ^ 128) - 128);
+            }
+            acc += d * sq;
+        }
+        part[rg * lanes + ln] = acc;
+        BARRIER();
+        if (ln == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
+            Y[row] = k_from_float(sum + k_to_float(bias[row]));
+        }
+    }
+)
+
+inline int ags_q8_0_merged_pair2_r(int N1, int N2, int K) {
+    return ags_q8_0_merged_r(N1 + N2, K);
+}

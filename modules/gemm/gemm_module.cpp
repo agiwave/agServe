@@ -129,6 +129,26 @@ public:
             // Geometry is chosen purely from (N, K) by ags_q8_0_merged_r, so
             // no device-specific logic is needed at this call site.
             if (fmt == 0 && args->m == 1 && K <= 8192 && (K % 32) == 0) {
+                // Fused pair of Q8_0 GEMVs sharing x/k (e.g. HC down+inject).
+                if (args->n2 > 0 && args->weight2 && args->y2) {
+                    int N1 = N;
+                    int N2 = static_cast<int>(args->n2);
+                    int R = ags_q8_0_merged_pair2_r(N1, N2, K);
+                    int lanes = 256 / R;
+                    int g1b = (N1 + R - 1) / R;
+                    int g2b = (N2 + R - 1) / R;
+                    ace_buffer_t w2 = AceBuffer(args->weight2);
+                    ace_buffer_t y2 = AceBuffer(args->y2);
+                    void* pargs[] = {&M, &N1, &N2, &K, &R, &lanes, x, w, w2, bias, y, y2};
+                    int psizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream,
+                                            _ace_get_ags_linear_q8_0_merged_pair2(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(g1b + g2b) * 256, 256,
+                                            pargs, psizes, 12);
+                    return CheckAce(err, "gemm pair launch");
+                }
                 int R = ags_q8_0_merged_r(N, K);
                 int lanes = 256 / R;
                 int sp = ags_q8_0_merged_split(N, K);

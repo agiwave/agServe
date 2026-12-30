@@ -61,6 +61,10 @@ struct GemmArgs {
     int64_t k = 0;
     int64_t scratch_elems = 0;
     QuantFormat format = QuantFormat::kF32;
+    // Optional second GEMM sharing x/k/format/bias, fused in one launch.
+    BufferHandle weight2 = nullptr; // `format` [n2, k]
+    BufferHandle y2 = nullptr;      // F32 [m, n2]
+    int64_t n2 = 0;                 // 0 disables the fused pair path
 };
 
 // RMSNorm over the last dimension: y[r, j] = x[r, j] * weight[j] / rms(x[r]).
