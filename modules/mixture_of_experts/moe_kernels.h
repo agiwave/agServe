@@ -450,21 +450,28 @@ ACE_KERNEL(ags_moe_expert_gu_merged,
             mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
         }
         int qbase = base + 16 + 32 * g;
-        float total = 0.0f;
-        for (int cc = 0; cc < 32; cc += 8) {
-            float sq = 0.0f;
-            float sx = 0.0f;
-            for (int u = 0; u < 8; ++u) {
-                if (k0 + cc + u < K) {
-                    int q = (((int)Wq[qbase + cc + u]) >> (nib * 4)) & 15;
-                    float xv = k_to_float(x[k0 + cc + u]);
-                    sq += xv * (float)q;
-                    sx += xv;
-                }
-            }
-            total += d * (float)sc * sq - dmin * (float)mn * sx;
+        const unsigned char* qp = Wq + qbase;
+        int shift = nib * 4;
+        float sq = 0.0f;
+        float sx = 0.0f;
+        /* Four offset bytes assemble into one 32-bit word (qbase and base are
+         * 16-byte aligned), so the compiler emits one 32-bit load per 4 values
+         * instead of 4 byte loads. K is a multiple of 256 on decode shapes. */
+        for (int w = 0; w < 8; ++w) {
+            int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
+                    ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
+            int u = w * 4;
+            float x0 = k_to_float(x[k0 + u + 0]);
+            float x1 = k_to_float(x[k0 + u + 1]);
+            float x2 = k_to_float(x[k0 + u + 2]);
+            float x3 = k_to_float(x[k0 + u + 3]);
+            sx += x0 + x1 + x2 + x3;
+            sq += x0 * (float)(((v >> shift) & 15))
+                + x1 * (float)(((v >> (8 + shift)) & 15))
+                + x2 * (float)(((v >> (16 + shift)) & 15))
+                + x3 * (float)(((v >> (24 + shift)) & 15));
         }
-        return total;
+        return d * (float)sc * sq - dmin * (float)mn * sx;
     }
     float ags_moe_dot32(int fmt, unsigned char* Wq, int row, int nb, int K, int k0,
                         ACE_T* x, float* tab) {
@@ -489,73 +496,84 @@ ACE_KERNEL(ags_moe_expert_gu_merged,
             }
             return dl * sq;
         }
-        /* fmt 3 (Q5_K) / fmt 4 (Q6_K): four 8-element dots, identical to the
-         * scalar path so verification is bit-comparable. */
-        float total = 0.0f;
-        for (int cc = 0; cc < 32; cc += 8) {
-            int kk = k0 + cc;
-            int j;
-            int l0;
-            int base;
-            int bsize;
-            if (fmt == 3) {
-                j = (kk & 255) >> 5;
-                l0 = kk & 31;
-                bsize = 176;
+        if (fmt == 3) {
+            int j = (k0 & 255) >> 5;
+            int g = j >> 1;
+            int nib = j & 1;
+            int base = (row * nb + (k0 >> 8)) * 176;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float dmin = k_f16_to_f32((unsigned short)mb);
+            int sc;
+            int mn;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
             } else {
-                j = (kk & 255) >> 5;
-                l0 = kk & 31;
-                bsize = 210;
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
             }
-            base = (row * nb + (kk >> 8)) * bsize;
+            const unsigned char* ql = Wq + base + 48 + 32 * g;
+            const unsigned char* qh = Wq + base + 16;
+            int ls = nib * 4;
             float sq = 0.0f;
             float sx = 0.0f;
-            for (int u = 0; u < 8; ++u) {
-                float xv = k_to_float(x[kk + u]);
-                int q;
-                if (fmt == 3) {
-                    int g = j >> 1;
-                    int nib = j & 1;
-                    int qlbase = base + 48 + 32 * g + l0;
-                    int qhbase = base + 16 + l0;
-                    q = ((((int)Wq[qlbase + u]) >> (nib * 4)) & 15) +
-                        ((((int)Wq[qhbase + u] >> j) & 1) * 16);
-                } else {
-                    int nseg = j >> 2;
-                    int seg = j & 3;
-                    int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
-                    int qhbase = base + 128 + nseg * 32 + l0;
-                    int shift = seg * 2;
-                    int hi_nib = seg >> 1;
-                    q = ((((int)Wq[qlbase + u]) >> (hi_nib * 4)) & 15) |
-                        ((((int)Wq[qhbase + u] >> shift) & 3) << 4);
-                }
-                sq += xv * (float)q;
-                sx += xv;
+            for (int w = 0; w < 8; ++w) {
+                int vl = (int)ql[w * 4] | ((int)ql[w * 4 + 1] << 8) |
+                         ((int)ql[w * 4 + 2] << 16) | ((int)ql[w * 4 + 3] << 24);
+                int vh = (int)qh[w * 4] | ((int)qh[w * 4 + 1] << 8) |
+                         ((int)qh[w * 4 + 2] << 16) | ((int)qh[w * 4 + 3] << 24);
+                int u = w * 4;
+                float x0 = k_to_float(x[k0 + u + 0]);
+                float x1 = k_to_float(x[k0 + u + 1]);
+                float x2 = k_to_float(x[k0 + u + 2]);
+                float x3 = k_to_float(x[k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> ls) & 15) + (((vh >> j) & 1) * 16))
+                    + x1 * (float)(((vl >> (8 + ls)) & 15) + (((vh >> (8 + j)) & 1) * 16))
+                    + x2 * (float)(((vl >> (16 + ls)) & 15) + (((vh >> (16 + j)) & 1) * 16))
+                    + x3 * (float)(((vl >> (24 + ls)) & 15) + (((vh >> (24 + j)) & 1) * 16));
             }
-            int doff = (fmt == 4) ? 208 : 0;
-            int hb = (int)Wq[base + doff] | ((int)Wq[base + doff + 1] << 8);
-            float d = k_f16_to_f32((unsigned short)hb);
-            if (fmt == 3) {
-                int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
-                float dmin = k_f16_to_f32((unsigned short)mb);
-                int sc;
-                int mn;
-                if (j < 4) {
-                    sc = ((int)Wq[base + 4 + j]) & 63;
-                    mn = ((int)Wq[base + 8 + j]) & 63;
-                } else {
-                    sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
-                    mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
-                }
-                total += d * (float)sc * sq - dmin * (float)mn * sx;
-            } else {
-                int nseg = j >> 2;
-                int seg = j & 3;
-                int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
-                int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
-                total += d * (float)sc * (sq - 32.0f * sx);
+            return d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        /* fmt 4 (Q6_K): 32 elements split into two 16-element halves with
+         * distinct per-16 scales; each half's 16 bytes assemble into 4 words. */
+        int j = (k0 & 255) >> 5;
+        int nseg = j >> 2;
+        int seg = j & 3;
+        int base = (row * nb + (k0 >> 8)) * 210;
+        int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        const unsigned char* ql = Wq + base + nseg * 64 + (seg & 1) * 32;
+        const unsigned char* qh = Wq + base + 128 + nseg * 32;
+        int shift = seg * 2;
+        int hi_nib = (seg >> 1) * 4;
+        float total = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            int si = nseg * 8 + seg * 2 + half;
+            int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+            const unsigned char* qlh = ql + half * 16;
+            const unsigned char* qhh = qh + half * 16;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                int vl = (int)qlh[w * 4] | ((int)qlh[w * 4 + 1] << 8) |
+                         ((int)qlh[w * 4 + 2] << 16) | ((int)qlh[w * 4 + 3] << 24);
+                int vh = (int)qhh[w * 4] | ((int)qhh[w * 4 + 1] << 8) |
+                         ((int)qhh[w * 4 + 2] << 16) | ((int)qhh[w * 4 + 3] << 24);
+                int u = half * 16 + w * 4;
+                float x0 = k_to_float(x[k0 + u + 0]);
+                float x1 = k_to_float(x[k0 + u + 1]);
+                float x2 = k_to_float(x[k0 + u + 2]);
+                float x3 = k_to_float(x[k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> hi_nib) & 15) | (((vh >> shift) & 3) << 4))
+                    + x1 * (float)(((vl >> (8 + hi_nib)) & 15) | (((vh >> (8 + shift)) & 3) << 4))
+                    + x2 * (float)(((vl >> (16 + hi_nib)) & 15) | (((vh >> (16 + shift)) & 3) << 4))
+                    + x3 * (float)(((vl >> (24 + hi_nib)) & 15) | (((vh >> (24 + shift)) & 3) << 4));
             }
+            total += d * (float)sc * (sq - 32.0f * sx);
         }
         return total;
     }
@@ -829,61 +847,82 @@ ACE_KERNEL(ags_moe_expert_down,
 ACE_KERNEL(ags_moe_expert_down_merged,
     float ags_moe_down_dot32(int fmt, unsigned char* Wq, int row, int nb, int K, int k0,
                              ACE_T* x) {
-        float total = 0.0f;
-        for (int cc = 0; cc < 32; cc += 8) {
-            int kk = k0 + cc;
-            int j = (kk & 255) >> 5;
-            int l0 = kk & 31;
-            int bsize = (fmt == 3) ? 176 : 210;
-            int base = (row * nb + (kk >> 8)) * bsize;
+        if (fmt == 3) {
+            int j = (k0 & 255) >> 5;
+            int g = j >> 1;
+            int nib = j & 1;
+            int base = (row * nb + (k0 >> 8)) * 176;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float dmin = k_f16_to_f32((unsigned short)mb);
+            int sc;
+            int mn;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
+            } else {
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+            }
+            const unsigned char* ql = Wq + base + 48 + 32 * g;
+            const unsigned char* qh = Wq + base + 16;
+            int ls = nib * 4;
             float sq = 0.0f;
             float sx = 0.0f;
-            for (int u = 0; u < 8; ++u) {
-                float xv = k_to_float(x[kk + u]);
-                int q;
-                if (fmt == 3) {
-                    int g = j >> 1;
-                    int nib = j & 1;
-                    int qlbase = base + 48 + 32 * g + l0;
-                    int qhbase = base + 16 + l0;
-                    q = ((((int)Wq[qlbase + u]) >> (nib * 4)) & 15) +
-                        ((((int)Wq[qhbase + u] >> j) & 1) * 16);
-                } else {
-                    int nseg = j >> 2;
-                    int seg = j & 3;
-                    int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
-                    int qhbase = base + 128 + nseg * 32 + l0;
-                    int shift = seg * 2;
-                    int hi_nib = seg >> 1;
-                    q = ((((int)Wq[qlbase + u]) >> (hi_nib * 4)) & 15) |
-                        ((((int)Wq[qhbase + u] >> shift) & 3) << 4);
-                }
-                sq += xv * (float)q;
-                sx += xv;
+            for (int w = 0; w < 8; ++w) {
+                int vl = (int)ql[w * 4] | ((int)ql[w * 4 + 1] << 8) |
+                         ((int)ql[w * 4 + 2] << 16) | ((int)ql[w * 4 + 3] << 24);
+                int vh = (int)qh[w * 4] | ((int)qh[w * 4 + 1] << 8) |
+                         ((int)qh[w * 4 + 2] << 16) | ((int)qh[w * 4 + 3] << 24);
+                int u = w * 4;
+                float x0 = k_to_float(x[k0 + u + 0]);
+                float x1 = k_to_float(x[k0 + u + 1]);
+                float x2 = k_to_float(x[k0 + u + 2]);
+                float x3 = k_to_float(x[k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> ls) & 15) + (((vh >> j) & 1) * 16))
+                    + x1 * (float)(((vl >> (8 + ls)) & 15) + (((vh >> (8 + j)) & 1) * 16))
+                    + x2 * (float)(((vl >> (16 + ls)) & 15) + (((vh >> (16 + j)) & 1) * 16))
+                    + x3 * (float)(((vl >> (24 + ls)) & 15) + (((vh >> (24 + j)) & 1) * 16));
             }
-            int doff = (fmt == 4) ? 208 : 0;
-            int hb = (int)Wq[base + doff] | ((int)Wq[base + doff + 1] << 8);
-            float d = k_f16_to_f32((unsigned short)hb);
-            if (fmt == 3) {
-                int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
-                float dmin = k_f16_to_f32((unsigned short)mb);
-                int sc;
-                int mn;
-                if (j < 4) {
-                    sc = ((int)Wq[base + 4 + j]) & 63;
-                    mn = ((int)Wq[base + 8 + j]) & 63;
-                } else {
-                    sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
-                    mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
-                }
-                total += d * (float)sc * sq - dmin * (float)mn * sx;
-            } else {
-                int nseg = j >> 2;
-                int seg = j & 3;
-                int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
-                int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
-                total += d * (float)sc * (sq - 32.0f * sx);
+            return d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        int j = (k0 & 255) >> 5;
+        int nseg = j >> 2;
+        int seg = j & 3;
+        int base = (row * nb + (k0 >> 8)) * 210;
+        int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        const unsigned char* ql = Wq + base + nseg * 64 + (seg & 1) * 32;
+        const unsigned char* qh = Wq + base + 128 + nseg * 32;
+        int shift = seg * 2;
+        int hi_nib = (seg >> 1) * 4;
+        float total = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            int si = nseg * 8 + seg * 2 + half;
+            int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+            const unsigned char* qlh = ql + half * 16;
+            const unsigned char* qhh = qh + half * 16;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                int vl = (int)qlh[w * 4] | ((int)qlh[w * 4 + 1] << 8) |
+                         ((int)qlh[w * 4 + 2] << 16) | ((int)qlh[w * 4 + 3] << 24);
+                int vh = (int)qhh[w * 4] | ((int)qhh[w * 4 + 1] << 8) |
+                         ((int)qhh[w * 4 + 2] << 16) | ((int)qhh[w * 4 + 3] << 24);
+                int u = half * 16 + w * 4;
+                float x0 = k_to_float(x[k0 + u + 0]);
+                float x1 = k_to_float(x[k0 + u + 1]);
+                float x2 = k_to_float(x[k0 + u + 2]);
+                float x3 = k_to_float(x[k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> hi_nib) & 15) | (((vh >> shift) & 3) << 4))
+                    + x1 * (float)(((vl >> (8 + hi_nib)) & 15) | (((vh >> (8 + shift)) & 3) << 4))
+                    + x2 * (float)(((vl >> (16 + hi_nib)) & 15) | (((vh >> (16 + shift)) & 3) << 4))
+                    + x3 * (float)(((vl >> (24 + hi_nib)) & 15) | (((vh >> (24 + shift)) & 3) << 4));
             }
+            total += d * (float)sc * (sq - 32.0f * sx);
         }
         return total;
     }
