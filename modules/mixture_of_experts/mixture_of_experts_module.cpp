@@ -2183,6 +2183,687 @@ void ags_moe_dn_q5k_pk(int M, int K, int N, int top_k, int fmt, int has_pair,
 }
 )
 
+ACE_KERNEL(ags_moe_gu_q5k_pk,
+unsigned int ags_moe_q5kpk_sm(unsigned int h1, unsigned int h2, unsigned int h3, int j) {
+    unsigned int sc = 0u;
+    unsigned int mn = 0u;
+    if (j < 4) {
+        sc = (h1 >> (j * 8)) & 63u;
+        mn = (h2 >> (j * 8)) & 63u;
+    } else {
+        int jj = j - 4;
+        unsigned int a = (h3 >> (jj * 8)) & 255u;
+        unsigned int b1 = (h1 >> (jj * 8)) & 255u;
+        unsigned int b2 = (h2 >> (jj * 8)) & 255u;
+        sc = (a & 15u) | ((b1 >> 6) << 4);
+        mn = (a >> 4) | ((b2 >> 6) << 4);
+    }
+    return sc | (mn << 8);
+}
+void ags_moe_gu_q5k_pk(
+    int M, int K, int N, int top_k, int fmt, int has_pair,
+    unsigned int* Xq, float* Xs, float* Xsum,
+    unsigned char* W0, unsigned char* W1, ACE_T* Out,
+    int e_begin, int e_end, int e_shift, int* group_buf) {
+    ACE_SHARED(unsigned int, Wsh, 4608);
+    ACE_SHARED(unsigned int, Xsh, 1152);
+    ACE_SHARED(float, Wsa, 512);
+    ACE_SHARED(float, Wsm, 512);
+    ACE_SHARED(float, Asc, 128);
+    ACE_SHARED(float, Axs, 128);
+    ACE_SHARED(int, s_pair, 32);
+    ACE_SHARED(int, s_xrow, 32);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ngrp = N >> 6;
+    int g = bid / ngrp;
+    int ng = bid - g * ngrp;
+    int ne = e_end - e_begin;
+    if (g >= ne) return;
+    int e = e_begin + g;
+    int start = group_buf[g];
+    int end = group_buf[g + 1];
+    if (start >= end) return;
+    int n0 = ng * 64;
+    int lane = lid & 31;
+    int g8 = lid >> 5;
+    int sr = lid >> 1;
+    int sj = lid & 1;
+    int subn = K >> 5;
+    int nb = K >> 8;
+    int nf = n0 + sr;
+    int use_up = 0;
+    if (sr >= 64) {
+        nf = n0 + (sr - 64);
+        use_up = 1;
+    }
+
+    int wrow_u4 = ((e - e_shift) * N + nf) * nb * 11;
+    int nk2 = K >> 7;
+    for (int base = start; base < end; base += 32) {
+        if (lid < 32) {
+            int pos = base + lid;
+            int p = -1;
+            int xr = 0;
+            if (pos < end) {
+                p = group_buf[260 + pos];
+                xr = p / top_k;
+            } else {
+                xr = group_buf[260 + start] / top_k;
+            }
+            s_pair[lid] = p;
+            s_xrow[lid] = xr;
+        }
+        BARRIER();
+        float a0[4];
+        float a1[4];
+        float a2[4];
+        float a3[4];
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            a0[q] = 0.0f;
+            a1[q] = 0.0f;
+            a2[q] = 0.0f;
+            a3[q] = 0.0f;
+        }
+        ACE_LOOP_UNROLL_N(1)
+        for (int ki2 = 0; ki2 < nk2; ++ki2) {
+            int kc = ki2 * 128;
+            int sb_u4 = wrow_u4 + (kc >> 8) * 11;
+            unsigned int h0;
+            unsigned int h1;
+            unsigned int h2;
+            unsigned int h3;
+            if (use_up == 0) {
+                k_vload4u_a(W0, sb_u4, h0, h1, h2, h3);
+            } else {
+                k_vload4u_a(W1, sb_u4, h0, h1, h2, h3);
+            }
+            float df;
+            float dmf;
+            k_f16x2_to_f32(h0, df, dmf);
+            int jb = (kc >> 5) & 6;
+            int j0 = jb + 2 * sj;
+            int j1 = j0 + 1;
+            int s0 = 2 * sj;
+            int s1 = s0 + 1;
+            unsigned int q0;
+            unsigned int q1;
+            unsigned int q2;
+            unsigned int q3;
+            unsigned int q4;
+            unsigned int q5;
+            unsigned int q6;
+            unsigned int q7;
+            int cu4 = sb_u4 + 3 + 2 * (j0 >> 1);
+            if (use_up == 0) {
+                k_vload4u_a(W0, sb_u4 + 1, q0, q1, q2, q3);
+                k_vload4u_a(W0, sb_u4 + 2, q4, q5, q6, q7);
+            } else {
+                k_vload4u_a(W1, sb_u4 + 1, q0, q1, q2, q3);
+                k_vload4u_a(W1, sb_u4 + 2, q4, q5, q6, q7);
+            }
+            unsigned int c0;
+            unsigned int c1;
+            unsigned int c2;
+            unsigned int c3;
+            unsigned int c4;
+            unsigned int c5;
+            unsigned int c6;
+            unsigned int c7;
+            if (use_up == 0) {
+                k_vload4u_a(W0, cu4, c0, c1, c2, c3);
+                k_vload4u_a(W0, cu4 + 1, c4, c5, c6, c7);
+            } else {
+                k_vload4u_a(W1, cu4, c0, c1, c2, c3);
+                k_vload4u_a(W1, cu4 + 1, c4, c5, c6, c7);
+            }
+            k_vstore4u_a(Wsh, sr * 9 + s0 * 2,
+                         (c0 & 0x0f0f0f0fu) | (((q0 >> j0) & 0x01010101u) << 4),
+                         (c1 & 0x0f0f0f0fu) | (((q1 >> j0) & 0x01010101u) << 4),
+                         (c2 & 0x0f0f0f0fu) | (((q2 >> j0) & 0x01010101u) << 4),
+                         (c3 & 0x0f0f0f0fu) | (((q3 >> j0) & 0x01010101u) << 4));
+            k_vstore4u_a(Wsh, sr * 9 + s0 * 2 + 1,
+                         (c4 & 0x0f0f0f0fu) | (((q4 >> j0) & 0x01010101u) << 4),
+                         (c5 & 0x0f0f0f0fu) | (((q5 >> j0) & 0x01010101u) << 4),
+                         (c6 & 0x0f0f0f0fu) | (((q6 >> j0) & 0x01010101u) << 4),
+                         (c7 & 0x0f0f0f0fu) | (((q7 >> j0) & 0x01010101u) << 4));
+            k_vstore4u_a(Wsh, sr * 9 + s1 * 2,
+                         ((c0 >> 4) & 0x0f0f0f0fu) | (((q0 >> j1) & 0x01010101u) << 4),
+                         ((c1 >> 4) & 0x0f0f0f0fu) | (((q1 >> j1) & 0x01010101u) << 4),
+                         ((c2 >> 4) & 0x0f0f0f0fu) | (((q2 >> j1) & 0x01010101u) << 4),
+                         ((c3 >> 4) & 0x0f0f0f0fu) | (((q3 >> j1) & 0x01010101u) << 4));
+            k_vstore4u_a(Wsh, sr * 9 + s1 * 2 + 1,
+                         ((c4 >> 4) & 0x0f0f0f0fu) | (((q4 >> j1) & 0x01010101u) << 4),
+                         ((c5 >> 4) & 0x0f0f0f0fu) | (((q5 >> j1) & 0x01010101u) << 4),
+                         ((c6 >> 4) & 0x0f0f0f0fu) | (((q6 >> j1) & 0x01010101u) << 4),
+                         ((c7 >> 4) & 0x0f0f0f0fu) | (((q7 >> j1) & 0x01010101u) << 4));
+            {
+                unsigned int sm0 = ags_moe_q5kpk_sm(h1, h2, h3, j0);
+                unsigned int sm1 = ags_moe_q5kpk_sm(h1, h2, h3, j1);
+                Wsa[s0 * 128 + sr] = df * (float)(sm0 & 255u);
+                Wsm[s0 * 128 + sr] = dmf * (float)(sm0 >> 8);
+                Wsa[s1 * 128 + sr] = df * (float)(sm1 & 255u);
+                Wsm[s1 * 128 + sr] = dmf * (float)(sm1 >> 8);
+            }
+            if (lid < 64) {
+                int t = lid >> 1;
+                int half = lid & 1;
+                int xrow = s_xrow[t];
+                int xb = xrow * subn + (kc >> 5) + 2 * half;
+                unsigned int x0;
+                unsigned int x1;
+                unsigned int x2;
+                unsigned int x3;
+                unsigned int x4;
+                unsigned int x5;
+                unsigned int x6;
+                unsigned int x7;
+                unsigned int x8;
+                unsigned int x9;
+                unsigned int x10;
+                unsigned int x11;
+                unsigned int x12;
+                unsigned int x13;
+                unsigned int x14;
+                unsigned int x15;
+                int xu4 = ((xrow * K + kc) >> 4) + half * 4;
+                k_vload4u_a(Xq, xu4, x0, x1, x2, x3);
+                k_vload4u_a(Xq, xu4 + 1, x4, x5, x6, x7);
+                k_vload4u_a(Xq, xu4 + 2, x8, x9, x10, x11);
+                k_vload4u_a(Xq, xu4 + 3, x12, x13, x14, x15);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half) * 2, x0, x1, x2, x3);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half) * 2 + 1, x4, x5, x6, x7);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half + 1) * 2, x8, x9, x10, x11);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half + 1) * 2 + 1, x12, x13, x14, x15);
+                Asc[(2 * half) * 32 + t] = Xs[xb];
+                Axs[(2 * half) * 32 + t] = Xsum[xb];
+                Asc[(2 * half + 1) * 32 + t] = Xs[xb + 1];
+                Axs[(2 * half + 1) * 32 + t] = Xsum[xb + 1];
+            }
+            BARRIER();
+            ACE_LOOP_UNROLL_N(1)
+            for (int s = 0; s < 4; ++s) {
+                int t0 = g8 * 4;
+                unsigned int x00;
+                unsigned int x01;
+                unsigned int x02;
+                unsigned int x03;
+                unsigned int x04;
+                unsigned int x05;
+                unsigned int x06;
+                unsigned int x07;
+                unsigned int x10;
+                unsigned int x11;
+                unsigned int x12;
+                unsigned int x13;
+                unsigned int x14;
+                unsigned int x15;
+                unsigned int x16;
+                unsigned int x17;
+                unsigned int x20;
+                unsigned int x21;
+                unsigned int x22;
+                unsigned int x23;
+                unsigned int x24;
+                unsigned int x25;
+                unsigned int x26;
+                unsigned int x27;
+                unsigned int x30;
+                unsigned int x31;
+                unsigned int x32;
+                unsigned int x33;
+                unsigned int x34;
+                unsigned int x35;
+                unsigned int x36;
+                unsigned int x37;
+                k_vload4u_a(Xsh, (t0 + 0) * 9 + s * 2, x00, x01, x02, x03);
+                k_vload4u_a(Xsh, (t0 + 0) * 9 + s * 2 + 1, x04, x05, x06, x07);
+                k_vload4u_a(Xsh, (t0 + 1) * 9 + s * 2, x10, x11, x12, x13);
+                k_vload4u_a(Xsh, (t0 + 1) * 9 + s * 2 + 1, x14, x15, x16, x17);
+                k_vload4u_a(Xsh, (t0 + 2) * 9 + s * 2, x20, x21, x22, x23);
+                k_vload4u_a(Xsh, (t0 + 2) * 9 + s * 2 + 1, x24, x25, x26, x27);
+                k_vload4u_a(Xsh, (t0 + 3) * 9 + s * 2, x30, x31, x32, x33);
+                k_vload4u_a(Xsh, (t0 + 3) * 9 + s * 2 + 1, x34, x35, x36, x37);
+                float sx0 = Asc[s * 32 + t0 + 0];
+                float xs0 = Axs[s * 32 + t0 + 0];
+                float sx1 = Asc[s * 32 + t0 + 1];
+                float xs1 = Axs[s * 32 + t0 + 1];
+                float sx2 = Asc[s * 32 + t0 + 2];
+                float xs2 = Axs[s * 32 + t0 + 2];
+                float sx3 = Asc[s * 32 + t0 + 3];
+                float xs3 = Axs[s * 32 + t0 + 3];
+                {
+                    int row = lane + 0;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a0[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a0[0]);
+                    a0[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a0[1]);
+                    a0[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a0[2]);
+                    a0[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a0[3]);
+                }
+                {
+                    int row = lane + 32;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a1[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a1[0]);
+                    a1[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a1[1]);
+                    a1[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a1[2]);
+                    a1[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a1[3]);
+                }
+                {
+                    int row = lane + 64;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a2[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a2[0]);
+                    a2[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a2[1]);
+                    a2[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a2[2]);
+                    a2[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a2[3]);
+                }
+                {
+                    int row = lane + 96;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a3[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a3[0]);
+                    a3[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a3[1]);
+                    a3[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a3[2]);
+                    a3[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a3[3]);
+                }
+            }            BARRIER();
+        }
+
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            int t = g8 * 4 + q;
+            int p = s_pair[t];
+            if (p >= 0) {
+                int fa = n0 + lane;
+                int fb = fa + 32;
+                int o = p * 2 * N;
+                Out[o + fa] = k_from_float(a0[q]);
+                Out[o + N + fa] = k_from_float(a2[q]);
+                Out[o + fb] = k_from_float(a1[q]);
+                Out[o + N + fb] = k_from_float(a3[q]);
+            }
+        }
+        BARRIER();
+    }
+}
+
+)
+
+ACE_KERNEL(ags_moe_gu_iq4xs_pk,
+unsigned int ags_moe_iqpk_ld4(unsigned char* W, int off) {
+    return ((const unsigned int*)W)[off >> 2];
+}
+void ags_moe_gu_iq4xs_pk(
+    int M, int K, int N, int top_k, int fmt, int has_pair,
+    unsigned int* Xq, float* Xs, float* Xsum,
+    unsigned char* W0, unsigned char* W1, ACE_T* Out,
+    int e_begin, int e_end, int e_shift, int* group_buf) {
+    ACE_SHARED(unsigned int, Wsh, 4608);
+    ACE_SHARED(unsigned int, Xsh, 1152);
+    ACE_SHARED(float, Wsa, 512);
+    ACE_SHARED(float, Wsm, 512);
+    ACE_SHARED(float, Asc, 128);
+    ACE_SHARED(float, Axs, 128);
+    ACE_SHARED(int, s_pair, 32);
+    ACE_SHARED(int, s_xrow, 32);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ngrp = N >> 6;
+    int g = bid / ngrp;
+    int ng = bid - g * ngrp;
+    int ne = e_end - e_begin;
+    if (g >= ne) return;
+    int e = e_begin + g;
+    int start = group_buf[g];
+    int end = group_buf[g + 1];
+    if (start >= end) return;
+    int n0 = ng * 64;
+    int lane = lid & 31;
+    int g8 = lid >> 5;
+    int sr = lid >> 1;
+    int sj = lid & 1;
+    int subn = K >> 5;
+    int nb = K >> 8;
+    int nf = n0 + sr;
+    int use_up = 0;
+    if (sr >= 64) {
+        nf = n0 + (sr - 64);
+        use_up = 1;
+    }
+    ACE_SHARED(int, iqtab, 16);
+    if (lid == 0) {
+        iqtab[0] = -127; iqtab[1] = -104; iqtab[2] = -83; iqtab[3] = -65;
+        iqtab[4] = -49; iqtab[5] = -35; iqtab[6] = -22; iqtab[7] = -10;
+        iqtab[8] = 1; iqtab[9] = 13; iqtab[10] = 25; iqtab[11] = 38;
+        iqtab[12] = 53; iqtab[13] = 69; iqtab[14] = 89; iqtab[15] = 113;
+    }
+    int row_b0 = ((e - e_shift) * N + nf) * nb * 136 + 0;
+    int nk2 = K >> 7;
+    for (int base = start; base < end; base += 32) {
+        if (lid < 32) {
+            int pos = base + lid;
+            int p = -1;
+            int xr = 0;
+            if (pos < end) {
+                p = group_buf[260 + pos];
+                xr = p / top_k;
+            } else {
+                xr = group_buf[260 + start] / top_k;
+            }
+            s_pair[lid] = p;
+            s_xrow[lid] = xr;
+        }
+        BARRIER();
+        float a0[4];
+        float a1[4];
+        float a2[4];
+        float a3[4];
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            a0[q] = 0.0f;
+            a1[q] = 0.0f;
+            a2[q] = 0.0f;
+            a3[q] = 0.0f;
+        }
+        ACE_LOOP_UNROLL_N(1)
+        for (int ki2 = 0; ki2 < nk2; ++ki2) {
+            int kc = ki2 * 128;
+            int jb = (kc >> 5) & 6;
+            int j0 = jb + 2 * sj;
+            int j1 = j0 + 1;
+            int s0 = 2 * sj;
+            int s1 = s0 + 1;
+            int bo = row_b0 + (kc >> 8) * 136;
+            unsigned int hd;
+            unsigned int scb;
+            unsigned int v0;
+            unsigned int v1;
+            unsigned int v2;
+            unsigned int v3;
+            unsigned int u0;
+            unsigned int u1;
+            unsigned int u2;
+            unsigned int u3;
+            if (use_up == 0) {
+                hd = ags_moe_iqpk_ld4(W0, bo);
+                scb = ags_moe_iqpk_ld4(W0, bo + 4);
+                v0 = ags_moe_iqpk_ld4(W0, bo + 8 + j0 * 16);
+                v1 = ags_moe_iqpk_ld4(W0, bo + 12 + j0 * 16);
+                v2 = ags_moe_iqpk_ld4(W0, bo + 16 + j0 * 16);
+                v3 = ags_moe_iqpk_ld4(W0, bo + 20 + j0 * 16);
+                u0 = ags_moe_iqpk_ld4(W0, bo + 8 + j1 * 16);
+                u1 = ags_moe_iqpk_ld4(W0, bo + 12 + j1 * 16);
+                u2 = ags_moe_iqpk_ld4(W0, bo + 16 + j1 * 16);
+                u3 = ags_moe_iqpk_ld4(W0, bo + 20 + j1 * 16);
+            } else {
+                hd = ags_moe_iqpk_ld4(W1, bo);
+                scb = ags_moe_iqpk_ld4(W1, bo + 4);
+                v0 = ags_moe_iqpk_ld4(W1, bo + 8 + j0 * 16);
+                v1 = ags_moe_iqpk_ld4(W1, bo + 12 + j0 * 16);
+                v2 = ags_moe_iqpk_ld4(W1, bo + 16 + j0 * 16);
+                v3 = ags_moe_iqpk_ld4(W1, bo + 20 + j0 * 16);
+                u0 = ags_moe_iqpk_ld4(W1, bo + 8 + j1 * 16);
+                u1 = ags_moe_iqpk_ld4(W1, bo + 12 + j1 * 16);
+                u2 = ags_moe_iqpk_ld4(W1, bo + 16 + j1 * 16);
+                u3 = ags_moe_iqpk_ld4(W1, bo + 20 + j1 * 16);
+            }
+            float df = k_f16_to_f32((unsigned short)(hd & 0xFFFFu));
+            int sh0 = (int)(hd >> 16);
+            int sb0 = (int)((scb >> ((j0 & 1) * 4 + (j0 >> 1) * 8)) & 15u) | (((sh0 >> (2 * j0)) & 3) << 4);
+            int sb1 = (int)((scb >> ((j1 & 1) * 4 + (j1 >> 1) * 8)) & 15u) | (((sh0 >> (2 * j1)) & 3) << 4);
+            k_vstore4u_a(Wsh, sr * 9 + s0 * 2,
+                         (((((unsigned int)iqtab[(v0 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v0 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v0 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v0 >> 24) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(v1 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v1 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v1 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v1 >> 24) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(v2 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v2 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v2 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v2 >> 24) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(v3 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v3 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v3 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v3 >> 24) & 15u]) & 255u) << 24)));
+            k_vstore4u_a(Wsh, sr * 9 + s0 * 2 + 1,
+                         (((((unsigned int)iqtab[(v0 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v0 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v0 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v0 >> 28) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(v1 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v1 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v1 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v1 >> 28) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(v2 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v2 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v2 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v2 >> 28) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(v3 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(v3 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(v3 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(v3 >> 28) & 15u]) & 255u) << 24)));
+            k_vstore4u_a(Wsh, sr * 9 + s1 * 2,
+                         (((((unsigned int)iqtab[(u0 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u0 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u0 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u0 >> 24) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(u1 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u1 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u1 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u1 >> 24) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(u2 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u2 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u2 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u2 >> 24) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(u3 >> 0) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u3 >> 8) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u3 >> 16) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u3 >> 24) & 15u]) & 255u) << 24)));
+            k_vstore4u_a(Wsh, sr * 9 + s1 * 2 + 1,
+                         (((((unsigned int)iqtab[(u0 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u0 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u0 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u0 >> 28) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(u1 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u1 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u1 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u1 >> 28) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(u2 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u2 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u2 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u2 >> 28) & 15u]) & 255u) << 24)),
+                         (((((unsigned int)iqtab[(u3 >> 4) & 15u]) & 255u) << 0) | ((((unsigned int)iqtab[(u3 >> 12) & 15u]) & 255u) << 8) | ((((unsigned int)iqtab[(u3 >> 20) & 15u]) & 255u) << 16) | ((((unsigned int)iqtab[(u3 >> 28) & 15u]) & 255u) << 24)));
+            Wsa[s0 * 128 + sr] = df * (float)(sb0 - 32);
+            Wsm[s0 * 128 + sr] = 0.0f;
+            Wsa[s1 * 128 + sr] = df * (float)(sb1 - 32);
+            Wsm[s1 * 128 + sr] = 0.0f;
+            if (lid < 64) {
+                int t = lid >> 1;
+                int half = lid & 1;
+                int xrow = s_xrow[t];
+                int xb = xrow * subn + (kc >> 5) + 2 * half;
+                unsigned int x0;
+                unsigned int x1;
+                unsigned int x2;
+                unsigned int x3;
+                unsigned int x4;
+                unsigned int x5;
+                unsigned int x6;
+                unsigned int x7;
+                unsigned int x8;
+                unsigned int x9;
+                unsigned int x10;
+                unsigned int x11;
+                unsigned int x12;
+                unsigned int x13;
+                unsigned int x14;
+                unsigned int x15;
+                int xu4 = ((xrow * K + kc) >> 4) + half * 4;
+                k_vload4u_a(Xq, xu4, x0, x1, x2, x3);
+                k_vload4u_a(Xq, xu4 + 1, x4, x5, x6, x7);
+                k_vload4u_a(Xq, xu4 + 2, x8, x9, x10, x11);
+                k_vload4u_a(Xq, xu4 + 3, x12, x13, x14, x15);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half) * 2, x0, x1, x2, x3);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half) * 2 + 1, x4, x5, x6, x7);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half + 1) * 2, x8, x9, x10, x11);
+                k_vstore4u_a(Xsh, t * 9 + (2 * half + 1) * 2 + 1, x12, x13, x14, x15);
+                Asc[(2 * half) * 32 + t] = Xs[xb];
+                Axs[(2 * half) * 32 + t] = Xsum[xb];
+                Asc[(2 * half + 1) * 32 + t] = Xs[xb + 1];
+                Axs[(2 * half + 1) * 32 + t] = Xsum[xb + 1];
+            }
+            BARRIER();
+            ACE_LOOP_UNROLL_N(1)
+            for (int s = 0; s < 4; ++s) {
+                int t0 = g8 * 4;
+                unsigned int x00;
+                unsigned int x01;
+                unsigned int x02;
+                unsigned int x03;
+                unsigned int x04;
+                unsigned int x05;
+                unsigned int x06;
+                unsigned int x07;
+                unsigned int x10;
+                unsigned int x11;
+                unsigned int x12;
+                unsigned int x13;
+                unsigned int x14;
+                unsigned int x15;
+                unsigned int x16;
+                unsigned int x17;
+                unsigned int x20;
+                unsigned int x21;
+                unsigned int x22;
+                unsigned int x23;
+                unsigned int x24;
+                unsigned int x25;
+                unsigned int x26;
+                unsigned int x27;
+                unsigned int x30;
+                unsigned int x31;
+                unsigned int x32;
+                unsigned int x33;
+                unsigned int x34;
+                unsigned int x35;
+                unsigned int x36;
+                unsigned int x37;
+                k_vload4u_a(Xsh, (t0 + 0) * 9 + s * 2, x00, x01, x02, x03);
+                k_vload4u_a(Xsh, (t0 + 0) * 9 + s * 2 + 1, x04, x05, x06, x07);
+                k_vload4u_a(Xsh, (t0 + 1) * 9 + s * 2, x10, x11, x12, x13);
+                k_vload4u_a(Xsh, (t0 + 1) * 9 + s * 2 + 1, x14, x15, x16, x17);
+                k_vload4u_a(Xsh, (t0 + 2) * 9 + s * 2, x20, x21, x22, x23);
+                k_vload4u_a(Xsh, (t0 + 2) * 9 + s * 2 + 1, x24, x25, x26, x27);
+                k_vload4u_a(Xsh, (t0 + 3) * 9 + s * 2, x30, x31, x32, x33);
+                k_vload4u_a(Xsh, (t0 + 3) * 9 + s * 2 + 1, x34, x35, x36, x37);
+                float sx0 = Asc[s * 32 + t0 + 0];
+                float xs0 = Axs[s * 32 + t0 + 0];
+                float sx1 = Asc[s * 32 + t0 + 1];
+                float xs1 = Axs[s * 32 + t0 + 1];
+                float sx2 = Asc[s * 32 + t0 + 2];
+                float xs2 = Axs[s * 32 + t0 + 2];
+                float sx3 = Asc[s * 32 + t0 + 3];
+                float xs3 = Axs[s * 32 + t0 + 3];
+                {
+                    int row = lane + 0;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a0[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a0[0]);
+                    a0[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a0[1]);
+                    a0[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a0[2]);
+                    a0[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a0[3]);
+                }
+                {
+                    int row = lane + 32;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a1[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a1[0]);
+                    a1[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a1[1]);
+                    a1[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a1[2]);
+                    a1[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a1[3]);
+                }
+                {
+                    int row = lane + 64;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a2[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a2[0]);
+                    a2[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a2[1]);
+                    a2[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a2[2]);
+                    a2[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a2[3]);
+                }
+                {
+                    int row = lane + 96;
+                    unsigned int w0;
+                    unsigned int w1;
+                    unsigned int w2;
+                    unsigned int w3;
+                    unsigned int w4;
+                    unsigned int w5;
+                    unsigned int w6;
+                    unsigned int w7;
+                    k_vload4u_a(Wsh, row * 9 + s * 2, w0, w1, w2, w3);
+                    k_vload4u_a(Wsh, row * 9 + s * 2 + 1, w4, w5, w6, w7);
+                    float wa = Wsa[s * 128 + row];
+                    float wm = Wsm[s * 128 + row];
+                    a3[0] = k_fma(sx0, k_fma(wa, (float)(k_dot4_i8(x00, w0, k_dot4_i8(x01, w1, k_dot4_i8(x02, w2, k_dot4_i8(x03, w3, k_dot4_i8(x04, w4, k_dot4_i8(x05, w5, k_dot4_i8(x06, w6, k_dot4_i8(x07, w7, 0))))))))), -wm * xs0), a3[0]);
+                    a3[1] = k_fma(sx1, k_fma(wa, (float)(k_dot4_i8(x10, w0, k_dot4_i8(x11, w1, k_dot4_i8(x12, w2, k_dot4_i8(x13, w3, k_dot4_i8(x14, w4, k_dot4_i8(x15, w5, k_dot4_i8(x16, w6, k_dot4_i8(x17, w7, 0))))))))), -wm * xs1), a3[1]);
+                    a3[2] = k_fma(sx2, k_fma(wa, (float)(k_dot4_i8(x20, w0, k_dot4_i8(x21, w1, k_dot4_i8(x22, w2, k_dot4_i8(x23, w3, k_dot4_i8(x24, w4, k_dot4_i8(x25, w5, k_dot4_i8(x26, w6, k_dot4_i8(x27, w7, 0))))))))), -wm * xs2), a3[2]);
+                    a3[3] = k_fma(sx3, k_fma(wa, (float)(k_dot4_i8(x30, w0, k_dot4_i8(x31, w1, k_dot4_i8(x32, w2, k_dot4_i8(x33, w3, k_dot4_i8(x34, w4, k_dot4_i8(x35, w5, k_dot4_i8(x36, w6, k_dot4_i8(x37, w7, 0))))))))), -wm * xs3), a3[3]);
+                }
+            }            BARRIER();
+        }
+
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            int t = g8 * 4 + q;
+            int p = s_pair[t];
+            if (p >= 0) {
+                int fa = n0 + lane;
+                int fb = fa + 32;
+                int o = p * 2 * N;
+                Out[o + fa] = k_from_float(a0[q]);
+                Out[o + N + fa] = k_from_float(a2[q]);
+                Out[o + fb] = k_from_float(a1[q]);
+                Out[o + N + fb] = k_from_float(a3[q]);
+            }
+        }
+        BARRIER();
+    }
+}
+
+)
+
 ACE_KERNEL(ags_moe_expert_dp4a_tiled,
 unsigned int ags_moe_t_ld4(unsigned char* W, int off) {
     return (unsigned int)((int)W[off] | ((int)W[off + 1] << 8) |
@@ -3092,6 +3773,18 @@ public:
                     if (fmt_gu == 2 && (inter % 64) == 0 && (d % 128) == 0 && m >= 32) {
                         err = LaunchKernelAsync(dev, stream,
                                                 _ace_get_ags_moe_gu_q4k_pk(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * (inter >> 6) * 256,
+                                                256, dargs, dsizes, 16);
+                    } else if (fmt_gu == 3 && (inter % 64) == 0 && (d % 128) == 0 && m >= 32) {
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_moe_gu_q5k_pk(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * (inter >> 6) * 256,
+                                                256, dargs, dsizes, 16);
+                    } else if (fmt_gu == 6 && (inter % 64) == 0 && (d % 128) == 0 && m >= 32) {
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_moe_gu_iq4xs_pk(),
                                                 ACE_DTYPE_FLOAT32,
                                                 static_cast<size_t>(ne) * (inter >> 6) * 256,
                                                 256, dargs, dsizes, 16);
