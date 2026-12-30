@@ -253,7 +253,7 @@ double RefRowDot(int fmt, const unsigned char* Wq, int64_t nb, int row,
             for (int64_t b = 0; b < nb; ++b) {
                 const unsigned char* p = Wq + ((size_t)row * nb + b) * 210;
                 float d = F16ToFloat((uint16_t)(p[208] | (p[209] << 8)));
-                for (int k0 = b * 256; k0 < K; k0 += 8) {
+                for (int k0 = b * 256; k0 < std::min((b + 1) * 256, (int64_t)K); k0 += 8) {
                     int l0 = k0 & 31;
                     int jj = (k0 & 255) >> 5;
                     int nseg = jj >> 2;
