@@ -805,13 +805,13 @@ ACE_KERNEL(ags_qsa_prep_qk_wv,
 // 8-head partials with a low-conflict LDS layout. Pure LDS reduction and double
 // buffering keep CPU/Vulkan execution race-free without shuffle primitives.
 ACE_KERNEL(ags_qsa_attend_scores_g8_v2,
-    void ags_qsa_attend_scores_g8_v2(int M, int n_head, int D, int kv_heads,
+void ags_qsa_attend_scores_g8_v2(int M, int n_head, int D, int kv_heads,
                                      int block_size, int max_blocks, int width_cap,
                                      ACE_T* q, unsigned int* k_cache, int* ids, int* n_ids,
                                      int* block_table, int* seq_ids, ACE_T* attn_w) {
-        ACE_SHARED(float, part, 4224);
-        ACE_SHARED(int, row_l, 128);
-        ACE_SHARED(float, red, 512);
+        ACE_SHARED(float, part, 5248);
+        ACE_SHARED(unsigned int, Qsh, 1536);
+        ACE_SHARED(float, red, 544);
         int lid = LID;
         int bid = GID / BSIZE;
         int t = bid / kv_heads;
@@ -822,306 +822,391 @@ ACE_KERNEL(ags_qsa_attend_scores_g8_v2,
         int count = (int)n_ids[t];
         int idbase = t * width_cap;
         int qrow = (t * n_head + qh0) * D;
-        int grp = lid >> 5;
-        int lane = lid & 31;
+        int lane16 = lid & 15;
+        int grp16 = lid >> 4;
         float scale = 1.0f / ksqrt((float)D);
-        int qs = D >> 2;
-        int qb = (qrow >> 2) + lane * 2;
-        float q00;
-        float q01;
-        float q02;
-        float q03;
-        float q04;
-        float q05;
-        float q06;
-        float q07;
-        float q10;
-        float q11;
-        float q12;
-        float q13;
-        float q14;
-        float q15;
-        float q16;
-        float q17;
-        float q20;
-        float q21;
-        float q22;
-        float q23;
-        float q24;
-        float q25;
-        float q26;
-        float q27;
-        float q30;
-        float q31;
-        float q32;
-        float q33;
-        float q34;
-        float q35;
-        float q36;
-        float q37;
-        float q40;
-        float q41;
-        float q42;
-        float q43;
-        float q44;
-        float q45;
-        float q46;
-        float q47;
-        float q50;
-        float q51;
-        float q52;
-        float q53;
-        float q54;
-        float q55;
-        float q56;
-        float q57;
-        float q60;
-        float q61;
-        float q62;
-        float q63;
-        float q64;
-        float q65;
-        float q66;
-        float q67;
-        float q70;
-        float q71;
-        float q72;
-        float q73;
-        float q74;
-        float q75;
-        float q76;
-        float q77;
-        float a0; float a1; float a2; float a3; float a4; float a5; float a6; float a7;
-        k_vload4f(q, qb + 0 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 0 * qs + 1, a4, a5, a6, a7);
-        q00 = k_to_float(a0);
-        q01 = k_to_float(a1);
-        q02 = k_to_float(a2);
-        q03 = k_to_float(a3);
-        q04 = k_to_float(a4);
-        q05 = k_to_float(a5);
-        q06 = k_to_float(a6);
-        q07 = k_to_float(a7);
-        k_vload4f(q, qb + 1 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 1 * qs + 1, a4, a5, a6, a7);
-        q10 = k_to_float(a0);
-        q11 = k_to_float(a1);
-        q12 = k_to_float(a2);
-        q13 = k_to_float(a3);
-        q14 = k_to_float(a4);
-        q15 = k_to_float(a5);
-        q16 = k_to_float(a6);
-        q17 = k_to_float(a7);
-        k_vload4f(q, qb + 2 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 2 * qs + 1, a4, a5, a6, a7);
-        q20 = k_to_float(a0);
-        q21 = k_to_float(a1);
-        q22 = k_to_float(a2);
-        q23 = k_to_float(a3);
-        q24 = k_to_float(a4);
-        q25 = k_to_float(a5);
-        q26 = k_to_float(a6);
-        q27 = k_to_float(a7);
-        k_vload4f(q, qb + 3 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 3 * qs + 1, a4, a5, a6, a7);
-        q30 = k_to_float(a0);
-        q31 = k_to_float(a1);
-        q32 = k_to_float(a2);
-        q33 = k_to_float(a3);
-        q34 = k_to_float(a4);
-        q35 = k_to_float(a5);
-        q36 = k_to_float(a6);
-        q37 = k_to_float(a7);
-        k_vload4f(q, qb + 4 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 4 * qs + 1, a4, a5, a6, a7);
-        q40 = k_to_float(a0);
-        q41 = k_to_float(a1);
-        q42 = k_to_float(a2);
-        q43 = k_to_float(a3);
-        q44 = k_to_float(a4);
-        q45 = k_to_float(a5);
-        q46 = k_to_float(a6);
-        q47 = k_to_float(a7);
-        k_vload4f(q, qb + 5 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 5 * qs + 1, a4, a5, a6, a7);
-        q50 = k_to_float(a0);
-        q51 = k_to_float(a1);
-        q52 = k_to_float(a2);
-        q53 = k_to_float(a3);
-        q54 = k_to_float(a4);
-        q55 = k_to_float(a5);
-        q56 = k_to_float(a6);
-        q57 = k_to_float(a7);
-        k_vload4f(q, qb + 6 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 6 * qs + 1, a4, a5, a6, a7);
-        q60 = k_to_float(a0);
-        q61 = k_to_float(a1);
-        q62 = k_to_float(a2);
-        q63 = k_to_float(a3);
-        q64 = k_to_float(a4);
-        q65 = k_to_float(a5);
-        q66 = k_to_float(a6);
-        q67 = k_to_float(a7);
-        k_vload4f(q, qb + 7 * qs, a0, a1, a2, a3);
-        k_vload4f(q, qb + 7 * qs + 1, a4, a5, a6, a7);
-        q70 = k_to_float(a0);
-        q71 = k_to_float(a1);
-        q72 = k_to_float(a2);
-        q73 = k_to_float(a3);
-        q74 = k_to_float(a4);
-        q75 = k_to_float(a5);
-        q76 = k_to_float(a6);
-        q77 = k_to_float(a7);
-        if (lid < 64) {
-            int r = -1;
-            if (lid < count) {
-                int cell = (int)ids[idbase + lid];
-                int page = (int)block_table[seq * max_blocks + cell / block_size];
-                r = (page * kv_heads + kv) * block_size + (cell % block_size);
-            }
-            row_l[lid] = r;
+        {
+            int h = lid >> 5;
+            int u = lid & 31;
+            int l16 = u >> 1;
+            int half = u & 1;
+            float f0; float f1; float f2; float f3; float f4; float f5; float f6; float f7;
+            k_vload4f(q, (qrow >> 2) + h * (D >> 2) + l16 * 4 + half * 2, f0, f1, f2, f3);
+            k_vload4f(q, (qrow >> 2) + h * (D >> 2) + l16 * 4 + half * 2 + 1, f4, f5, f6, f7);
+            unsigned int p0 = (unsigned int)k_f32_to_f16(k_to_float(f0)) | ((unsigned int)k_f32_to_f16(k_to_float(f1)) << 16);
+            unsigned int p1 = (unsigned int)k_f32_to_f16(k_to_float(f2)) | ((unsigned int)k_f32_to_f16(k_to_float(f3)) << 16);
+            unsigned int p2 = (unsigned int)k_f32_to_f16(k_to_float(f4)) | ((unsigned int)k_f32_to_f16(k_to_float(f5)) << 16);
+            unsigned int p3 = (unsigned int)k_f32_to_f16(k_to_float(f6)) | ((unsigned int)k_f32_to_f16(k_to_float(f7)) << 16);
+            k_vstore4u(Qsh, h * 48 + l16 * 3 + half, p0, p1, p2, p3);
         }
         BARRIER();
-        int par = 0;
-        for (int tb = 0; tb < count; tb += 64) {
-            int next_row = -1;
-            if (lid < 64 && tb + 64 + lid < count) {
-                int jn = tb + 64 + lid;
-                int cell = (int)ids[idbase + jn];
-                int page = (int)block_table[seq * max_blocks + cell / block_size];
-                next_row = (page * kv_heads + kv) * block_size + (cell % block_size);
+        int r0 = 0;
+        if (grp16 < count) {
+            int cell = (int)ids[idbase + grp16];
+            int page = (int)block_table[seq * max_blocks + cell / block_size];
+            r0 = (page * kv_heads + kv) * block_size + (cell % block_size);
+        }
+        unsigned int kA0; unsigned int kA1; unsigned int kA2; unsigned int kA3;
+        unsigned int kA4; unsigned int kA5; unsigned int kA6; unsigned int kA7;
+        k_vload4u(k_cache, r0 * 32 + lane16 * 2, kA0, kA1, kA2, kA3);
+        k_vload4u(k_cache, r0 * 32 + lane16 * 2 + 1, kA4, kA5, kA6, kA7);
+        unsigned int kB0 = 0u; unsigned int kB1 = 0u; unsigned int kB2 = 0u; unsigned int kB3 = 0u;
+        unsigned int kB4 = 0u; unsigned int kB5 = 0u; unsigned int kB6 = 0u; unsigned int kB7 = 0u;
+        float tmax = -1.0e30f;
+        for (int tb = 0; tb < count; tb += 32) {
+        int nrg0 = 0;
+        if ((tb + 16) + grp16 < count) {
+            int cell = (int)ids[idbase + (tb + 16) + grp16];
+            int page = (int)block_table[seq * max_blocks + cell / block_size];
+            nrg0 = (page * kv_heads + kv) * block_size + (cell % block_size);
+        }
+        float p0_0 = 0.0f;
+        float p0_1 = 0.0f;
+        float p0_2 = 0.0f;
+        float p0_3 = 0.0f;
+        float p0_4 = 0.0f;
+        float p0_5 = 0.0f;
+        float p0_6 = 0.0f;
+        float p0_7 = 0.0f;
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 0 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 0 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_0 = k_f16x2_dot(kA0, q0, p0_0);
+            p0_0 = k_f16x2_dot(kA1, q1, p0_0);
+            p0_0 = k_f16x2_dot(kA2, q2, p0_0);
+            p0_0 = k_f16x2_dot(kA3, q3, p0_0);
+            p0_0 = k_f16x2_dot(kA4, q4, p0_0);
+            p0_0 = k_f16x2_dot(kA5, q5, p0_0);
+            p0_0 = k_f16x2_dot(kA6, q6, p0_0);
+            p0_0 = k_f16x2_dot(kA7, q7, p0_0);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 1 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 1 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_1 = k_f16x2_dot(kA0, q0, p0_1);
+            p0_1 = k_f16x2_dot(kA1, q1, p0_1);
+            p0_1 = k_f16x2_dot(kA2, q2, p0_1);
+            p0_1 = k_f16x2_dot(kA3, q3, p0_1);
+            p0_1 = k_f16x2_dot(kA4, q4, p0_1);
+            p0_1 = k_f16x2_dot(kA5, q5, p0_1);
+            p0_1 = k_f16x2_dot(kA6, q6, p0_1);
+            p0_1 = k_f16x2_dot(kA7, q7, p0_1);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 2 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 2 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_2 = k_f16x2_dot(kA0, q0, p0_2);
+            p0_2 = k_f16x2_dot(kA1, q1, p0_2);
+            p0_2 = k_f16x2_dot(kA2, q2, p0_2);
+            p0_2 = k_f16x2_dot(kA3, q3, p0_2);
+            p0_2 = k_f16x2_dot(kA4, q4, p0_2);
+            p0_2 = k_f16x2_dot(kA5, q5, p0_2);
+            p0_2 = k_f16x2_dot(kA6, q6, p0_2);
+            p0_2 = k_f16x2_dot(kA7, q7, p0_2);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 3 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 3 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_3 = k_f16x2_dot(kA0, q0, p0_3);
+            p0_3 = k_f16x2_dot(kA1, q1, p0_3);
+            p0_3 = k_f16x2_dot(kA2, q2, p0_3);
+            p0_3 = k_f16x2_dot(kA3, q3, p0_3);
+            p0_3 = k_f16x2_dot(kA4, q4, p0_3);
+            p0_3 = k_f16x2_dot(kA5, q5, p0_3);
+            p0_3 = k_f16x2_dot(kA6, q6, p0_3);
+            p0_3 = k_f16x2_dot(kA7, q7, p0_3);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 4 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 4 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_4 = k_f16x2_dot(kA0, q0, p0_4);
+            p0_4 = k_f16x2_dot(kA1, q1, p0_4);
+            p0_4 = k_f16x2_dot(kA2, q2, p0_4);
+            p0_4 = k_f16x2_dot(kA3, q3, p0_4);
+            p0_4 = k_f16x2_dot(kA4, q4, p0_4);
+            p0_4 = k_f16x2_dot(kA5, q5, p0_4);
+            p0_4 = k_f16x2_dot(kA6, q6, p0_4);
+            p0_4 = k_f16x2_dot(kA7, q7, p0_4);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 5 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 5 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_5 = k_f16x2_dot(kA0, q0, p0_5);
+            p0_5 = k_f16x2_dot(kA1, q1, p0_5);
+            p0_5 = k_f16x2_dot(kA2, q2, p0_5);
+            p0_5 = k_f16x2_dot(kA3, q3, p0_5);
+            p0_5 = k_f16x2_dot(kA4, q4, p0_5);
+            p0_5 = k_f16x2_dot(kA5, q5, p0_5);
+            p0_5 = k_f16x2_dot(kA6, q6, p0_5);
+            p0_5 = k_f16x2_dot(kA7, q7, p0_5);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 6 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 6 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_6 = k_f16x2_dot(kA0, q0, p0_6);
+            p0_6 = k_f16x2_dot(kA1, q1, p0_6);
+            p0_6 = k_f16x2_dot(kA2, q2, p0_6);
+            p0_6 = k_f16x2_dot(kA3, q3, p0_6);
+            p0_6 = k_f16x2_dot(kA4, q4, p0_6);
+            p0_6 = k_f16x2_dot(kA5, q5, p0_6);
+            p0_6 = k_f16x2_dot(kA6, q6, p0_6);
+            p0_6 = k_f16x2_dot(kA7, q7, p0_6);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 7 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 7 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p0_7 = k_f16x2_dot(kA0, q0, p0_7);
+            p0_7 = k_f16x2_dot(kA1, q1, p0_7);
+            p0_7 = k_f16x2_dot(kA2, q2, p0_7);
+            p0_7 = k_f16x2_dot(kA3, q3, p0_7);
+            p0_7 = k_f16x2_dot(kA4, q4, p0_7);
+            p0_7 = k_f16x2_dot(kA5, q5, p0_7);
+            p0_7 = k_f16x2_dot(kA6, q6, p0_7);
+            p0_7 = k_f16x2_dot(kA7, q7, p0_7);
+        }
+        k_vload4u(k_cache, nrg0 * 32 + lane16 * 2, kB0, kB1, kB2, kB3);
+        k_vload4u(k_cache, nrg0 * 32 + lane16 * 2 + 1, kB4, kB5, kB6, kB7);
+        int pb0 = 0 * 2624 + grp16 * 20 + lane16;
+        part[pb0 + 0] = p0_0;
+        part[pb0 + 328] = p0_1;
+        part[pb0 + 656] = p0_2;
+        part[pb0 + 984] = p0_3;
+        part[pb0 + 1312] = p0_4;
+        part[pb0 + 1640] = p0_5;
+        part[pb0 + 1968] = p0_6;
+        part[pb0 + 2296] = p0_7;
+        BARRIER();
+        if (lid < 128) {
+            int hh = lid >> 4;
+            int kk = lid & 15;
+            int j = tb + (0) + kk;
+            if (j < count) {
+                int f4i = 0 * 656 + hh * 82 + kk * 5;
+                float v0; float v1; float v2; float v3;
+                float s = 0.0f;
+                k_vload4f(part, f4i + 0, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                k_vload4f(part, f4i + 1, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                k_vload4f(part, f4i + 2, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                k_vload4f(part, f4i + 3, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                float sc = s * scale;
+                attn_w[(t * n_head + qh0 + hh) * width_cap + j] = k_from_float(sc);
+                if (sc > tmax) tmax = sc;
             }
-            int lim = count - tb;
-            for (int s = 0; s < 8; ++s) {
-                int kidx = s * 8 + grp;
-                float p0 = 0.0f; float p1 = 0.0f; float p2 = 0.0f; float p3 = 0.0f;
-                float p4 = 0.0f; float p5 = 0.0f; float p6 = 0.0f; float p7 = 0.0f;
-                if (kidx < lim) {
-                    int row = row_l[par * 64 + kidx];
-                    unsigned int u0; unsigned int u1; unsigned int u2; unsigned int u3;
-                    k_vload4u(k_cache, row * 32 + lane, u0, u1, u2, u3);
-                    float k0; float k1; float k2; float k3; float k4; float k5; float k6; float k7;
-                    k_f16x2_to_f32(u0, k0, k1); k_f16x2_to_f32(u1, k2, k3);
-                    k_f16x2_to_f32(u2, k4, k5); k_f16x2_to_f32(u3, k6, k7);
-                p0 = k0 * q00 +
-                k1 * q01 +
-                k2 * q02 +
-                k3 * q03 +
-                k4 * q04 +
-                k5 * q05 +
-                k6 * q06 +
-                k7 * q07;
-                p1 = k0 * q10 +
-                k1 * q11 +
-                k2 * q12 +
-                k3 * q13 +
-                k4 * q14 +
-                k5 * q15 +
-                k6 * q16 +
-                k7 * q17;
-                p2 = k0 * q20 +
-                k1 * q21 +
-                k2 * q22 +
-                k3 * q23 +
-                k4 * q24 +
-                k5 * q25 +
-                k6 * q26 +
-                k7 * q27;
-                p3 = k0 * q30 +
-                k1 * q31 +
-                k2 * q32 +
-                k3 * q33 +
-                k4 * q34 +
-                k5 * q35 +
-                k6 * q36 +
-                k7 * q37;
-                p4 = k0 * q40 +
-                k1 * q41 +
-                k2 * q42 +
-                k3 * q43 +
-                k4 * q44 +
-                k5 * q45 +
-                k6 * q46 +
-                k7 * q47;
-                p5 = k0 * q50 +
-                k1 * q51 +
-                k2 * q52 +
-                k3 * q53 +
-                k4 * q54 +
-                k5 * q55 +
-                k6 * q56 +
-                k7 * q57;
-                p6 = k0 * q60 +
-                k1 * q61 +
-                k2 * q62 +
-                k3 * q63 +
-                k4 * q64 +
-                k5 * q65 +
-                k6 * q66 +
-                k7 * q67;
-                p7 = k0 * q70 +
-                k1 * q71 +
-                k2 * q72 +
-                k3 * q73 +
-                k4 * q74 +
-                k5 * q75 +
-                k6 * q76 +
-                k7 * q77;
-                }
-                int pb = par * 2112 + grp * 264 + lane;
-                part[pb] = p0;       part[pb + 33] = p1;  part[pb + 66] = p2;  part[pb + 99] = p3;
-                part[pb + 132] = p4; part[pb + 165] = p5; part[pb + 198] = p6; part[pb + 231] = p7;
-                if (s == 7 && lid < 64) row_l[(par ^ 1) * 64 + lid] = next_row;
-                BARRIER();
-                if (lid < 64) {
-                    int kg = lid & 7;
-                    int hh = lid >> 3;
-                    int rb = par * 2112 + kg * 264 + hh * 33;
-                    float sum = 0.0f;
-                    for (int l = 0; l < 32; ++l) sum += part[rb + l];
-                    if (tb + s * 8 + kg < count) {
-                        attn_w[((t * n_head + qh0 + hh) * width_cap) + tb + s * 8 + kg] = k_from_float(sum * scale);
-                    }
-                }
+        }
+        int nrg1 = 0;
+        if ((tb + 32) + grp16 < count) {
+            int cell = (int)ids[idbase + (tb + 32) + grp16];
+            int page = (int)block_table[seq * max_blocks + cell / block_size];
+            nrg1 = (page * kv_heads + kv) * block_size + (cell % block_size);
+        }
+        float p1_0 = 0.0f;
+        float p1_1 = 0.0f;
+        float p1_2 = 0.0f;
+        float p1_3 = 0.0f;
+        float p1_4 = 0.0f;
+        float p1_5 = 0.0f;
+        float p1_6 = 0.0f;
+        float p1_7 = 0.0f;
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 0 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 0 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_0 = k_f16x2_dot(kB0, q0, p1_0);
+            p1_0 = k_f16x2_dot(kB1, q1, p1_0);
+            p1_0 = k_f16x2_dot(kB2, q2, p1_0);
+            p1_0 = k_f16x2_dot(kB3, q3, p1_0);
+            p1_0 = k_f16x2_dot(kB4, q4, p1_0);
+            p1_0 = k_f16x2_dot(kB5, q5, p1_0);
+            p1_0 = k_f16x2_dot(kB6, q6, p1_0);
+            p1_0 = k_f16x2_dot(kB7, q7, p1_0);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 1 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 1 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_1 = k_f16x2_dot(kB0, q0, p1_1);
+            p1_1 = k_f16x2_dot(kB1, q1, p1_1);
+            p1_1 = k_f16x2_dot(kB2, q2, p1_1);
+            p1_1 = k_f16x2_dot(kB3, q3, p1_1);
+            p1_1 = k_f16x2_dot(kB4, q4, p1_1);
+            p1_1 = k_f16x2_dot(kB5, q5, p1_1);
+            p1_1 = k_f16x2_dot(kB6, q6, p1_1);
+            p1_1 = k_f16x2_dot(kB7, q7, p1_1);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 2 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 2 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_2 = k_f16x2_dot(kB0, q0, p1_2);
+            p1_2 = k_f16x2_dot(kB1, q1, p1_2);
+            p1_2 = k_f16x2_dot(kB2, q2, p1_2);
+            p1_2 = k_f16x2_dot(kB3, q3, p1_2);
+            p1_2 = k_f16x2_dot(kB4, q4, p1_2);
+            p1_2 = k_f16x2_dot(kB5, q5, p1_2);
+            p1_2 = k_f16x2_dot(kB6, q6, p1_2);
+            p1_2 = k_f16x2_dot(kB7, q7, p1_2);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 3 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 3 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_3 = k_f16x2_dot(kB0, q0, p1_3);
+            p1_3 = k_f16x2_dot(kB1, q1, p1_3);
+            p1_3 = k_f16x2_dot(kB2, q2, p1_3);
+            p1_3 = k_f16x2_dot(kB3, q3, p1_3);
+            p1_3 = k_f16x2_dot(kB4, q4, p1_3);
+            p1_3 = k_f16x2_dot(kB5, q5, p1_3);
+            p1_3 = k_f16x2_dot(kB6, q6, p1_3);
+            p1_3 = k_f16x2_dot(kB7, q7, p1_3);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 4 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 4 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_4 = k_f16x2_dot(kB0, q0, p1_4);
+            p1_4 = k_f16x2_dot(kB1, q1, p1_4);
+            p1_4 = k_f16x2_dot(kB2, q2, p1_4);
+            p1_4 = k_f16x2_dot(kB3, q3, p1_4);
+            p1_4 = k_f16x2_dot(kB4, q4, p1_4);
+            p1_4 = k_f16x2_dot(kB5, q5, p1_4);
+            p1_4 = k_f16x2_dot(kB6, q6, p1_4);
+            p1_4 = k_f16x2_dot(kB7, q7, p1_4);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 5 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 5 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_5 = k_f16x2_dot(kB0, q0, p1_5);
+            p1_5 = k_f16x2_dot(kB1, q1, p1_5);
+            p1_5 = k_f16x2_dot(kB2, q2, p1_5);
+            p1_5 = k_f16x2_dot(kB3, q3, p1_5);
+            p1_5 = k_f16x2_dot(kB4, q4, p1_5);
+            p1_5 = k_f16x2_dot(kB5, q5, p1_5);
+            p1_5 = k_f16x2_dot(kB6, q6, p1_5);
+            p1_5 = k_f16x2_dot(kB7, q7, p1_5);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 6 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 6 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_6 = k_f16x2_dot(kB0, q0, p1_6);
+            p1_6 = k_f16x2_dot(kB1, q1, p1_6);
+            p1_6 = k_f16x2_dot(kB2, q2, p1_6);
+            p1_6 = k_f16x2_dot(kB3, q3, p1_6);
+            p1_6 = k_f16x2_dot(kB4, q4, p1_6);
+            p1_6 = k_f16x2_dot(kB5, q5, p1_6);
+            p1_6 = k_f16x2_dot(kB6, q6, p1_6);
+            p1_6 = k_f16x2_dot(kB7, q7, p1_6);
+        }
+        {
+            unsigned int q0; unsigned int q1; unsigned int q2; unsigned int q3;
+            unsigned int q4; unsigned int q5; unsigned int q6; unsigned int q7;
+            k_vload4u(Qsh, 7 * 48 + lane16 * 3, q0, q1, q2, q3);
+            k_vload4u(Qsh, 7 * 48 + lane16 * 3 + 1, q4, q5, q6, q7);
+            p1_7 = k_f16x2_dot(kB0, q0, p1_7);
+            p1_7 = k_f16x2_dot(kB1, q1, p1_7);
+            p1_7 = k_f16x2_dot(kB2, q2, p1_7);
+            p1_7 = k_f16x2_dot(kB3, q3, p1_7);
+            p1_7 = k_f16x2_dot(kB4, q4, p1_7);
+            p1_7 = k_f16x2_dot(kB5, q5, p1_7);
+            p1_7 = k_f16x2_dot(kB6, q6, p1_7);
+            p1_7 = k_f16x2_dot(kB7, q7, p1_7);
+        }
+        k_vload4u(k_cache, nrg1 * 32 + lane16 * 2, kA0, kA1, kA2, kA3);
+        k_vload4u(k_cache, nrg1 * 32 + lane16 * 2 + 1, kA4, kA5, kA6, kA7);
+        int pb1 = 1 * 2624 + grp16 * 20 + lane16;
+        part[pb1 + 0] = p1_0;
+        part[pb1 + 328] = p1_1;
+        part[pb1 + 656] = p1_2;
+        part[pb1 + 984] = p1_3;
+        part[pb1 + 1312] = p1_4;
+        part[pb1 + 1640] = p1_5;
+        part[pb1 + 1968] = p1_6;
+        part[pb1 + 2296] = p1_7;
+        BARRIER();
+        if (lid < 128) {
+            int hh = lid >> 4;
+            int kk = lid & 15;
+            int j = tb + (16) + kk;
+            if (j < count) {
+                int f4i = 1 * 656 + hh * 82 + kk * 5;
+                float v0; float v1; float v2; float v3;
+                float s = 0.0f;
+                k_vload4f(part, f4i + 0, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                k_vload4f(part, f4i + 1, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                k_vload4f(part, f4i + 2, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                k_vload4f(part, f4i + 3, v0, v1, v2, v3);
+                s += (v0 + v1) + (v2 + v3);
+                float sc = s * scale;
+                attn_w[(t * n_head + qh0 + hh) * width_cap + j] = k_from_float(sc);
+                if (sc > tmax) tmax = sc;
             }
-            par ^= 1;
+        }
+        }
+        BARRIER();
+        if (lid < 128) {
+            int th = lid >> 4;
+            int tk = lid & 15;
+            red[th * 20 + tk] = tmax;
+        }
+        BARRIER();
+        if (lid < 8) {
+            int th = lid;
+            float mx = red[th * 20];
+            for (int k = 1; k < 16; ++k) { float v = red[th * 20 + k]; if (v > mx) mx = v; }
+            red[160 + th] = mx;
         }
         BARRIER();
         int h = lid >> 5;
         int ln = lid & 31;
-        float lmax = -1.0e30f;
+        float mx = red[160 + h];
         int wb = (t * n_head + qh0 + h) * width_cap;
-        for (int j = ln; j < count; j += 32) {
-            float sc = k_to_float(attn_w[wb + j]);
-            if (sc > lmax) lmax = sc;
-        }
-        red[lid] = lmax;
-        BARRIER();
-        if (ln == 0) {
-            float mx = red[h * 32];
-            for (int l = 1; l < 32; ++l) {
-                float v = red[h * 32 + l];
-                if (v > mx) mx = v;
-            }
-            red[h * 32] = mx;
-        }
-        BARRIER();
-        float mx = red[h * 32];
         float lsum = 0.0f;
         for (int j = ln; j < count; j += 32) {
             float e = kexp(k_to_float(attn_w[wb + j]) - mx);
             attn_w[wb + j] = k_from_float(e);
             lsum += e;
         }
-        red[256 + lid] = lsum;
+        red[256 + h * 33 + ln] = lsum;
         BARRIER();
-        if (ln == 0) {
-            float sum = red[256 + h * 32];
-            for (int l = 1; l < 32; ++l) sum += red[256 + h * 32 + l];
-            red[256 + h * 32] = 1.0f / sum;
+        if (lid < 8) {
+            int th = lid;
+            float s = 0.0f;
+            for (int l = 0; l < 32; ++l) s += red[256 + th * 33 + l];
+            red[160 + th] = 1.0f / s;
         }
         BARRIER();
-        float inv = red[256 + h * 32];
+        float inv = red[160 + h];
         for (int j = ln; j < count; j += 32) {
             attn_w[wb + j] = k_from_float(k_to_float(attn_w[wb + j]) * inv);
         }
@@ -1132,7 +1217,7 @@ ACE_KERNEL(ags_qsa_attend_scores_g8_v2,
 // indices and the 8 attention-weight rows for 32-key tiles through double
 // buffered LDS so inner loop reads coalesce and pointer-chasing is overlapped.
 ACE_KERNEL(ags_qsa_attend_apply_g8_v2,
-    void ags_qsa_attend_apply_g8_v2(int M, int n_head, int D, int kv_heads,
+void ags_qsa_attend_apply_g8_v2(int M, int n_head, int D, int kv_heads,
                                     int block_size, int max_blocks, int width_cap,
                                     ACE_T* q_full, unsigned int* v_cache, int* ids, int* n_ids,
                                     ACE_T* attn_w, int* block_table, int* seq_ids, ACE_T* out) {
@@ -1143,13 +1228,13 @@ ACE_KERNEL(ags_qsa_attend_apply_g8_v2,
         int grp = lid >> 5;
         int lane = lid & 31;
         int task0 = bid * 2;
-        int task_g = task0 + grp;
         int task_max = M * kv_heads;
         if (task0 >= task_max) return;
+        int task_g = task0 + grp;
         int ta = task0 / kv_heads;
-        int t = task_g / kv_heads;
         int t1 = ta;
         if (task0 + 1 < task_max) t1 = (task0 + 1) / kv_heads;
+        int t = task_g / kv_heads;
         int kva = task0 - ta * kv_heads;
         int kv_b = 0;
         if (task0 + 1 < task_max) kv_b = (task0 + 1) - t1 * kv_heads;
@@ -1160,13 +1245,11 @@ ACE_KERNEL(ags_qsa_attend_apply_g8_v2,
         if (count_b > cmax) cmax = count_b;
         int seq_a = (int)seq_ids[ta];
         int seq_b = (int)seq_ids[t1];
-        int count = 0;
-        if (task_g < task_max) count = (int)n_ids[t];
-        int qh0 = kv_g * 8;
         int idbase_a = ta * width_cap;
         int idbase_b = t1 * width_cap;
         int qh0_a = kva * 8;
         int qh0_b = kv_b * 8;
+        int qh0 = kv_g * 8;
         float a00 = 0.0f;
         float a01 = 0.0f;
         float a02 = 0.0f;
@@ -1231,175 +1314,70 @@ ACE_KERNEL(ags_qsa_attend_apply_g8_v2,
         float a75 = 0.0f;
         float a76 = 0.0f;
         float a77 = 0.0f;
-        if (lid < 32) {
-            int r = -1;
-            if (lid < count_a) {
-                int cell = (int)ids[idbase_a + lid];
-                int page = (int)block_table[seq_a * max_blocks + cell / block_size];
-                r = (page * kv_heads + kva) * block_size + (cell % block_size);
+        {
+            int gs = lid >> 5;
+            int k = lid & 31;
+            int cnt_s = count_b;
+            if (gs == 0) cnt_s = count_a;
+            int r = 0;
+            if (k < cnt_s) {
+                int idb = idbase_b; int sb = seq_b; int kvi = kv_b;
+                if (gs == 0) { idb = idbase_a; sb = seq_a; kvi = kva; }
+                int cell = (int)ids[idb + k];
+                int page = (int)block_table[sb * max_blocks + cell / block_size];
+                r = (page * kv_heads + kvi) * block_size + (cell % block_size);
             }
             row_l[lid] = r;
-        } else {
-            int j = lid - 32;
-            int r = -1;
-            if (task0 + 1 < task_max && j < count_b) {
-                int cell = (int)ids[idbase_b + j];
-                int page = (int)block_table[seq_b * max_blocks + cell / block_size];
-                r = (page * kv_heads + kv_b) * block_size + (cell % block_size);
+            for (int h = 0; h < 8; ++h) {
+                float wv = 0.0f;
+                if (k < cnt_s) {
+                    int wb0 = (ta * n_head + qh0_a + h) * width_cap;
+                    if (gs != 0) wb0 = (t1 * n_head + qh0_b + h) * width_cap;
+                    wv = k_to_float(attn_w[wb0 + k]);
+                }
+                w_l[gs * 264 + h * 33 + k] = wv;
             }
-            row_l[lid] = r;
-        }
-        for (int r = lid; r < 512; r += BSIZE) {
-            int g = r >> 8;
-            int rem = r & 255;
-            int h = rem >> 5;
-            int k = rem & 31;
-            float wv = 0.0f;
-            if (g == 0) {
-                if (k < count_a) wv = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + k]);
-            } else if (task0 + 1 < task_max) {
-                if (k < count_b) wv = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + k]);
-            }
-            w_l[g * 264 + h * 33 + k] = wv;
         }
         BARRIER();
         int par = 0;
         for (int jb = 0; jb < cmax; jb += 32) {
-            int nrow = -1;
             int jn_local = lid & 31;
-            bool side_ok = (lid < 32) || (task0 + 1 < task_max);
+            int gs = lid >> 5;
             int cnt_side = count_b;
-            if (lid < 32) cnt_side = count_a;
-            if (side_ok && jb + 32 + jn_local < cnt_side) {
+            if (gs == 0) cnt_side = count_a;
+            int nrow = 0;
+            if (jb + 32 + jn_local < cnt_side) {
                 int jn = jb + 32 + jn_local;
-                int tb_i = t1;
-                int sb_i = seq_b;
-                int idb = idbase_b;
-                int kvi = kv_b;
-                if (lid < 32) { tb_i = ta; sb_i = seq_a; idb = idbase_a; kvi = kva; }
+                int sb_i = seq_b; int idb = idbase_b; int kvi = kv_b;
+                if (gs == 0) { sb_i = seq_a; idb = idbase_a; kvi = kva; }
                 int cell = (int)ids[idb + jn];
                 int page = (int)block_table[sb_i * max_blocks + cell / block_size];
                 nrow = (page * kv_heads + kvi) * block_size + (cell % block_size);
             }
-            float nw0; float nw1; float nw2; float nw3; float nw4; float nw5; float nw6; float nw7;
-            {
-                int r = lid + 0 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw0 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw0 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw0 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
+            float nw0 = 0.0f; float nw1 = 0.0f; float nw2 = 0.0f; float nw3 = 0.0f;
+            float nw4 = 0.0f; float nw5 = 0.0f; float nw6 = 0.0f; float nw7 = 0.0f;
+            if (jb + 32 + jn_local < cnt_side) {
+                int k = jb + 32 + jn_local;
+                int wbA = (ta * n_head + qh0_a) * width_cap + k;
+                int wbB = (t1 * n_head + qh0_b) * width_cap + k;
+                int wb = wbB;
+                if (gs == 0) wb = wbA;
+                nw0 = k_to_float(attn_w[wb]); nw1 = k_to_float(attn_w[wb + width_cap]);
+                nw2 = k_to_float(attn_w[wb + 2*width_cap]); nw3 = k_to_float(attn_w[wb + 3*width_cap]);
+                nw4 = k_to_float(attn_w[wb + 4*width_cap]); nw5 = k_to_float(attn_w[wb + 5*width_cap]);
+                nw6 = k_to_float(attn_w[wb + 6*width_cap]); nw7 = k_to_float(attn_w[wb + 7*width_cap]);
             }
-            {
-                int r = lid + 1 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw1 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw1 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw1 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            {
-                int r = lid + 2 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw2 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw2 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw2 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            {
-                int r = lid + 3 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw3 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw3 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw3 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            {
-                int r = lid + 4 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw4 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw4 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw4 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            {
-                int r = lid + 5 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw5 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw5 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw5 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            {
-                int r = lid + 6 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw6 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw6 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw6 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            {
-                int r = lid + 7 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                nw7 = 0.0f;
-                if (g == 0) {
-                    if (jb + 32 + k < count_a) nw7 = k_to_float(attn_w[(ta * n_head + qh0_a + h) * width_cap + jb + 32 + k]);
-                } else if (task0 + 1 < task_max) {
-                    if (jb + 32 + k < count_b) nw7 = k_to_float(attn_w[(t1 * n_head + qh0_b + h) * width_cap + jb + 32 + k]);
-                }
-            }
-            int kl = cmax - jb;
-            if (kl > 32) kl = 32;
-            for (int kk = 0; kk < kl; ++kk) {
-                int j = jb + kk;
-                if (j < count && task_g < task_max) {
-                    int row = row_l[par * 64 + grp * 32 + kk];
-                    unsigned int r0; unsigned int r1; unsigned int r2; unsigned int r3;
-                    k_vload4u(v_cache, row * 32 + lane, r0, r1, r2, r3);
-                    float v0; float v1; float v2; float v3; float v4; float v5; float v6; float v7;
-                    k_f16x2_to_f32(r0, v0, v1); k_f16x2_to_f32(r1, v2, v3);
-                    k_f16x2_to_f32(r2, v4, v5); k_f16x2_to_f32(r3, v6, v7);
-                    int wb = par * 528 + grp * 264 + kk;
-                    float w0 = w_l[wb]; float w1 = w_l[wb + 33]; float w2 = w_l[wb + 66]; float w3 = w_l[wb + 99];
-                    float w4 = w_l[wb + 132]; float w5 = w_l[wb + 165]; float w6 = w_l[wb + 198]; float w7 = w_l[wb + 231];
+            ACE_LOOP_UNROLL
+            for (int kk = 0; kk < 32; ++kk) {
+                int row = row_l[par * 64 + grp * 32 + kk];
+                unsigned int r0; unsigned int r1; unsigned int r2; unsigned int r3;
+                k_vload4u(v_cache, row * 32 + lane, r0, r1, r2, r3);
+                float v0; float v1; float v2; float v3; float v4; float v5; float v6; float v7;
+                k_f16x2_to_f32(r0, v0, v1); k_f16x2_to_f32(r1, v2, v3);
+                k_f16x2_to_f32(r2, v4, v5); k_f16x2_to_f32(r3, v6, v7);
+                int wb = par * 528 + grp * 264 + kk;
+                float w0 = w_l[wb]; float w1 = w_l[wb + 33]; float w2 = w_l[wb + 66]; float w3 = w_l[wb + 99];
+                float w4 = w_l[wb + 132]; float w5 = w_l[wb + 165]; float w6 = w_l[wb + 198]; float w7 = w_l[wb + 231];
                 a00 += w0 * v0; a01 += w0 * v1; a02 += w0 * v2; a03 += w0 * v3; a04 += w0 * v4; a05 += w0 * v5; a06 += w0 * v6; a07 += w0 * v7;
                 a10 += w1 * v0; a11 += w1 * v1; a12 += w1 * v2; a13 += w1 * v3; a14 += w1 * v4; a15 += w1 * v5; a16 += w1 * v6; a17 += w1 * v7;
                 a20 += w2 * v0; a21 += w2 * v1; a22 += w2 * v2; a23 += w2 * v3; a24 += w2 * v4; a25 += w2 * v5; a26 += w2 * v6; a27 += w2 * v7;
@@ -1408,198 +1386,137 @@ ACE_KERNEL(ags_qsa_attend_apply_g8_v2,
                 a50 += w5 * v0; a51 += w5 * v1; a52 += w5 * v2; a53 += w5 * v3; a54 += w5 * v4; a55 += w5 * v5; a56 += w5 * v6; a57 += w5 * v7;
                 a60 += w6 * v0; a61 += w6 * v1; a62 += w6 * v2; a63 += w6 * v3; a64 += w6 * v4; a65 += w6 * v5; a66 += w6 * v6; a67 += w6 * v7;
                 a70 += w7 * v0; a71 += w7 * v1; a72 += w7 * v2; a73 += w7 * v3; a74 += w7 * v4; a75 += w7 * v5; a76 += w7 * v6; a77 += w7 * v7;
-                }
             }
-            BARRIER();
             row_l[(par ^ 1) * 64 + lid] = nrow;
             {
-                int r = lid + 0 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw0;
-            }
-            {
-                int r = lid + 1 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw1;
-            }
-            {
-                int r = lid + 2 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw2;
-            }
-            {
-                int r = lid + 3 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw3;
-            }
-            {
-                int r = lid + 4 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw4;
-            }
-            {
-                int r = lid + 5 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw5;
-            }
-            {
-                int r = lid + 6 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw6;
-            }
-            {
-                int r = lid + 7 * BSIZE;
-                int g = r >> 8;
-                int rem = r & 255;
-                int h = rem >> 5;
-                int k = rem & 31;
-                w_l[(par ^ 1) * 528 + g * 264 + h * 33 + k] = nw7;
+                int ob = (par ^ 1) * 528 + gs * 264 + jn_local;
+                w_l[ob] = nw0; w_l[ob + 33] = nw1; w_l[ob + 66] = nw2; w_l[ob + 99] = nw3;
+                w_l[ob + 132] = nw4; w_l[ob + 165] = nw5; w_l[ob + 198] = nw6; w_l[ob + 231] = nw7;
             }
             BARRIER();
             par ^= 1;
         }
         if (task_g < task_max) {
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 0) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 0) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a00 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a01 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a02 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a03 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a04 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a05 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a06 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a07 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 1) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 1) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a10 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a11 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a12 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a13 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a14 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a15 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a16 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a17 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 2) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 2) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a20 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a21 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a22 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a23 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a24 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a25 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a26 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a27 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 3) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 3) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a30 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a31 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a32 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a33 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a34 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a35 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a36 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a37 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 4) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 4) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a40 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a41 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a42 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a43 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a44 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a45 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a46 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a47 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 5) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 5) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a50 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a51 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a52 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a53 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a54 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a55 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a56 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a57 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 6) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 6) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a60 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a61 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a62 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a63 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a64 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a65 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a66 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a67 / (1.0f + kexp(-g7)))));
-        }
-        {
-            int gb = t * n_head * (D >> 1) + (qh0 + 7) * (D >> 1) + (D >> 2) + lane * 2;
-            float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
-            k_vload4f(q_full, gb, g0, g1, g2, g3);
-            k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
-            int ob = (t * n_head + qh0 + 7) * D + lane * 8;
-            out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a70 / (1.0f + kexp(-g0)))));
-            out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a71 / (1.0f + kexp(-g1)))));
-            out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a72 / (1.0f + kexp(-g2)))));
-            out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a73 / (1.0f + kexp(-g3)))));
-            out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a74 / (1.0f + kexp(-g4)))));
-            out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a75 / (1.0f + kexp(-g5)))));
-            out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a76 / (1.0f + kexp(-g6)))));
-            out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a77 / (1.0f + kexp(-g7)))));
-        }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 0) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 0) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a00 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a01 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a02 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a03 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a04 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a05 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a06 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a07 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 1) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 1) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a10 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a11 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a12 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a13 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a14 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a15 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a16 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a17 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 2) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 2) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a20 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a21 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a22 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a23 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a24 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a25 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a26 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a27 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 3) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 3) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a30 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a31 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a32 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a33 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a34 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a35 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a36 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a37 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 4) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 4) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a40 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a41 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a42 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a43 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a44 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a45 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a46 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a47 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 5) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 5) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a50 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a51 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a52 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a53 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a54 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a55 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a56 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a57 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 6) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 6) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a60 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a61 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a62 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a63 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a64 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a65 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a66 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a67 / (1.0f + kexp(-g7)))));
+            }
+            {
+                int gb = t * n_head * (D >> 1) + (qh0 + 7) * (D >> 1) + (D >> 2) + lane * 2;
+                float g0; float g1; float g2; float g3; float g4; float g5; float g6; float g7;
+                k_vload4f(q_full, gb, g0, g1, g2, g3);
+                k_vload4f(q_full, gb + 1, g4, g5, g6, g7);
+                int ob = (t * n_head + qh0 + 7) * D + lane * 8;
+                out[ob + 0] = k_from_float(k_f16_to_f32(k_f32_to_f16(a70 / (1.0f + kexp(-g0)))));
+                out[ob + 1] = k_from_float(k_f16_to_f32(k_f32_to_f16(a71 / (1.0f + kexp(-g1)))));
+                out[ob + 2] = k_from_float(k_f16_to_f32(k_f32_to_f16(a72 / (1.0f + kexp(-g2)))));
+                out[ob + 3] = k_from_float(k_f16_to_f32(k_f32_to_f16(a73 / (1.0f + kexp(-g3)))));
+                out[ob + 4] = k_from_float(k_f16_to_f32(k_f32_to_f16(a74 / (1.0f + kexp(-g4)))));
+                out[ob + 5] = k_from_float(k_f16_to_f32(k_f32_to_f16(a75 / (1.0f + kexp(-g5)))));
+                out[ob + 6] = k_from_float(k_f16_to_f32(k_f32_to_f16(a76 / (1.0f + kexp(-g6)))));
+                out[ob + 7] = k_from_float(k_f16_to_f32(k_f32_to_f16(a77 / (1.0f + kexp(-g7)))));
+            }
         }
     }
 )
