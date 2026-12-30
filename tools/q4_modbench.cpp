@@ -29,8 +29,12 @@
 
 #include "ace_context.h"
 #include "agserve/core/backend/ace_bridge.h"
-#include "gemm_kernels.h"
-#include "moe_kernels.h"
+// Kernel sources live in the module .cpp files; include them with module
+// registration/class code disabled so the benchmark sees the same kernels.
+#define AGSERVE_KERNELS_ONLY 1
+#include "gemm_module.cpp"
+#include "mixture_of_experts_module.cpp"
+#undef AGSERVE_KERNELS_ONLY
 
 using namespace agserve;
 using namespace agserve::runtime;
@@ -416,8 +420,54 @@ BenchOut BenchDense(const DenseShape& s, int M, int iters, bool verify, bool use
     int mn = M * s.n;
     ace_buffer_t xh = xb->ace(), yh = yb->ace(), sh = sb->ace(), wh = wb->ace(), bh = bb->ace();
 
+    std::unique_ptr<DeviceBuffer> qb, xsb, xsumb;
+    bool q8_dp4a = !use_dp4a && std::getenv("Q4_MOD_DP4A") != nullptr && s.fmt == 0 &&
+                   M > 1 && Nv >= 1 && (Kv % 256) == 0 && Kv <= 8192;
+    bool q8_tiled = !use_dp4a && std::getenv("Q4_MOD_TILED") != nullptr && s.fmt == 0 &&
+                    M >= 64 && Nv >= 32 && (Kv % 256) == 0 && Kv <= 8192;
+    bool q8_tiled2 = !use_dp4a && std::getenv("Q4_MOD_TILED2") != nullptr && s.fmt == 0 &&
+                     M >= 64 && Nv >= 1 && (Kv % 256) == 0 && Kv <= 8192;
+    if (q8_dp4a || q8_tiled || q8_tiled2) {
+        qb = Alloc((size_t)M * Kv, "xq");
+        xsb = Alloc((size_t)M * (Kv / 32) * sizeof(float), "xs");
+        xsumb = Alloc((size_t)M * (Kv / 32) * sizeof(float), "xsum");
+    }
+    ace_buffer_t qh = qb ? qb->ace() : nullptr;
+    ace_buffer_t xsh = xsb ? xsb->ace() : nullptr;
+    ace_buffer_t xsumh = xsumb ? xsumb->ace() : nullptr;
+
     auto run_once = [&]() {
-        if (use_dp4a) {
+        if (q8_dp4a || q8_tiled || q8_tiled2) {
+            void* qargs[] = {&Mv, &Kv, xh, qh, xsh, xsumh};
+            int qsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+            Launch(_ace_get_ags_quant_act_i8(), (size_t)Mv * (Kv >> 5), 256,
+                   qargs, qsizes, 6, s.name);
+        }
+        if (q8_tiled2) {
+            int ntiles = (Nv + 31) / 32;
+            int mtiles = (Mv + 63) / 64;
+            void* targs[] = {&Mv, &Nv, &Kv, qh, xsh, wh, bh, yh};
+            int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_dp4a_tiled4(),
+                   (size_t)ntiles * mtiles * 256, 256, targs, tsizes, 8, s.name);
+        } else if (q8_tiled) {
+            int ntiles = (Nv + 31) / 32;
+            int mtiles = (Mv + 63) / 64;
+            void* targs[] = {&Mv, &Nv, &Kv, qh, xsh, wh, bh, yh};
+            int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_dp4a_tiled(), (size_t)ntiles * mtiles * 256, 256,
+                   targs, tsizes, 8, s.name);
+        } else if (q8_dp4a) {
+            int lanes = ags_q8_dp4a_lanes(Nv, Kv);
+            int rows_per_block = (256 / lanes) * 2;
+            int nblk = (Nv + rows_per_block - 1) / rows_per_block;
+            int mblk = (Mv + 7) / 8;
+            void* dargs[] = {&Mv, &Nv, &Kv, &lanes, qh, xsh, wh, bh, yh};
+            int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                            0, 0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_dp4a(), (size_t)nblk * mblk * 256, 256,
+                   dargs, dsizes, 9, s.name);
+        } else if (use_dp4a) {
             void* kargs[] = {&Mv, &Nv, &Kv, xh, wh, yh, sh, &split};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, sizeof(int)};
             Launch(_ace_get_ags_linear_q4k_dp4a(), (size_t)mn * split, 256, kargs, sizes, 8,
@@ -428,6 +478,13 @@ BenchOut BenchDense(const DenseShape& s, int M, int iters, bool verify, bool use
                 Launch(_ace_get_ags_linear_reduce(), (size_t)mn, 256, rargs, rsizes, 6,
                        s.name);
             }
+        } else if (s.fmt == 0 && M > 1 && (Kv % 256) == 0 && Nv >= 256) {
+            int nblk = (Nv + 63) / 64;
+            int mblk = (Mv + 7) / 8;
+            void* targs[] = {&Mv, &Nv, &Kv, xh, wh, bh, yh};
+            int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_tiled(), (size_t)nblk * mblk * 256, 256,
+                   targs, tsizes, 7, s.name);
         } else if (s.fmt == 0 && M == 1 && Kv <= 8192 && (Kv % 32) == 0 &&
                    !std::getenv("Q4_MODNOMERGED")) {
             int R = ags_q8_0_merged_r(Nv, Kv);
@@ -480,6 +537,27 @@ BenchOut BenchDense(const DenseShape& s, int M, int iters, bool verify, bool use
         // row 0 (M==1 is the bench's common case).
         std::vector<float> full((size_t)mn);
         yb->Download(full.data(), full.size() * sizeof(float));
+        if ((q8_tiled || q8_tiled2) && std::getenv("Q4_MOD_CMP")) {
+            std::vector<float> newy = full;
+            int lanes = ags_q8_dp4a_lanes(Nv, Kv);
+            int rows_per_block = (256 / lanes) * 2;
+            int nblk = (Nv + rows_per_block - 1) / rows_per_block;
+            int mblk = (Mv + 7) / 8;
+            void* dargs[] = {&Mv, &Nv, &Kv, &lanes, qh, xsh, wh, bh, yh};
+            int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                            0, 0, 0, 0, 0};
+            Launch(_ace_get_ags_linear_q8_0_dp4a(), (size_t)nblk * mblk * 256, 256,
+                   dargs, dsizes, 9, s.name);
+            modules::SyncFastStream(g_dev);
+            std::vector<float> oldy((size_t)mn);
+            yb->Download(oldy.data(), oldy.size() * sizeof(float));
+            double md = 0.0;
+            for (size_t i = 0; i < oldy.size(); ++i) {
+                double d = std::fabs((double)newy[i] - (double)oldy[i]);
+                if (d > md) md = d;
+            }
+            std::printf("  [cmp] %s tiled-vs-old maxdiff=%.6g\n", s.name, md);
+        }
         for (int r = 0; r < rows; ++r) {
             double ref = RefRowDot(s.fmt, w.data(), nb, r, x.data(), s.k);
             double got = full[r];
@@ -587,6 +665,17 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
     // them; ye_other is aliased to ye (has_other = 0).
     std::unique_ptr<DeviceBuffer> slot_b = Alloc(1024 * sizeof(int), "slot_list");
     std::unique_ptr<DeviceBuffer> scratch_b = Alloc(262144 * sizeof(float), "moe_scratch");
+    const bool use_group = std::getenv("Q4_MOD_GROUP") != nullptr && M >= 16;
+    const bool moe_tiled = std::getenv("Q4_MOD_MOE_TILED") != nullptr;
+    std::unique_ptr<DeviceBuffer> xq_b, xs_b, xsum_b;
+    if (use_group) {
+        size_t max_act_rows = std::max<size_t>((size_t)M, (size_t)M * c.topk);
+        size_t max_d = (size_t)std::max(c.D, c.inter);
+        size_t nrows = (max_act_rows * max_d + 255) / 256;
+        xq_b = Alloc(nrows * 256, "moe_xq");
+        xs_b = Alloc((nrows * 256 / 32) * sizeof(float), "moe_xs");
+        xsum_b = Alloc((nrows * 256 / 32) * sizeof(float), "moe_xsum");
+    }
 
     int m = M, d = c.D, inter = c.inter, topk = c.topk;
     int fg = fmt_gu, fd = fmt_down;
@@ -624,7 +713,7 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
             g_prof[p] += NowMs() - t0;
         }
     };
-    auto run_once = [&]() {
+    auto run_once = [&](bool tiled) {
         for (int m0 = 0; m0 < M; m0 += kMoeChunkM) {
             const int rem = M - m0;
             const int mc = rem < kMoeChunkM ? rem : kMoeChunkM;
@@ -655,6 +744,69 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
             void* guh_c = gu_view->handle();
             void* acth_c = act_view->handle();
             void* yeh_c = ye_view->handle();
+            if (use_group) {
+                ace_buffer_t xqh = xq_b->ace(), xsh = xs_b->ace(), xsumh = xsum_b->ace();
+                timed(0, [&]() {
+                    int mc2 = mc;
+                    void* qa[] = {&mc2, &d, xh_c, xqh, xsh, xsumh};
+                    int qs[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    Launch(_ace_get_ags_moe_quant_i8(), (size_t)mc * (d >> 5), 256,
+                           qa, qs, 6, "moe_quant_x");
+                    void* ga[] = {&mc2, &topk, &e_begin, &e_end, idxh_c, sch};
+                    int gs[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0};
+                    Launch(_ace_get_ags_moe_group(), 256, 256, ga, gs, 6, "moe_group_gu");
+                    int has_pair = 1;
+                    void* a[] = {&mc2, &d, &inter, &topk, &fg, &has_pair,
+                                 xqh, xsh, xsumh, wguh, wguh, guh_c,
+                                 &e_begin, &e_end, &e_shift, sch};
+                    int sz[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0,
+                                sizeof(int), sizeof(int), sizeof(int), 0};
+                    if (tiled) {
+                        Launch(_ace_get_ags_moe_expert_dp4a_tiled(),
+                               (size_t)c.E * ((inter + 31) / 32) * 256, 256,
+                               a, sz, 16, "moe_gu_tiled");
+                    } else {
+                        Launch(_ace_get_ags_moe_expert_dp4a(),
+                               (size_t)c.E * ((inter + 31) / 32) * 256, 256,
+                               a, sz, 16, "moe_gu_dp4a");
+                    }
+                });
+                timed(1, [&]() {
+                    int total = mc * topk * inter;
+                    void* a[] = {&total, &inter, guh_c, acth_c};
+                    int sz[] = {sizeof(int), sizeof(int), 0, 0};
+                    Launch(_ace_get_ags_moe_expert_act(), (size_t)total, 256, a, sz, 4,
+                           "moe_act");
+                });
+                timed(2, [&]() {
+                    int mc2 = mc;
+                    int pairs = mc * topk;
+                    void* qa[] = {&pairs, &inter, acth_c, xqh, xsh, xsumh};
+                    int qs[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    Launch(_ace_get_ags_moe_quant_i8(), (size_t)pairs * (inter >> 5), 256,
+                           qa, qs, 6, "moe_quant_act");
+                    void* ga[] = {&mc2, &topk, &e_begin, &e_end, idxh_c, sch};
+                    int gs[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0};
+                    Launch(_ace_get_ags_moe_group(), 256, 256, ga, gs, 6, "moe_group_down");
+                    int has_pair = 0;
+                    void* a[] = {&mc2, &inter, &d, &topk, &fd, &has_pair,
+                                 xqh, xsh, xsumh, wdnh, wdnh, yeh_c,
+                                 &e_begin, &e_end, &e_shift, sch};
+                    int sz[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0,
+                                sizeof(int), sizeof(int), sizeof(int), 0};
+                    if (tiled) {
+                        Launch(_ace_get_ags_moe_expert_dp4a_tiled(),
+                               (size_t)c.E * ((d + 63) / 64) * 256, 256,
+                               a, sz, 16, "moe_down_tiled");
+                    } else {
+                        Launch(_ace_get_ags_moe_expert_dp4a(),
+                               (size_t)c.E * ((d + 31) / 32) * 256, 256,
+                               a, sz, 16, "moe_down_dp4a");
+                    }
+                });
+            } else {
             timed(0, [&]() {
                 int mc2 = mc;
                 void* a[] = {&mc2, &d, &inter, &topk, &fg, xh_c, idxh_c, wguh, wguh, guh_c,
@@ -713,6 +865,7 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
                            a, sz, 16, "moe_down");
                 }
             });
+            }
         }
         timed(3, [&]() {
             // ye_other is aliased to ye; has_other = 0 so the kernel skips it.
@@ -724,14 +877,14 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
         });
     };
 
-    run_once();
+    run_once(moe_tiled);
     modules::SyncFastStream(g_dev);
     modules::SyncFastStream(g_dev);
 
     MoeResult out;
     if (prof) { g_prof[0] = g_prof[1] = g_prof[2] = g_prof[3] = 0.0; }
     double t0 = NowMs();
-    for (int i = 0; i < iters; ++i) run_once();
+    for (int i = 0; i < iters; ++i) run_once(moe_tiled);
     modules::SyncFastStream(g_dev);
     double t1 = NowMs();
     out.total_ms = (t1 - t0) / iters;
@@ -746,6 +899,51 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
     double dn_expert_bytes = (double)c.topk * (double)(dn_bytes / dn_rows);
     out.gu_gbs = (gu_expert_bytes + dn_expert_bytes) / (out.total_ms / 1000.0) / 1e9;
 
+    if (verify && use_group && moe_tiled && M > 1) {
+        size_t ye_n = ye_c->bytes() / sizeof(float);
+        size_t gu_n = gu_c->bytes() / sizeof(float);
+        std::vector<float> tiled_ye(ye_n), tiled_gu(gu_n);
+        ye_c->Download(tiled_ye.data(), tiled_ye.size() * sizeof(float));
+        gu_c->Download(tiled_gu.data(), tiled_gu.size() * sizeof(float));
+        run_once(false);
+        modules::SyncFastStream(g_dev);
+        std::vector<float> old_ye(ye_n), old_gu(gu_n);
+        ye_c->Download(old_ye.data(), old_ye.size() * sizeof(float));
+        gu_c->Download(old_gu.data(), old_gu.size() * sizeof(float));
+        double md_ye = 0.0, mr_ye = 0.0, md_gu = 0.0, mr_gu = 0.0;
+        double norm_ye = 0.0, diffn_ye = 0.0, norm_gu = 0.0, diffn_gu = 0.0;
+        double max_ye = 0.0, max_gu = 0.0;
+        for (size_t i = 0; i < ye_n; ++i) {
+            double ad = std::fabs((double)tiled_ye[i] - (double)old_ye[i]);
+            if (ad > md_ye) md_ye = ad;
+            double av = std::fabs((double)old_ye[i]);
+            if (av > max_ye) max_ye = av;
+            norm_ye += av * av;
+            diffn_ye += ad * ad;
+            double den = av;
+            if (den > 1e-6) {
+                double r = ad / den;
+                if (r > mr_ye) mr_ye = r;
+            }
+        }
+        for (size_t i = 0; i < gu_n; ++i) {
+            double ad = std::fabs((double)tiled_gu[i] - (double)old_gu[i]);
+            if (ad > md_gu) md_gu = ad;
+            double av = std::fabs((double)old_gu[i]);
+            if (av > max_gu) max_gu = av;
+            norm_gu += av * av;
+            diffn_gu += ad * ad;
+            double den = av;
+            if (den > 1e-6) {
+                double r = ad / den;
+                if (r > mr_gu) mr_gu = r;
+            }
+        }
+        std::printf("  [moe-cmp] M=%d gu maxabs=%.3e maxval=%.3e rmsratio=%.3e maxrel=%.3e"
+                    " ye maxabs=%.3e maxval=%.3e rmsratio=%.3e maxrel=%.3e\n",
+                    M, md_gu, max_gu, std::sqrt(diffn_gu / (norm_gu + 1e-300)), mr_gu,
+                    md_ye, max_ye, std::sqrt(diffn_ye / (norm_ye + 1e-300)), mr_ye);
+    }
     if (verify && M == 1) {
         // Check merge output y[0..D) against the host reference chain.
         // NOTE: the bench passes the same buffer as w_gate and w_up (saves
@@ -892,7 +1090,7 @@ int main(int argc, char** argv) {
         RunVerify();
         return 0;
     }
-    bool verify = (mode == "all");
+    bool verify = (mode == "all" || std::getenv("Q4_MODVERIFY") != nullptr);
 
     if (mode == "all" || mode == "gemm") {
         std::printf("\n== decode dense GEMMs (M=1, sync timing) ==\n");
@@ -900,9 +1098,13 @@ int main(int argc, char** argv) {
                     "cnt", "ms", "GB/s", "step_ms");
         double step_total = 0.0;
         double step_bytes = 0.0;
+        int M_dense = 1;
+        if (const char* mm = std::getenv("Q4_MOD_M")) M_dense = std::atoi(mm);
         for (const auto& s : kDecodeShapes) {
             int iters = (int64_t)s.n * s.k > 100000000 ? 10 : 50;
-            BenchOut o = BenchDense(s, 1, iters, verify && s.k <= 4096, false);
+            if (M_dense > 1) iters = (int64_t)s.n * s.k * M_dense > 100000000000LL ? 1 : 2;
+            if (M_dense > 1 && std::string(s.name) == "hcsub_inject") continue;
+            BenchOut o = BenchDense(s, M_dense, iters, verify && s.k <= 4096, false);
             double step = o.ms * s.count;
             step_total += step;
             step_bytes += (double)s.n * ((s.k + 31) / 32) * 34 * s.count;
@@ -966,8 +1168,11 @@ int main(int argc, char** argv) {
             {"gu_q5k_dn_q6k", 3, 4, 8},
         };
         double moe_total = 0.0;
+        int moe_M = 1;
+        if (const char* mm = std::getenv("Q4_MOD_MOE_M")) moe_M = std::atoi(mm);
         for (const auto& g : groups) {
-            MoeResult r = BenchMoe(1, g.fmt_gu, g.fmt_down, 30, verify);
+            int mi = moe_M > 1 ? 2 : 30;
+            MoeResult r = BenchMoe(moe_M, g.fmt_gu, g.fmt_down, mi, verify);
             double step = r.total_ms * g.layers;
             moe_total += step;
             std::printf("%-18s %8.4f ms/layer  %8.1f GB/s  x%d = %8.3f ms", g.name,

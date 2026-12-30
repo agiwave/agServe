@@ -243,7 +243,11 @@ private:
         std::unique_ptr<DeviceBuffer> moe_scratch;
         std::unique_ptr<DeviceBuffer> sh_g, sh_u, sh_a, sh_y;
         std::unique_ptr<DeviceBuffer> ple_emb, ple_key, ple_val, ple_gv, ple_gvn;
-        std::unique_ptr<DeviceBuffer> scratch, zero_bias, logits;
+        std::unique_ptr<DeviceBuffer> scratch, zero_bias, logits, head_in;
+        // Int8 activation quantization scratch shared by dense dp4a GEMMs and
+        // (later) grouped dp4a expert kernels. q bytes cover the largest K per
+        // token (8192); scales/sums cover K/32 blocks per token.
+        std::unique_ptr<DeviceBuffer> gemm_xq, gemm_xs, gemm_xsum;
         // Staging pool for host-resident weights that exceed the VRAM budget.
         // A kernel dispatch may read several host-resident weights at once (MoE
         // gate+up; PLE/GDN/QSA each stage four norm/conv tensors), so staging
@@ -310,13 +314,20 @@ private:
                           const Q4Tensor& inject, const Q4Tensor& up,
                           DeviceBuffer* x_out);
     core::Status RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y);
-    core::Status RunGdn(int gdn_ord, int m);
-    core::Status RunQsa(int qsa_ord, int m);
+    core::Status RunGdn(int gdn_ord, int m, int n_batch_seqs);
+    core::Status RunQsa(int qsa_ord, int m, int n_batch_seqs);
     core::Status RunMoe(int m, const Q4Layer& lw);
-    core::Status RunPle(int m, const Q4Layer& lw);
+    core::Status RunPle(int m, int n_batch_seqs, const Q4Layer& lw);
     core::Status RunWave(int m, const std::vector<int32_t>& tokens,
                          const std::vector<int32_t>& positions,
+                         const std::vector<int32_t>& seq_ids_wave,
+                         const std::vector<int32_t>& token_locals,
                          const std::vector<int32_t>& state_slots,
+                         int n_batch_seqs,
+                         const std::vector<int32_t>& seq_state_slots,
+                         const std::vector<int32_t>& seq_tok_start,
+                         const std::vector<int32_t>& seq_tok_count,
+                         const std::vector<int32_t>& sample_rows_wave,
                          std::vector<Qwen4SlotState>& slots);
 };
 

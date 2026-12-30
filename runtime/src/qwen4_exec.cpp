@@ -70,6 +70,9 @@ struct PhaseClock {
     }
 };
 
+double g_op_time[32] = {0};
+long g_op_count[32] = {0};
+
 void DequantIq4NlRow(const uint8_t* src, float* dst, int n_heads, int head_dim) {
     int blocks = head_dim / 32;
     int row_bytes = blocks * 18;
@@ -161,6 +164,17 @@ Status Qwen4Executor::CallOp(int dev, OpCode op, const void* args) {
     call.op = op;
     call.device = reinterpret_cast<core::DeviceHandle>(Dev(dev).handle);
     call.args = args;
+    if (TimingOn()) {
+        auto t0 = std::chrono::steady_clock::now();
+        Status st = mod->Execute(call);
+        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        int oi = static_cast<int>(op);
+        if (oi >= 0 && oi < 32) {
+            g_op_time[oi] += dt;
+            g_op_count[oi] += 1;
+        }
+        return st;
+    }
     return mod->Execute(call);
 }
 
@@ -222,6 +236,9 @@ Status Qwen4Executor::RunGemm(int m, int n, int k, const Q4Tensor& w,
     args.bias = wsd.zero_bias->handle();
     args.y = y->handle();
     args.scratch = wsd.scratch->handle();
+    args.xq = wsd.gemm_xq->handle();
+    args.xs = wsd.gemm_xs->handle();
+    args.xsum = wsd.gemm_xsum->handle();
     args.m = m;
     args.n = n;
     args.k = k;
@@ -252,12 +269,17 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (place.devices.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 executor requires a device");
     }
-    // Opt-in asynchronous launch mode (AGSERVE_ASYNC_LAUNCH=1): kernels are
-    // enqueued on per-device fast streams and the host only syncs at
-    // buffer readback/copy points, removing the per-launch round trip that
-    // dominates small-batch decode on GPU devices.
-    if (const char* async_env = std::getenv("AGSERVE_ASYNC_LAUNCH")) {
-        if (std::atoi(async_env) == 1) modules::EnableAsyncLaunch(true);
+    // Asynchronous launch mode is the default: kernels are enqueued on
+    // per-device fast streams and the host only syncs at buffer readback or
+    // copy points, removing the per-launch round trip that dominates
+    // small-batch decode on GPU devices. AGSERVE_ASYNC_LAUNCH=0 opts out for
+    // debugging.
+    {
+        bool want_async = true;
+        if (const char* async_env = std::getenv("AGSERVE_ASYNC_LAUNCH")) {
+            want_async = (std::atoi(async_env) != 0);
+        }
+        modules::EnableAsyncLaunch(want_async);
     }
     auto exec = std::unique_ptr<Qwen4Executor>(new Qwen4Executor(model, place, kv));
     exec->max_tokens_ = max_tokens;
@@ -388,10 +410,18 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gvn)).ok()) return st;
 
     if (!(st = F(16384, &w.scratch)).ok()) return st;
+    {
+        const size_t qk_max = 8192;
+        const size_t qblocks = qk_max / 32;
+        if (!(st = A(static_cast<size_t>(M) * qk_max, &w.gemm_xq)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * qblocks, &w.gemm_xs)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * qblocks, &w.gemm_xsum)).ok()) return st;
+    }
     if (!(st = F(cfg.vocab, &w.zero_bias)).ok()) return st;
     st = w.zero_bias->Zero();
     if (!st.ok()) return st;
     if (!(st = F(static_cast<size_t>(nb) * cfg.vocab, &w.logits)).ok()) return st;
+    if (!(st = F(static_cast<size_t>(nb) * D, &w.head_in)).ok()) return st;
     if (dev == 0 && place.mode == Qwen4Placement::Mode::kHotCold) {
         if (!(st = F(static_cast<size_t>(M) * cfg.top_k * D, &w.ye_other)).ok()) return st;
     }
@@ -485,7 +515,7 @@ Status Qwen4Executor::PreparePleEmbeddings(const std::vector<int32_t>& tokens,
     return ws_[0].ple_emb->Upload(emb.data(), emb.size() * sizeof(float));
 }
 
-Status Qwen4Executor::RunPle(int m, const Q4Layer& lw) {
+Status Qwen4Executor::RunPle(int m, int n_batch_seqs, const Q4Layer& lw) {
     const Qwen4Config& cfg = model_.cfg;
     Status st = RunGemm(m, cfg.hc_dim, cfg.ple_dim, lw.ple_key, *ws_[0].ple_emb, ws_[0].ple_key.get());
     if (!st.ok()) return st;
@@ -519,7 +549,7 @@ Status Qwen4Executor::RunPle(int m, const Q4Layer& lw) {
     args.d = cfg.hidden;
     args.hc = cfg.hc;
     args.hist_stride = ple_hist_stride_;
-    args.n_batch_seqs = m;
+    args.n_batch_seqs = n_batch_seqs;
     args.eps = cfg.eps;
     args.kind = 0;
     st = CallOp(0, OpCode::kPerLayerEmbedding, &args);
@@ -548,7 +578,13 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     args.b = norm_b->handle();
     args.out = ws_[0].hn->handle();
     args.kind = 1;
+    auto ht0 = std::chrono::steady_clock::now();
     Status st = CallOp(0, OpCode::kHyperConnection, &args);
+    if (std::getenv("Q4_HC_TIMING")) {
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ht0).count();
+        std::fprintf(stderr, "[hc-m=%d] kind=1 %.3fms\n", m, ms);
+    }
     if (!st.ok()) return st;
     // HC down (n=hc_rank) and inject (n=hc) share the same activation hn and
     // K=hc_dim; fuse them into one Q8_0 GEMV launch (saves ~80 launches/step).
@@ -594,7 +630,13 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     args.kind = 2;
     args.a = nullptr;
     args.out = ws_[0].t->handle();
+    auto ht1 = std::chrono::steady_clock::now();
     st = CallOp(0, OpCode::kHyperConnection, &args);
+    if (std::getenv("Q4_HC_TIMING")) {
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ht1).count();
+        std::fprintf(stderr, "[hc-m=%d] kind=2 %.3fms\n", m, ms);
+    }
     if (!st.ok()) return st;
     st = RunGemm(m, cfg.hc_dim, cfg.hc_rank, up, *ws_[0].t, ws_[0].u.get());
     if (!st.ok()) return st;
@@ -602,7 +644,13 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     args.a = ws_[0].u->handle();
     args.b = ws_[0].hn->handle();
     args.out = x_out->handle();
+    auto ht2 = std::chrono::steady_clock::now();
     st = CallOp(0, OpCode::kHyperConnection, &args);
+    if (std::getenv("Q4_HC_TIMING")) {
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ht2).count();
+        std::fprintf(stderr, "[hc-m=%d] kind=3 %.3fms\n", m, ms);
+    }
     return st;
 }
 
@@ -619,7 +667,7 @@ Status Qwen4Executor::RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y)
     return CallOp(0, OpCode::kHyperConnection, &args);
 }
 
-Status Qwen4Executor::RunGdn(int gdn_ord, int m) {
+Status Qwen4Executor::RunGdn(int gdn_ord, int m, int n_batch_seqs) {
     const Qwen4Config& cfg = model_.cfg;
     const Q4Layer& lw = model_.layers[static_cast<size_t>(gdn_layers_[static_cast<size_t>(gdn_ord)])];
     int C = cfg.gdn_conv_dim;
@@ -642,7 +690,7 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m) {
     args.tap = cfg.gdn_tap;
     args.hist_stride = gdn_hist_stride_;
     args.state_stride = gdn_state_stride_;
-    args.n_batch_seqs = m;
+    args.n_batch_seqs = n_batch_seqs;
     args.eps = cfg.eps;
     args.qkv = ws_[0].qkv->handle();
     args.h = ws_[0].gdn_h->handle();
@@ -672,28 +720,21 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m) {
     args.seq_tok_start = ws_[0].seq_tok_start->handle();
     args.seq_tok_count = ws_[0].seq_tok_count->handle();
 
-    args.kind = 0;  // conv + silu
-    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
-    if (!st.ok()) return st;
-    args.kind = 1;  // l2 over q/k heads
-    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
-    if (!st.ok()) return st;
-    args.kind = 2;  // hist_upd
-    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
-    if (!st.ok()) return st;
-    args.kind = 3;  // gates
-    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
-    if (!st.ok()) return st;
-    args.kind = 4;  // state_step
-    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
-    if (!st.ok()) return st;
-    args.kind = 5;  // out_norm -> ws_[0].y
-    st = CallOp(0, OpCode::kGatedDeltaNet, &args);
-    if (!st.ok()) return st;
+    for (int gk = 0; gk < 6; ++gk) {
+        args.kind = gk;
+        auto gt0 = std::chrono::steady_clock::now();
+        st = CallOp(0, OpCode::kGatedDeltaNet, &args);
+        if (std::getenv("Q4_GDN_TIMING")) {
+            double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - gt0).count();
+            std::fprintf(stderr, "[gdn-m=%d] kind=%d %.3fms\n", m, gk, ms);
+        }
+        if (!st.ok()) return st;
+    }
     return RunGemm(m, cfg.hidden, hv * S, lw.ssm_out, *ws_[0].y, ws_[0].mixer_out.get());
 }
 
-Status Qwen4Executor::RunQsa(int qsa_ord, int m) {
+Status Qwen4Executor::RunQsa(int qsa_ord, int m, int n_batch_seqs) {
     const Qwen4Config& cfg = model_.cfg;
     const Q4Layer& lw = model_.layers[static_cast<size_t>(qsa_layers_[static_cast<size_t>(qsa_ord)])];
     int qsa_out_dim = cfg.qsa_heads * cfg.qsa_head_dim;
@@ -722,7 +763,7 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m) {
     a.block_size = block_size_;
     a.max_blocks = max_blocks_per_seq_;
     a.width_cap = width_cap_;
-    a.n_batch_seqs = m;
+    a.n_batch_seqs = n_batch_seqs;
     a.state_stride = idx_state_stride_;
     a.tail_offset = tail_offset_;
     a.dead_offset = dead_offset_;
@@ -773,7 +814,13 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m) {
     static const int kOrder[] = {0, 2, 1, 3, 4, 5, 6, 7, 8};
     for (int kind : kOrder) {
         a.kind = kind;
+        auto t0 = std::chrono::steady_clock::now();
         st = CallOp(0, OpCode::kSparseAttention, &a);
+        if (std::getenv("Q4_QSA_TIMING")) {
+            double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[qsa-m=%d] kind=%d %.3fms\n", m, kind, ms);
+        }
         if (!st.ok()) return st;
     }
     return RunGemm(m, cfg.hidden, qsa_out_dim, lw.attn_output, *ws_[0].qsa_out, ws_[0].mixer_out.get());
@@ -874,33 +921,47 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         for (const Q4ExpertSlice& sl : lw.expert_slices) {
             int dev = sl.device;
             Workspace& wd = ws_[static_cast<size_t>(dev)];
-            auto x_view = dev == 0
+            // Single-chunk case (m <= kChunkM, the common decode and normal
+            // prefill path): all five buffers start at row 0, so pass the
+            // owning buffers directly instead of allocating six temporary
+            // view wrappers per layer.
+            const bool direct = (m0 == 0 && mc == m);
+            std::unique_ptr<DeviceBuffer> x_view, idx_view, gu_view, act_view, ye_view;
+            if (direct) {
+                args.x = (dev == 0 ? ws_[0].y : wd.y)->handle();
+                args.idx = (dev == 0 ? ws_[0].moe_idx : wd.moe_idx)->handle();
+                args.gu = wd.moe_chunk_buf[2]->handle();
+                args.act = wd.moe_chunk_buf[3]->handle();
+                args.ye = wd.moe_chunk_buf[4]->handle();
+            } else {
+                x_view = dev == 0
                               ? ws_[0].y->View(static_cast<size_t>(m0) * y_row_bytes,
                                                static_cast<size_t>(mc) * y_row_bytes)
                               : wd.y->View(static_cast<size_t>(m0) * y_row_bytes,
                                            static_cast<size_t>(mc) * y_row_bytes);
-            auto idx_view = dev == 0
+                idx_view = dev == 0
                                 ? ws_[0].moe_idx->View(static_cast<size_t>(m0) * idx_row_bytes,
                                                        static_cast<size_t>(mc) * idx_row_bytes)
                                 : wd.moe_idx->View(static_cast<size_t>(m0) * idx_row_bytes,
                                                    static_cast<size_t>(mc) * idx_row_bytes);
-            auto gu_view = wd.moe_chunk_buf[2]->View(
-                chunk_off * static_cast<size_t>(kChunkM) * gu_row_bytes,
-                static_cast<size_t>(mc) * gu_row_bytes);
-            auto act_view = wd.moe_chunk_buf[3]->View(
-                chunk_off * static_cast<size_t>(kChunkM) * act_row_bytes,
-                static_cast<size_t>(mc) * act_row_bytes);
-            auto ye_view = wd.moe_chunk_buf[4]->View(
-                chunk_off * static_cast<size_t>(kChunkM) * ye_row_bytes,
-                static_cast<size_t>(mc) * ye_row_bytes);
-            if (!x_view || !idx_view || !gu_view || !act_view || !ye_view) {
-                return Status::Error(StatusCode::kInternal, "RunMoe: chunk view alloc failed");
+                gu_view = wd.moe_chunk_buf[2]->View(
+                    chunk_off * static_cast<size_t>(kChunkM) * gu_row_bytes,
+                    static_cast<size_t>(mc) * gu_row_bytes);
+                act_view = wd.moe_chunk_buf[3]->View(
+                    chunk_off * static_cast<size_t>(kChunkM) * act_row_bytes,
+                    static_cast<size_t>(mc) * act_row_bytes);
+                ye_view = wd.moe_chunk_buf[4]->View(
+                    chunk_off * static_cast<size_t>(kChunkM) * ye_row_bytes,
+                    static_cast<size_t>(mc) * ye_row_bytes);
+                if (!x_view || !idx_view || !gu_view || !act_view || !ye_view) {
+                    return Status::Error(StatusCode::kInternal, "RunMoe: chunk view alloc failed");
+                }
+                args.x = x_view->handle();
+                args.idx = idx_view->handle();
+                args.gu = gu_view->handle();
+                args.act = act_view->handle();
+                args.ye = ye_view->handle();
             }
-            args.x = x_view->handle();
-            args.idx = idx_view->handle();
-            args.gu = gu_view->handle();
-            args.act = act_view->handle();
-            args.ye = ye_view->handle();
             // Split-K scratch lives on the owning device's workspace. With
             // chunked dispatch the module never sees items >= its threshold
             // on long prefill, so this buffer stays untouched (its capacity
@@ -908,6 +969,9 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             // m=8192); decode keeps the single-pass kernel regardless.
             args.moe_scratch = wd.moe_scratch->handle();
             args.moe_split_threshold = core::kMoeSplitThreshold;
+            args.xq = wd.gemm_xq->handle();
+            args.xs = wd.gemm_xs->handle();
+            args.xsum = wd.gemm_xsum->handle();
             args.expert_begin = sl.expert_begin;
             args.expert_end = sl.expert_end;
             args.expert_shift = sl.expert_shift;
@@ -937,13 +1001,25 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             args.kind = 1;
             {
                 PhaseClock c(gu_acc);
+                auto mt0 = std::chrono::steady_clock::now();
                 Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+                if (std::getenv("Q4_MOE_TIMING")) {
+                    double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - mt0).count();
+                    std::fprintf(stderr, "[moe-m=%d] kind=1 %.3fms\n", m, ms);
+                }
                 if (!st.ok()) return st;
             }
             args.kind = 2;
             {
                 PhaseClock c(gu_acc);
+                auto mt0 = std::chrono::steady_clock::now();
                 Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+                if (std::getenv("Q4_MOE_TIMING")) {
+                    double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - mt0).count();
+                    std::fprintf(stderr, "[moe-m=%d] kind=2 %.3fms\n", m, ms);
+                }
                 if (!st.ok()) return st;
             }
             args.kind = 3;
@@ -953,18 +1029,26 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             args.w_down_exps = down_w->handle();
             {
                 PhaseClock c(down_acc);
+                auto mt0 = std::chrono::steady_clock::now();
                 Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+                if (std::getenv("Q4_MOE_TIMING")) {
+                    double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - mt0).count();
+                    std::fprintf(stderr, "[moe-m=%d] kind=3 %.3fms\n", m, ms);
+                }
                 if (!st.ok()) return st;
             }
         }
-        // The chunk's per-device views go out of scope at the end of this
-        // iteration. Sync the devices they reference so the enqueued kernels
-        // (synchronous by default, or on a fast stream under async launch)
-        // finish before the views are freed. No-op in synchronous mode.
-        for (const Q4ExpertSlice& sl : lw.expert_slices) {
-            modules::SyncFastStream(Dev(sl.device).handle);
+        // Views go out of scope at the end of this iteration. Only async
+        // launch needs a drain here; synchronous launches have already
+        // completed, so the per-layer stream sync was pure overhead (~8 ms
+        // per decode step across 40 layers).
+        if (modules::AsyncLaunchEnabled()) {
+            for (const Q4ExpertSlice& sl : lw.expert_slices) {
+                modules::SyncFastStream(Dev(sl.device).handle);
+            }
+            modules::SyncFastStream(Dev(0).handle);
         }
-        modules::SyncFastStream(Dev(0).handle);
     }
 
     // hot_cold: gather the peer-device expert partials into the full-batch
@@ -1029,7 +1113,14 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
 
 Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                               const std::vector<int32_t>& positions,
+                              const std::vector<int32_t>& seq_ids_wave,
+                              const std::vector<int32_t>& token_locals,
                               const std::vector<int32_t>& state_slots,
+                              int n_batch_seqs,
+                              const std::vector<int32_t>& seq_state_slots,
+                              const std::vector<int32_t>& seq_tok_start,
+                              const std::vector<int32_t>& seq_tok_count,
+                              const std::vector<int32_t>& sample_rows_wave,
                               std::vector<Qwen4SlotState>& slots) {
     const Qwen4Config& cfg = model_.cfg;
     const bool timing = TimingOn();
@@ -1038,22 +1129,19 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     PhaseTiming& pt = Pt();
     if (timing) {
         pt = PhaseTiming{};  // reset per-wave accumulators
+        for (int i = 0; i < 32; ++i) { g_op_time[i] = 0; g_op_count[i] = 0; }
     }
     PhaseClock total_clock(&pt.total);
     {
         PhaseClock c(&pt.upload);
     AGSERVE_RETURN_IF_ERROR(ws_[0].tokens->Upload(tokens.data(), tokens.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].positions->Upload(positions.data(), positions.size() * sizeof(int32_t)));
-    std::vector<int32_t> seq_local(static_cast<size_t>(m));
-    std::vector<int32_t> tok_local(static_cast<size_t>(m), 0);
-    std::vector<int32_t> ones(static_cast<size_t>(m), 1);
-    for (int i = 0; i < m; ++i) seq_local[static_cast<size_t>(i)] = i;
-    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_ids->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_ids->Upload(seq_ids_wave.data(), seq_ids_wave.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].token_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_[0].token_local->Upload(tok_local.data(), tok_local.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_start->Upload(seq_local.data(), seq_local.size() * sizeof(int32_t)));
-    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_count->Upload(ones.data(), ones.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].token_local->Upload(token_locals.data(), token_locals.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_state_slot->Upload(seq_state_slots.data(), seq_state_slots.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_start->Upload(seq_tok_start.data(), seq_tok_start.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_count->Upload(seq_tok_count.data(), seq_tok_count.size() * sizeof(int32_t)));
     }  // phase: upload
 
     {
@@ -1077,7 +1165,7 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
         const Q4Layer& lw = model_.layers[static_cast<size_t>(l)];
         if (l == cfg.ple_layer) {
             PhaseClock c(&pt.ple);
-            AGSERVE_RETURN_IF_ERROR(RunPle(m, lw));
+            AGSERVE_RETURN_IF_ERROR(RunPle(m, n_batch_seqs, lw));
         }
         {
             PhaseClock c(&pt.hcsub_attn);
@@ -1087,9 +1175,9 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
         {
             PhaseClock c(&pt.attn_core);
             if (lw.is_qsa) {
-                AGSERVE_RETURN_IF_ERROR(RunQsa(qsa_ord_[static_cast<size_t>(l)], m));
+                AGSERVE_RETURN_IF_ERROR(RunQsa(qsa_ord_[static_cast<size_t>(l)], m, n_batch_seqs));
             } else {
-                AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m));
+                AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m, n_batch_seqs));
             }
         }
         {
@@ -1119,13 +1207,56 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
         return ws_[0].logits->Zero();
     }
 
-    // Final output hyper-connection: norm + down + up + mix (no inject).
-    {
+    // Final output hyper-connection + LM head only for rows that need logits.
+    // A long prefill chunk that does not finish a sequence needs none: this
+    // avoids reading the 540 MB LM-head weights for every intermediate chunk.
+    if (!sample_rows_wave.empty()) {
         PhaseClock c(&pt.head);
+        const int s = static_cast<int>(sample_rows_wave.size());
+        if (s > max_seqs_) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "Qwen4 wave has more sampled rows than sequence slots");
+        }
         AGSERVE_RETURN_IF_ERROR(RunHcSub(m, model_.output_hc_norm, model_.output_hc_down,
                                          empty, model_.output_hc_up, ws_[0].y.get()));
-        Status st = RunGemm(m, cfg.vocab, cfg.hidden, model_.output, *ws_[0].y, ws_[0].logits.get());
-        if (!st.ok()) return st;
+        bool contiguous0 = true;
+        for (int i = 0; i < s; ++i) {
+            if (sample_rows_wave[static_cast<size_t>(i)] != i) {
+                contiguous0 = false;
+                break;
+            }
+        }
+        if (contiguous0) {
+            Status st = RunGemm(s, cfg.vocab, cfg.hidden, model_.output, *ws_[0].y,
+                                ws_[0].logits.get());
+            if (!st.ok()) return st;
+        } else {
+            std::vector<std::unique_ptr<DeviceBuffer>> keep_views;
+            const size_t row_bytes = static_cast<size_t>(cfg.hidden) * sizeof(float);
+            for (int i = 0; i < s; ++i) {
+                const int row = sample_rows_wave[static_cast<size_t>(i)];
+                if (row < 0 || row >= m) {
+                    return Status::Error(StatusCode::kInvalidArgument,
+                                         "Qwen4 sampled row out of range");
+                }
+                auto src = ws_[0].y->View(static_cast<size_t>(row) * row_bytes, row_bytes);
+                auto dst = ws_[0].head_in->View(static_cast<size_t>(i) * row_bytes, row_bytes);
+                if (!src || !dst) {
+                    return Status::Error(StatusCode::kInternal, "Qwen4 head gather view failed");
+                }
+                AGSERVE_RETURN_IF_ERROR(dst->CopyFrom(*src, row_bytes));
+                keep_views.push_back(std::move(src));
+                keep_views.push_back(std::move(dst));
+            }
+            Status st = RunGemm(s, cfg.vocab, cfg.hidden, model_.output, *ws_[0].head_in,
+                                ws_[0].logits.get());
+            if (!st.ok()) return st;
+            // Views are freed when this scope ends; make sure async copies that
+            // referenced them have completed first.
+            if (modules::AsyncLaunchEnabled()) {
+                modules::SyncFastStream(Dev(0).handle);
+            }
+        }
     }
 
     if (timing) {
@@ -1142,6 +1273,13 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
             pt.moe * 1e3, pt.moe_router * 1e3, gpu_slice * 1e3, pt.moe_slice_gpu_gu * 1e3,
             pt.moe_slice_gpu_down * 1e3, pt.moe_slice_cpu * 1e3,
             pt.moe_copy * 1e3, pt.moe_merge * 1e3, pt.head * 1e3);
+        for (int i = 0; i < 32; ++i) {
+            if (g_op_count[i] > 0) {
+                std::fprintf(stderr, "[q4-op] %s count=%ld total=%.1fms avg=%.3fms\n",
+                             core::OpCodeName(static_cast<OpCode>(i)), g_op_count[i],
+                             g_op_time[i] * 1e3, g_op_time[i] * 1e3 / g_op_count[i]);
+            }
+        }
         ++Pt().wave;
     }
     return Status::Ok();
@@ -1163,78 +1301,89 @@ Status Qwen4Executor::ForwardBatch(
     }
     const Qwen4Config& cfg = model_.cfg;
     // Partition tokens by batch-local sequence, preserving chronological order.
+    // A single wave now carries every token of the batch: sequences are packed
+    // contiguously (seq_id q owns rows [seq_start[q], seq_start[q]+count[q])),
+    // so linear projections batch across all tokens and the few stateful
+    // recurrences advance a sequence's tokens in order inside their kernel.
     std::vector<std::vector<int>> seq_tokens(static_cast<size_t>(n_batch_seqs));
-    std::vector<int> seq_slot(static_cast<size_t>(n_batch_seqs), -1);
     for (int t = 0; t < m; ++t) {
         int s = seq_ids[static_cast<size_t>(t)];
         if (s < 0 || s >= n_batch_seqs) {
             return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid seq_id");
         }
         seq_tokens[static_cast<size_t>(s)].push_back(t);
-        if (seq_slot[static_cast<size_t>(s)] < 0) {
-            seq_slot[static_cast<size_t>(s)] = state_slots[static_cast<size_t>(t)];
-        }
     }
-    int max_len = 0;
-    for (const auto& v : seq_tokens) max_len = std::max(max_len, static_cast<int>(v.size()));
-
-    // Map each sample row to (wave step, wave-local row).
-    int s = static_cast<int>(sample_rows.size());
-    std::vector<std::pair<int, int>> sample_at(static_cast<size_t>(s), {-1, -1});
-    for (int i = 0; i < s; ++i) {
-        int t = sample_rows[static_cast<size_t>(i)];
-        int seq = seq_ids[static_cast<size_t>(t)];
-        if (seq < 0 || seq >= n_batch_seqs) continue;
-        const auto& v = seq_tokens[static_cast<size_t>(seq)];
-        for (int k = 0; k < static_cast<int>(v.size()); ++k) {
-            if (v[static_cast<size_t>(k)] == t) {
-                sample_at[static_cast<size_t>(i)] = {k, seq};
-                break;
-            }
-        }
+    std::vector<int> active_seq;
+    for (int s = 0; s < n_batch_seqs; ++s) {
+        if (!seq_tokens[static_cast<size_t>(s)].empty()) active_seq.push_back(s);
     }
-    logits_out->assign(static_cast<size_t>(s) * cfg.vocab, 0.0f);
-
-    // A "wave" holds at most one token per sequence so that sequential stateful
-    // recurrences (GDN state, PLE conv history, QSA indexer tail/pooled) are
-    // exact while linear projections still batch across all sequences.
-    for (int step = 0; step < max_len; ++step) {
-        std::vector<int32_t> w_tok, w_pos, w_slot, w_bt;
-        std::vector<int> w_seq;
-        for (int seq = 0; seq < n_batch_seqs; ++seq) {
-            if (step >= static_cast<int>(seq_tokens[static_cast<size_t>(seq)].size())) continue;
-            int t = seq_tokens[static_cast<size_t>(seq)][static_cast<size_t>(step)];
+    const int nb_active = static_cast<int>(active_seq.size());
+    std::vector<int32_t> w_tok, w_pos, w_slot, w_seq_ids, w_local;
+    std::vector<int32_t> seq_slots(static_cast<size_t>(nb_active));
+    std::vector<int32_t> seq_start(static_cast<size_t>(nb_active));
+    std::vector<int32_t> seq_count(static_cast<size_t>(nb_active));
+    std::vector<int32_t> w_bt(static_cast<size_t>(nb_active) * max_blocks_per_seq_);
+    std::vector<int> tok_to_row(static_cast<size_t>(m), -1);
+    w_tok.reserve(static_cast<size_t>(m));
+    w_pos.reserve(static_cast<size_t>(m));
+    w_slot.reserve(static_cast<size_t>(m));
+    w_seq_ids.reserve(static_cast<size_t>(m));
+    w_local.reserve(static_cast<size_t>(m));
+    for (int q = 0; q < nb_active; ++q) {
+        int s = active_seq[static_cast<size_t>(q)];
+        const auto& v = seq_tokens[static_cast<size_t>(s)];
+        seq_slots[static_cast<size_t>(q)] = state_slots[static_cast<size_t>(v.front())];
+        seq_start[static_cast<size_t>(q)] = static_cast<int32_t>(w_tok.size());
+        seq_count[static_cast<size_t>(q)] = static_cast<int32_t>(v.size());
+        for (size_t k = 0; k < v.size(); ++k) {
+            int t = v[k];
+            int row = static_cast<int>(w_tok.size());
+            tok_to_row[static_cast<size_t>(t)] = row;
             w_tok.push_back(tokens[static_cast<size_t>(t)]);
             w_pos.push_back(positions[static_cast<size_t>(t)]);
             w_slot.push_back(state_slots[static_cast<size_t>(t)]);
-            w_seq.push_back(seq);
-            const int* bt = &block_table_host[static_cast<size_t>(seq) * max_blocks_per_seq_];
-            w_bt.insert(w_bt.end(), bt, bt + max_blocks_per_seq_);
+            w_seq_ids.push_back(static_cast<int32_t>(q));
+            w_local.push_back(static_cast<int32_t>(k));
         }
-        int wm = static_cast<int>(w_tok.size());
-        AGSERVE_RETURN_IF_ERROR(ws_[0].block_table->Upload(
-            w_bt.data(), w_bt.size() * sizeof(int32_t)));
-        AGSERVE_RETURN_IF_ERROR(RunWave(wm, w_tok, w_pos, w_slot, slots));
+        const int* bt = &block_table_host[static_cast<size_t>(s) * max_blocks_per_seq_];
+        std::memcpy(&w_bt[static_cast<size_t>(q) * max_blocks_per_seq_], bt,
+                    static_cast<size_t>(max_blocks_per_seq_) * sizeof(int32_t));
+    }
 
-        // Collect sampled logits produced by this wave (usually only the last).
-        std::vector<int> picks;
+    // Map requested sample tokens to their rows in the packed wave.
+    int s = static_cast<int>(sample_rows.size());
+    logits_out->assign(static_cast<size_t>(s) * cfg.vocab, 0.0f);
+    std::vector<int> sample_wave_pos(static_cast<size_t>(s), -1);
+    std::vector<int32_t> sample_rows_wave;
+    int wave_samples = 0;
+    for (int i = 0; i < s; ++i) {
+        int t = sample_rows[static_cast<size_t>(i)];
+        if (t < 0 || t >= m) continue;
+        int row = tok_to_row[static_cast<size_t>(t)];
+        if (row < 0) continue;
+        sample_wave_pos[static_cast<size_t>(i)] = wave_samples++;
+        sample_rows_wave.push_back(row);
+    }
+    if (wave_samples > max_seqs_) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "Qwen4 sample_rows exceeds max_sequences");
+    }
+
+    AGSERVE_RETURN_IF_ERROR(ws_[0].block_table->Upload(
+        w_bt.data(), w_bt.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(RunWave(m, w_tok, w_pos, w_seq_ids, w_local, w_slot,
+                                    nb_active, seq_slots, seq_start, seq_count,
+                                    sample_rows_wave, slots));
+
+    if (wave_samples > 0) {
+        std::vector<float> buf(static_cast<size_t>(wave_samples) * cfg.vocab);
+        AGSERVE_RETURN_IF_ERROR(ws_[0].logits->Download(buf.data(), buf.size() * sizeof(float)));
         for (int i = 0; i < s; ++i) {
-            if (sample_at[static_cast<size_t>(i)].first == step) picks.push_back(i);
-        }
-        if (!picks.empty()) {
-            std::vector<float> buf(static_cast<size_t>(wm) * cfg.vocab);
-            AGSERVE_RETURN_IF_ERROR(ws_[0].logits->Download(buf.data(), buf.size() * sizeof(float)));
-            for (int i : picks) {
-                int target_seq = sample_at[static_cast<size_t>(i)].second;
-                int local = 0;
-                for (int sq : w_seq) {
-                    if (sq == target_seq) break;
-                    ++local;
-                }
-                std::memcpy(&(*logits_out)[static_cast<size_t>(i) * cfg.vocab],
-                            &buf[static_cast<size_t>(local) * cfg.vocab],
-                            static_cast<size_t>(cfg.vocab) * sizeof(float));
-            }
+            int pos = sample_wave_pos[static_cast<size_t>(i)];
+            if (pos < 0) continue;
+            std::memcpy(&(*logits_out)[static_cast<size_t>(i) * cfg.vocab],
+                        &buf[static_cast<size_t>(pos) * cfg.vocab],
+                        static_cast<size_t>(cfg.vocab) * sizeof(float));
         }
     }
     return Status::Ok();

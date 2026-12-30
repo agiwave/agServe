@@ -12,7 +12,1733 @@
 #include "agserve/core/registry.h"
 
 // AgCompute kernels live in gemm_kernels.h (shared with tools/q4_modbench).
-#include "gemm_kernels.h"
+// AgCompute kernels are kept in this module source.
+// Format ids inside the quantized kernel:
+//   0 = Q8_0, 1 = Q4_0, 2 = Q4_K, 3 = Q5_K, 4 = Q6_K, 5 = Q5_0
+ACE_KERNEL(ags_linear_quant,
+    float ags_dot_q8_0(unsigned char* Wq, int row, int nb, int k0,
+                       float x0, float x1, float x2, float x3,
+                       float x4, float x5, float x6, float x7) {
+        int l0 = k0 & 31;
+        int base = (row * nb + (k0 >> 5)) * 34;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int q0 = (((int)Wq[base + 2 + l0 + 0]) ^ 128) - 128;
+        int q1 = (((int)Wq[base + 2 + l0 + 1]) ^ 128) - 128;
+        int q2 = (((int)Wq[base + 2 + l0 + 2]) ^ 128) - 128;
+        int q3 = (((int)Wq[base + 2 + l0 + 3]) ^ 128) - 128;
+        int q4 = (((int)Wq[base + 2 + l0 + 4]) ^ 128) - 128;
+        int q5 = (((int)Wq[base + 2 + l0 + 5]) ^ 128) - 128;
+        int q6 = (((int)Wq[base + 2 + l0 + 6]) ^ 128) - 128;
+        int q7 = (((int)Wq[base + 2 + l0 + 7]) ^ 128) - 128;
+        float sq = x0 * (float)q0 + x1 * (float)q1 + x2 * (float)q2 + x3 * (float)q3 +
+                   x4 * (float)q4 + x5 * (float)q5 + x6 * (float)q6 + x7 * (float)q7;
+        return d * sq;
+    }
+    float ags_dot_q4_0(unsigned char* Wq, int row, int nb, int k0,
+                       float x0, float x1, float x2, float x3,
+                       float x4, float x5, float x6, float x7) {
+        int l0 = k0 & 31;
+        int hi = l0 >> 4;
+        int base = (row * nb + (k0 >> 5)) * 18;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int q0 = (((int)Wq[base + 2 + ((l0 + 0) & 15)]) >> (hi * 4)) & 15;
+        int q1 = (((int)Wq[base + 2 + ((l0 + 1) & 15)]) >> (hi * 4)) & 15;
+        int q2 = (((int)Wq[base + 2 + ((l0 + 2) & 15)]) >> (hi * 4)) & 15;
+        int q3 = (((int)Wq[base + 2 + ((l0 + 3) & 15)]) >> (hi * 4)) & 15;
+        int q4 = (((int)Wq[base + 2 + ((l0 + 4) & 15)]) >> (hi * 4)) & 15;
+        int q5 = (((int)Wq[base + 2 + ((l0 + 5) & 15)]) >> (hi * 4)) & 15;
+        int q6 = (((int)Wq[base + 2 + ((l0 + 6) & 15)]) >> (hi * 4)) & 15;
+        int q7 = (((int)Wq[base + 2 + ((l0 + 7) & 15)]) >> (hi * 4)) & 15;
+        float sq = x0 * (float)q0 + x1 * (float)q1 + x2 * (float)q2 + x3 * (float)q3 +
+                   x4 * (float)q4 + x5 * (float)q5 + x6 * (float)q6 + x7 * (float)q7;
+        float sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+        return d * (sq - 8.0f * sx);
+    }
+    float ags_dot_q4k(unsigned char* Wq, int row, int nb, int k0,
+                      float x0, float x1, float x2, float x3,
+                      float x4, float x5, float x6, float x7) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int l0 = kk & 31;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc;
+        int mn;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g + l0;
+        int q0 = (((int)Wq[qbase + 0]) >> (nib * 4)) & 15;
+        int q1 = (((int)Wq[qbase + 1]) >> (nib * 4)) & 15;
+        int q2 = (((int)Wq[qbase + 2]) >> (nib * 4)) & 15;
+        int q3 = (((int)Wq[qbase + 3]) >> (nib * 4)) & 15;
+        int q4 = (((int)Wq[qbase + 4]) >> (nib * 4)) & 15;
+        int q5 = (((int)Wq[qbase + 5]) >> (nib * 4)) & 15;
+        int q6 = (((int)Wq[qbase + 6]) >> (nib * 4)) & 15;
+        int q7 = (((int)Wq[qbase + 7]) >> (nib * 4)) & 15;
+        float sq = x0 * (float)q0 + x1 * (float)q1 + x2 * (float)q2 + x3 * (float)q3 +
+                   x4 * (float)q4 + x5 * (float)q5 + x6 * (float)q6 + x7 * (float)q7;
+        float sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+        return d * (float)sc * sq - dmin * (float)mn * sx;
+    }
+    float ags_dot_q5k(unsigned char* Wq, int row, int nb, int k0,
+                      float x0, float x1, float x2, float x3,
+                      float x4, float x5, float x6, float x7) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int l0 = kk & 31;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 176;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc;
+        int mn;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qlbase = base + 48 + 32 * g + l0;
+        int qhbase = base + 16 + l0;
+        int q0 = ((((int)Wq[qlbase + 0]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 0] >> j) & 1) * 16);
+        int q1 = ((((int)Wq[qlbase + 1]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 1] >> j) & 1) * 16);
+        int q2 = ((((int)Wq[qlbase + 2]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 2] >> j) & 1) * 16);
+        int q3 = ((((int)Wq[qlbase + 3]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 3] >> j) & 1) * 16);
+        int q4 = ((((int)Wq[qlbase + 4]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 4] >> j) & 1) * 16);
+        int q5 = ((((int)Wq[qlbase + 5]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 5] >> j) & 1) * 16);
+        int q6 = ((((int)Wq[qlbase + 6]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 6] >> j) & 1) * 16);
+        int q7 = ((((int)Wq[qlbase + 7]) >> (nib * 4)) & 15) + ((((int)Wq[qhbase + 7] >> j) & 1) * 16);
+        float sq = x0 * (float)q0 + x1 * (float)q1 + x2 * (float)q2 + x3 * (float)q3 +
+                   x4 * (float)q4 + x5 * (float)q5 + x6 * (float)q6 + x7 * (float)q7;
+        float sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+        return d * (float)sc * sq - dmin * (float)mn * sx;
+    }
+    float ags_dot_q6k(unsigned char* Wq, int row, int nb, int k0,
+                      float x0, float x1, float x2, float x3,
+                      float x4, float x5, float x6, float x7) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int l0 = kk & 31;
+        int nseg = j >> 2;
+        int seg = j & 3;
+        int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
+        int base = (row * nb + (k0 >> 8)) * 210;
+        int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int sb = (int)Wq[base + 192 + si];
+        int sc = (sb ^ 128) - 128;
+        int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
+        int qhbase = base + 128 + nseg * 32 + l0;
+        int shift = seg * 2;
+        int hi_nib = seg >> 1;
+        int q0 = ((((int)Wq[qlbase + 0]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 0] >> shift) & 3) << 4);
+        int q1 = ((((int)Wq[qlbase + 1]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 1] >> shift) & 3) << 4);
+        int q2 = ((((int)Wq[qlbase + 2]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 2] >> shift) & 3) << 4);
+        int q3 = ((((int)Wq[qlbase + 3]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 3] >> shift) & 3) << 4);
+        int q4 = ((((int)Wq[qlbase + 4]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 4] >> shift) & 3) << 4);
+        int q5 = ((((int)Wq[qlbase + 5]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 5] >> shift) & 3) << 4);
+        int q6 = ((((int)Wq[qlbase + 6]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 6] >> shift) & 3) << 4);
+        int q7 = ((((int)Wq[qlbase + 7]) >> (hi_nib * 4)) & 15) | ((((int)Wq[qhbase + 7] >> shift) & 3) << 4);
+        float sq = x0 * (float)q0 + x1 * (float)q1 + x2 * (float)q2 + x3 * (float)q3 +
+                   x4 * (float)q4 + x5 * (float)q5 + x6 * (float)q6 + x7 * (float)q7;
+        float sx = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+        return d * (float)sc * (sq - 32.0f * sx);
+    }
+    float ags_dot_q5_0(unsigned char* Wq, int row, int nb, int k0,
+                       float x0, float x1, float x2, float x3,
+                       float x4, float x5, float x6, float x7) {
+        int l0 = k0 & 31;
+        int base = (row * nb + (k0 >> 5)) * 22;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int qh = (int)Wq[base + 2 + (l0 >> 3)];
+        int s = (l0 & 16) >> 2;
+        int idx = l0 & 15;
+        int q0 = (((int)Wq[base + 6 + idx + 0] >> s) & 15) | (((qh >> 0) & 1) << 4);
+        int q1 = (((int)Wq[base + 6 + idx + 1] >> s) & 15) | (((qh >> 1) & 1) << 4);
+        int q2 = (((int)Wq[base + 6 + idx + 2] >> s) & 15) | (((qh >> 2) & 1) << 4);
+        int q3 = (((int)Wq[base + 6 + idx + 3] >> s) & 15) | (((qh >> 3) & 1) << 4);
+        int q4 = (((int)Wq[base + 6 + idx + 4] >> s) & 15) | (((qh >> 4) & 1) << 4);
+        int q5 = (((int)Wq[base + 6 + idx + 5] >> s) & 15) | (((qh >> 5) & 1) << 4);
+        int q6 = (((int)Wq[base + 6 + idx + 6] >> s) & 15) | (((qh >> 6) & 1) << 4);
+        int q7 = (((int)Wq[base + 6 + idx + 7] >> s) & 15) | (((qh >> 7) & 1) << 4);
+        float sq = x0 * (float)(q0 - 16) + x1 * (float)(q1 - 16) +
+                   x2 * (float)(q2 - 16) + x3 * (float)(q3 - 16) +
+                   x4 * (float)(q4 - 16) + x5 * (float)(q5 - 16) +
+                   x6 * (float)(q6 - 16) + x7 * (float)(q7 - 16);
+        return d * sq;
+    }
+    float ags_iq4nl_value(int i) {
+        if (i == 0) return -127.0f;
+        if (i == 1) return -104.0f;
+        if (i == 2) return -83.0f;
+        if (i == 3) return -65.0f;
+        if (i == 4) return -49.0f;
+        if (i == 5) return -35.0f;
+        if (i == 6) return -22.0f;
+        if (i == 7) return -10.0f;
+        if (i == 8) return 1.0f;
+        if (i == 9) return 13.0f;
+        if (i == 10) return 25.0f;
+        if (i == 11) return 38.0f;
+        if (i == 12) return 53.0f;
+        if (i == 13) return 69.0f;
+        if (i == 14) return 89.0f;
+        return 113.0f;
+    }
+    float ags_dot_iq4xs(unsigned char* Wq, int row, int nb, int k0,
+                        float x0, float x1, float x2, float x3,
+                        float x4, float x5, float x6, float x7) {
+        int base = (row * nb + (k0 >> 8)) * 136;
+        int sub = (k0 & 255) >> 5;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int sh = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        int sbyte = (int)Wq[base + 4 + (sub >> 1)];
+        int sl = (sbyte >> ((sub & 1) * 4)) & 15;
+        int ls = sl | (((sh >> (2 * sub)) & 3) << 4);
+        float dl = d * (float)(ls - 32);
+        int qs = base + 8 + sub * 16;
+        int off = k0 & 31;
+        int i0 = off & 15;
+        int hi = off >> 4;
+        int idx0 = (hi != 0) ? (((int)Wq[qs + i0]) >> 4) : (((int)Wq[qs + i0]) & 15);
+        int idx1 = (hi != 0) ? (((int)Wq[qs + i0 + 1]) >> 4) : (((int)Wq[qs + i0 + 1]) & 15);
+        int idx2 = (hi != 0) ? (((int)Wq[qs + i0 + 2]) >> 4) : (((int)Wq[qs + i0 + 2]) & 15);
+        int idx3 = (hi != 0) ? (((int)Wq[qs + i0 + 3]) >> 4) : (((int)Wq[qs + i0 + 3]) & 15);
+        int idx4 = (hi != 0) ? (((int)Wq[qs + i0 + 4]) >> 4) : (((int)Wq[qs + i0 + 4]) & 15);
+        int idx5 = (hi != 0) ? (((int)Wq[qs + i0 + 5]) >> 4) : (((int)Wq[qs + i0 + 5]) & 15);
+        int idx6 = (hi != 0) ? (((int)Wq[qs + i0 + 6]) >> 4) : (((int)Wq[qs + i0 + 6]) & 15);
+        int idx7 = (hi != 0) ? (((int)Wq[qs + i0 + 7]) >> 4) : (((int)Wq[qs + i0 + 7]) & 15);
+        float sq = x0 * ags_iq4nl_value(idx0) + x1 * ags_iq4nl_value(idx1) +
+                   x2 * ags_iq4nl_value(idx2) + x3 * ags_iq4nl_value(idx3) +
+                   x4 * ags_iq4nl_value(idx4) + x5 * ags_iq4nl_value(idx5) +
+                   x6 * ags_iq4nl_value(idx6) + x7 * ags_iq4nl_value(idx7);
+        return dl * sq;
+    }
+    float ags_dot_iq4nl(unsigned char* Wq, int row, int nb, int k0,
+                        float x0, float x1, float x2, float x3,
+                        float x4, float x5, float x6, float x7) {
+        int base = (row * nb + (k0 >> 5)) * 18;
+        int hb = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int qs = base + 2;
+        int l0 = k0 & 31;
+        int hi = l0 >> 4;
+        int i0 = l0 & 15;
+        int idx0 = (hi != 0) ? (((int)Wq[qs + i0]) >> 4) : (((int)Wq[qs + i0]) & 15);
+        int idx1 = (hi != 0) ? (((int)Wq[qs + i0 + 1]) >> 4) : (((int)Wq[qs + i0 + 1]) & 15);
+        int idx2 = (hi != 0) ? (((int)Wq[qs + i0 + 2]) >> 4) : (((int)Wq[qs + i0 + 2]) & 15);
+        int idx3 = (hi != 0) ? (((int)Wq[qs + i0 + 3]) >> 4) : (((int)Wq[qs + i0 + 3]) & 15);
+        int idx4 = (hi != 0) ? (((int)Wq[qs + i0 + 4]) >> 4) : (((int)Wq[qs + i0 + 4]) & 15);
+        int idx5 = (hi != 0) ? (((int)Wq[qs + i0 + 5]) >> 4) : (((int)Wq[qs + i0 + 5]) & 15);
+        int idx6 = (hi != 0) ? (((int)Wq[qs + i0 + 6]) >> 4) : (((int)Wq[qs + i0 + 6]) & 15);
+        int idx7 = (hi != 0) ? (((int)Wq[qs + i0 + 7]) >> 4) : (((int)Wq[qs + i0 + 7]) & 15);
+        float sq = x0 * ags_iq4nl_value(idx0) + x1 * ags_iq4nl_value(idx1) +
+                   x2 * ags_iq4nl_value(idx2) + x3 * ags_iq4nl_value(idx3) +
+                   x4 * ags_iq4nl_value(idx4) + x5 * ags_iq4nl_value(idx5) +
+                   x6 * ags_iq4nl_value(idx6) + x7 * ags_iq4nl_value(idx7);
+        return d * sq;
+    }
+    // Q4_K fast path: decode the block header once per 32-element sub-block
+    // (four 8-element dots) instead of re-decoding it every dot. Accumulation
+    // stays in the original 8-element order so results are numerically the
+    // same as ags_dot_q4k. The activation is addressed as X[m*K + k] so the
+    // helper needs no pointer slice argument (GLSL has no pointer types; X is
+    // the kernel's global activation buffer, m the activation row index).
+    // k0 is 32-aligned.
+    float ags_dot_q4k_32(unsigned char* Wq, int row, int nb, int K, int k0, ACE_T* X, int m) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc = 0;
+        int mn = 0;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g;
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                if (k0 + cc + u < K) {
+                    int q = (((int)Wq[qbase + cc + u]) >> (nib * 4)) & 15;
+                    float xv = k_to_float(X[m * K + k0 + cc + u]);
+                    sq += xv * (float)q;
+                    sx += xv;
+                }
+            }
+            total += d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        return total;
+    }
+    float ags_dot_bf16(unsigned char* Wq, int row, int k, int K,
+                       float x0, float x1, float x2, float x3,
+                       float x4, float x5, float x6, float x7) {
+        int base = (row * K + k) * 2;
+        int b0 = (int)Wq[base + 0] | ((int)Wq[base + 1] << 8);
+        int b1 = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        int b2 = (int)Wq[base + 4] | ((int)Wq[base + 5] << 8);
+        int b3 = (int)Wq[base + 6] | ((int)Wq[base + 7] << 8);
+        int b4 = (int)Wq[base + 8] | ((int)Wq[base + 9] << 8);
+        int b5 = (int)Wq[base + 10] | ((int)Wq[base + 11] << 8);
+        int b6 = (int)Wq[base + 12] | ((int)Wq[base + 13] << 8);
+        int b7 = (int)Wq[base + 14] | ((int)Wq[base + 15] << 8);
+        return x0 * k_bf16_to_f32((unsigned short)b0) + x1 * k_bf16_to_f32((unsigned short)b1) +
+               x2 * k_bf16_to_f32((unsigned short)b2) + x3 * k_bf16_to_f32((unsigned short)b3) +
+               x4 * k_bf16_to_f32((unsigned short)b4) + x5 * k_bf16_to_f32((unsigned short)b5) +
+               x6 * k_bf16_to_f32((unsigned short)b6) + x7 * k_bf16_to_f32((unsigned short)b7);
+    }
+    void ags_linear_quant(int M, int N, int K, int fmt, ACE_T* X, unsigned char* Wq,
+                          ACE_T* bias, ACE_T* Y, ACE_T* scratch, int split) {
+        int total = M * N * split;
+        int gid = GID;
+        /* LDS-resident activation (same rationale as the MoE gu/down kernels):
+         * a decode GEMM has a small N (e.g. hcsub_down n=256), so all work
+         * items of one block share the same activation row X[m] and would each
+         * re-read it from global memory K times. Cooperative load once per
+         * block; every item (including out-of-range ones) must reach BARRIER,
+         * so the range check is deferred until after the load. The cache holds
+         * up to 8192 floats (K <= 8192); larger K keeps the global path. */
+        ACE_SHARED(ACE_T, xcache, 8192);
+        int s0 = gid % split;
+        int t0 = gid / split;
+        int m0 = t0 / N;   /* activation row (same for all items in the block) */
+        int tsafe = (m0 < M) ? m0 : 0;
+        for (int i = LID; i < K && i < 8192; i += BSIZE) {
+            xcache[i] = X[tsafe * K + i];
+        }
+        BARRIER();
+        if (gid >= total) return;
+        int s = s0;
+        int t = t0;
+        int row = t % N;
+        int m = t / N;
+        int nchunks = (K + 7) >> 3;
+        int c0 = s * nchunks / split;
+        int c1 = (s + 1) * nchunks / split;
+        int nb = (K + 31) >> 5;
+        if (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6) nb = (K + 255) >> 8;
+        float acc = 0.0f;
+        if (fmt == 0) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q8_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 1) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q4_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 2) {
+            /* 32-element sub-block fast path: one header decode per 32 values.
+             * c0/c1 are chunk (8-elem) indices; map them proportionally onto
+             * 32-elem sub-blocks so the ranges tile [0, nsb) exactly once for
+             * ANY split (the old round-out scheme double-counted sub-blocks
+             * when split > nchunks/4). */
+            int sbn = (K + 31) >> 5;
+            /* NOTE: plain int32 math here on purpose. c0*c1 <= nchunks*sbn
+             * ~= K^2/256, far below INT32_MAX for every real shape; a
+             * (long long) cast would nest inside the outer (int) cast, and
+             * the Vulkan C->GLSL cast rewrite is single-pass (the inner
+             * C-style cast would survive and fail GLSL parsing). */
+            int sb0 = c0 * sbn / nchunks;
+            int sb1 = c1 * sbn / nchunks;
+            for (int sb = sb0; sb < sb1 && sb < sbn; sb++) {
+                acc += ags_dot_q4k_32(Wq, row, nb, K, sb << 5, xcache, 0);
+            }
+        } else if (fmt == 3) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q5k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 4) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q6k(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 5) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_q5_0(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 6) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_iq4xs(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else if (fmt == 7) {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_iq4nl(Wq, row, nb, k0, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        } else {
+            for (int c = c0; c < c1; c++) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; u++) {
+                    xv[u] = (k0 + u < K) ? k_to_float(xcache[k0 + u]) : 0.0f;
+                }
+                acc += ags_dot_bf16(Wq, row, k0, K, xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        }
+        if (split == 1) {
+            Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+        } else {
+            scratch[(m * N + row) * split + s] = k_from_float(acc);
+        }
+    }
+)
+
+ACE_KERNEL(ags_linear_reduce,
+    void ags_linear_reduce(int M, int N, int split, ACE_T* scratch, ACE_T* bias, ACE_T* Y) {
+        int total = M * N;
+        int gid = GID;
+        if (gid >= total) return;
+        int row = gid % N;
+        int m = gid / N;
+        float acc = 0.0f;
+        for (int s = 0; s < split; s++) {
+            acc += k_to_float(scratch[(m * N + row) * split + s]);
+        }
+        Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+    }
+)
+
+// Q4_K GEMV via int8 dot-product (dp4a / sdot4). Weights stay in raw GGUF
+// Q4_K layout (no repack); the activation slice is quantized per 32-element
+// block to signed int8 inside the kernel, then nibble×int8 dot products are
+// accumulated with k_dot4_i8 (hardware dp4a on sm_61+/gfx906) and the Q4_K
+// scale/min are compensated in fp32. Work items split K on 32-element block
+// boundaries so the per-block activation scale is consistent. Numerically
+// equivalent to the scalar Q4_K path within q8 quantization error (~0.05%).
+ACE_KERNEL(ags_linear_q4k_dp4a,
+    void ags_q4k_dp4a_block(unsigned char* Wq, int row, int nb, int blk,
+                            ACE_T* x, int K, float* acc) {
+        int base = (row * nb + blk) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        // 8 sub-blocks of 32 elements per Q4_K block
+        for (int sub = 0; sub < 8; ++sub) {
+            int k0 = blk * 256 + sub * 32;
+            if (k0 >= K) break;
+            // per-32 activation scale (q8_1 style): amax/127
+            float amax = 0.0f;
+            for (int i = 0; i < 32 && k0 + i < K; ++i) {
+                float v = k_to_float(x[k0 + i]);
+                float a = v < 0.0f ? -v : v;
+                if (a > amax) amax = a;
+            }
+            float xd = amax * (1.0f / 127.0f);
+            int dot_sc = 0;
+            int sum_act = 0;
+            int ones = 0x01010101;
+            int j = sub;
+            int sc = 0;
+            int mn = 0;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
+            } else {
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+            }
+            int g = j >> 1;
+            int nib = j & 1;
+            const unsigned char* qb = Wq + base + 16 + 32 * g;
+            for (int w = 0; w < 8; ++w) {
+                int kk = k0 + w * 4;
+                int vbits = (int)qb[w * 4] | ((int)qb[w * 4 + 1] << 8) |
+                            ((int)qb[w * 4 + 2] << 16) | ((int)qb[w * 4 + 3] << 24);
+                unsigned int n = nib ? (((unsigned int)vbits >> 4) & 0x0f0f0f0fu)
+                                     : (((unsigned int)vbits) & 0x0f0f0f0fu);
+                int a0 = 0;
+                int a1 = 0;
+                int a2 = 0;
+                int a3 = 0;
+                if (xd > 0.0f) {
+                    int qv;
+                    qv = (int)(k_to_float(x[kk]) / xd + (k_to_float(x[kk]) >= 0.0f ? 0.5f : -0.5f));
+                    if (qv > 127) qv = 127; if (qv < -127) qv = -127;
+                    a0 = qv & 255;
+                    qv = (int)(k_to_float(x[kk + 1]) / xd + (k_to_float(x[kk + 1]) >= 0.0f ? 0.5f : -0.5f));
+                    if (qv > 127) qv = 127; if (qv < -127) qv = -127;
+                    a1 = qv & 255;
+                    qv = (int)(k_to_float(x[kk + 2]) / xd + (k_to_float(x[kk + 2]) >= 0.0f ? 0.5f : -0.5f));
+                    if (qv > 127) qv = 127; if (qv < -127) qv = -127;
+                    a2 = qv & 255;
+                    qv = (int)(k_to_float(x[kk + 3]) / xd + (k_to_float(x[kk + 3]) >= 0.0f ? 0.5f : -0.5f));
+                    if (qv > 127) qv = 127; if (qv < -127) qv = -127;
+                    a3 = qv & 255;
+                }
+                int ubits = a0 | (a1 << 8) | (a2 << 16) | (a3 << 24);
+                dot_sc = k_dot4_i8((int)n, ubits, dot_sc);
+                sum_act = k_dot4_i8(ones, ubits, sum_act);
+            }
+            *acc += xd * d * (float)sc * (float)dot_sc -
+                    xd * dmin * (float)mn * (float)sum_act;
+        }
+    }
+    void ags_linear_q4k_dp4a(int M, int N, int K, ACE_T* X, unsigned char* Wq,
+                             ACE_T* Y, ACE_T* scratch, int split) {
+        ACE_SHARED(float, work, 256);
+        int total = M * N * split;
+        int gid = GID;
+        if (gid >= total) return;
+        int s = gid % split;
+        int t = gid / split;
+        int row = t % N;
+        int m = t / N;
+        int nblk = (K + 255) >> 8;
+        float acc = 0.0f;
+        ACE_T* xrow = X + m * K;
+        // Each work item reduces its own K-slice of 256-element blocks; a
+        // follow-up reduce kernel (same as the scalar path) folds the splits.
+        // Plain int32 math (nblk*s <= K <= INT32_MAX); see the note in
+        // ags_linear_quant about nested casts and the Vulkan GLSL rewrite.
+        int b0 = nblk * s / split;
+        int b1 = nblk * (s + 1) / split;
+        for (int b = b0; b < b1; ++b) {
+            ags_q4k_dp4a_block(Wq, row, nblk, b, xrow, K, &acc);
+        }
+        if (split > 1) {
+            scratch[t * split + s] = k_from_float(acc);
+        } else {
+            Y[t] = k_from_float(acc);
+        }
+        (void)work;
+    }
+)
+
+ACE_KERNEL(ags_linear_f32,
+    void ags_linear_f32(int M, int N, int K, ACE_T* X, ACE_T* W, ACE_T* bias, ACE_T* Y,
+                        ACE_T* scratch, int split) {
+        int total = M * N * split;
+        int gid = GID;
+        if (gid >= total) return;
+        int s = gid % split;
+        int t = gid / split;
+        int row = t % N;
+        int m = t / N;
+        int nchunks = (K + 7) >> 3;
+        int c0 = s * nchunks / split;
+        int c1 = (s + 1) * nchunks / split;
+        float acc = 0.0f;
+        for (int c = c0; c < c1; c++) {
+            int k0 = c << 3;
+            for (int u = 0; u < 8; u++) {
+                int k = k0 + u;
+                if (k < K) {
+                    acc += k_to_float(X[m * K + k]) * k_to_float(W[row * K + k]);
+                }
+            }
+        }
+        if (split == 1) {
+            Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+        } else {
+            scratch[(m * N + row) * split + s] = k_from_float(acc);
+        }
+    }
+)
+
+ACE_KERNEL_MIXED(ags_linear_f16,
+    void ags_linear_f16(int M, int N, int K, ACE_T* X, ACE_T2* W, ACE_T* bias, ACE_T* Y,
+                        ACE_T* scratch, int split) {
+        int total = M * N * split;
+        int gid = GID;
+        if (gid >= total) return;
+        int s = gid % split;
+        int t = gid / split;
+        int row = t % N;
+        int m = t / N;
+        int nchunks = (K + 7) >> 3;
+        int c0 = s * nchunks / split;
+        int c1 = (s + 1) * nchunks / split;
+        float acc = 0.0f;
+        for (int c = c0; c < c1; c++) {
+            int k0 = c << 3;
+            for (int u = 0; u < 8; u++) {
+                int k = k0 + u;
+                if (k < K) {
+                    acc += k_to_float(X[m * K + k]) * k_to_float2(W[row * K + k]);
+                }
+            }
+        }
+        if (split == 1) {
+            Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+        } else {
+            scratch[(m * N + row) * split + s] = k_from_float(acc);
+        }
+    }
+)
+
+// Coalesced Q8_0 decode GEMV: the scalar ags_linear_quant assigns one global
+// thread to one output row, so the 32 threads of a warp read 32 different rows
+// strided by nb*34 bytes (e.g. 2176 B for head) -- only ~10 B of each 128 B
+// cache line is used, capping HBM efficiency around 160 GB/s on MI50.
+// Here a workgroup cooperates on 4 rows, with 64 lanes per row splitting the
+// K dimension on 32-element Q8_0 block boundaries. Lanes of one row read
+// consecutive 34-byte blocks from the SAME row (coalesced), and the activation
+// X[m] is loaded once into LDS and reused by all 4 rows. Partial sums are
+// reduced through LDS. All primitives are backend-neutral (ACE_SHARED/BARRIER),
+// so CPU/CUDA/HIP/OpenCL/Vulkan share the identical code path.
+// Launch with block=256, grid=ceil(M*N/R)*256 where R*lanes=256 (R is a
+// runtime parameter so the host can trade activation reuse against K-parallel
+// lanes per row based on the problem shape, never on the device). M must be 1
+// for the shared activation row; decode GEMV is M=1 by construction.
+ACE_KERNEL(ags_linear_q8_0_merged,
+    void ags_linear_q8_0_merged(int M, int N, int K, int R, int lanes, int split,
+                                ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y,
+                                ACE_T* scratch) {
+        ACE_SHARED(ACE_T, xcache, 8192);
+        ACE_SHARED(float, part, 256);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int sp = bid % split;
+        int bg = bid / split;
+        int rg = lid / lanes;           // row group within the block (0..R-1)
+        int ln = lid % lanes;           // lane within the row (0..lanes-1)
+        int t0 = bg * R;
+        int m0 = t0 / N;
+        int tsafe = (m0 < M) ? m0 : 0;
+        int nb = (K + 31) >> 5;
+        int sb0 = nb * sp / split;
+        int sb1 = nb * (sp + 1) / split;
+        int kb0 = sb0 << 5;
+        int kb1 = sb1 << 5;
+        if (kb1 > K) kb1 = K;
+        for (int i = lid; i < kb1 - kb0 && i < 8192; i += BSIZE) {
+            xcache[i] = X[tsafe * K + kb0 + i];
+        }
+        BARRIER();
+        int t = t0 + rg;
+        if (t >= M * N) return;
+        int row = t % N;
+        float acc = 0.0f;
+        for (int blk = sb0 + ln; blk < sb1; blk += lanes) {
+            int base = (row * nb + blk) * 34;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int kk = (blk << 5) - kb0;
+            const unsigned char* qp = Wq + base + 2;
+            float sq = 0.0f;
+            /* Assemble 4 offset bytes into one word so the compiler emits a
+             * single 32-bit load per 4 weights instead of 4 byte loads; all
+             * decode K are multiples of 32, so the tail check is unnecessary. */
+            for (int w = 0; w < 8; ++w) {
+                int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
+                        ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
+                int u = w * 4;
+                sq += k_to_float(xcache[kk + u + 0]) * (float)(((v & 255) ^ 128) - 128)
+                    + k_to_float(xcache[kk + u + 1]) * (float)((((v >> 8) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[kk + u + 2]) * (float)((((v >> 16) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[kk + u + 3]) * (float)((((v >> 24) & 255) ^ 128) - 128);
+            }
+            acc += d * sq;
+        }
+        part[rg * lanes + ln] = acc;
+        BARRIER();
+        if (ln == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
+            if (split == 1) Y[t] = k_from_float(sum + k_to_float(bias[row]));
+            else scratch[t * split + sp] = k_from_float(sum);
+        }
+    }
+)
+
+// Host-side launch geometry for ags_linear_q8_0_merged. Purely a function of
+// the GEMM shape (N, K) -- never of the device name or type -- so every
+// backend runs identical code and callers need no device-specific logic.
+// R = rows per 256-thread block; lanes = 256/R split the K dimension on
+// 32-element Q8_0 block boundaries. Larger N amortizes the shared activation
+// LDS load over more rows; smaller K leaves more room to raise R.
+inline int ags_q8_0_merged_r(int N, int K) {
+    int R = 8;
+    if (N >= 512) R = 16;
+    if (N >= 2048) R = 64;
+    if (K <= 256 && N >= 4096) R = 256;
+    if (N >= 65536) R = 128;
+    return R;
+}
+
+// K-split factor for ags_linear_q8_0_merged. Small-N, large-K decode GEMVs
+// (e.g. HC down n=256 / inject n=4, K=8192) leave too few blocks to fill the
+// device; splitting K across blocks adds parallelism at the cost of a small
+// reduce pass. Purely a function of (N, K), never of the device.
+inline int ags_q8_0_merged_split(int N, int K) {
+    if (K >= 8192 && N <= 16) return 8;
+    return 1;
+}
+
+// Fused pair of Q8_0 decode GEMVs sharing the same activation X and K (e.g.
+// HC down n=256 + inject n=4, both K=8192). One launch writes both outputs,
+// halving launch/LDS overhead for small-N pairs. Blocks in [0, ceil(N1/R))
+// map to (W1, Y1) and the rest to (W2, Y2); all primitives are backend-neutral.
+ACE_KERNEL(ags_linear_q8_0_merged_pair2,
+    void ags_linear_q8_0_merged_pair2(int M, int N1, int N2, int K, int R, int lanes,
+                                      ACE_T* X, unsigned char* W1, unsigned char* W2,
+                                      ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+        ACE_SHARED(ACE_T, xcache, 8192);
+        ACE_SHARED(float, part, 256);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int g1b = (N1 + R - 1) / R;
+        int g = (bid < g1b) ? 0 : 1;
+        int bg = (g == 0) ? bid : (bid - g1b);
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int row0 = bg * R;
+        int N = (g == 0) ? N1 : N2;
+        int m0 = row0 / N;
+        int tsafe = (m0 < M) ? m0 : 0;
+        for (int i = lid; i < K && i < 8192; i += BSIZE) {
+            xcache[i] = X[tsafe * K + i];
+        }
+        BARRIER();
+        int row = row0 + rg;
+        if (row >= N) return;
+        unsigned char* W = (g == 0) ? W1 : W2;
+        ACE_T* Y = (g == 0) ? Y1 : Y2;
+        int nb = (K + 31) >> 5;
+        float acc = 0.0f;
+        for (int blk = ln; blk < nb; blk += lanes) {
+            int base = (row * nb + blk) * 34;
+            int hb = (int)W[base] | ((int)W[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int k0 = blk << 5;
+            const unsigned char* qp = W + base + 2;
+            float sq = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
+                        ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
+                int u = w * 4;
+                sq += k_to_float(xcache[k0 + u + 0]) * (float)(((v & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 1]) * (float)((((v >> 8) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 2]) * (float)((((v >> 16) & 255) ^ 128) - 128)
+                    + k_to_float(xcache[k0 + u + 3]) * (float)((((v >> 24) & 255) ^ 128) - 128);
+            }
+            acc += d * sq;
+        }
+        part[rg * lanes + ln] = acc;
+        BARRIER();
+        if (ln == 0) {
+            float sum = 0.0f;
+            for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
+            Y[row] = k_from_float(sum + k_to_float(bias[row]));
+        }
+    }
+)
+
+inline int ags_q8_0_merged_pair2_r(int N1, int N2, int K) {
+    return ags_q8_0_merged_r(N1 + N2, K);
+}
+
+// Batched (M > 1) Q8_0 GEMM for prefill. Each block owns an Mt x R output
+// tile; one thread computes one (token, row) output. The Mt threads that
+// share a row read the same weight block together, so the memory system
+// broadcasts it once (weight reuse across tokens) and the activation rows
+// stay hot in L2. No shared memory or barriers are needed, which keeps the
+// kernel simple and portable across backends. Mt * R must equal 256.
+ACE_KERNEL(ags_linear_q8_0_tiled_row,
+    void ags_linear_q8_0_tiled_row(int M, int N, int K, int Mt, int R,
+                                   ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+        int gid = GID;
+        int bid = gid / BSIZE;
+        int lid = LID;
+        int nblk = (N + R - 1) / R;
+        int mb = bid / nblk;
+        int rb = bid - mb * nblk;
+        int tok = lid % Mt;
+        int rl = lid / Mt;
+        int row = rb * R + rl;
+        int mrow = mb * Mt + tok;
+        if (row >= N || mrow >= M) return;
+        int nb = (K + 31) >> 5;
+        int xbase = mrow * K;
+        float acc = 0.0f;
+        for (int blk = 0; blk < nb; ++blk) {
+            int base = (row * nb + blk) * 34;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float sq = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                int off = base + 2 + w * 4;
+                int v = (int)Wq[off] | ((int)Wq[off + 1] << 8) |
+                        ((int)Wq[off + 2] << 16) | ((int)Wq[off + 3] << 24);
+                int q0 = ((v & 255) ^ 128) - 128;
+                int q1 = (((v >> 8) & 255) ^ 128) - 128;
+                int q2 = (((v >> 16) & 255) ^ 128) - 128;
+                int q3 = (((v >> 24) & 255) ^ 128) - 128;
+                int xk = xbase + blk * 32 + w * 4;
+                sq += k_to_float(X[xk]) * (float)q0 +
+                      k_to_float(X[xk + 1]) * (float)q1 +
+                      k_to_float(X[xk + 2]) * (float)q2 +
+                      k_to_float(X[xk + 3]) * (float)q3;
+            }
+            acc += d * sq;
+        }
+        Y[mrow * N + row] = k_from_float(acc + k_to_float(bias[row]));
+    }
+)
+
+inline int ags_q8_dp4a_lanes(int N, int K) {
+    if (N <= 16) return 32;
+    if (N <= 128) return 16;
+    if (N <= 256 && K >= 4096) return 16;
+    return 8;
+}
+inline int ags_q8_0_tiled_row_r(int N) {
+    (void)N;
+    return 16;
+}
+inline int ags_q8_0_tiled_row_mt(int M) {
+    (void)M;
+    return 16;
+}
+
+// Batched Q8_0 GEMM v2 (prefill main path). Block = 32 row-groups x 8 K
+// lanes; each thread owns 2 output rows and 8 token accumulators. A weight
+// block is decoded once and multiplied by all 8 tokens, and each activation
+// load feeds both rows, cutting weight reads per token and ALU decode work
+// while keeping lane reads coalesced.
+ACE_KERNEL(ags_linear_q8_0_tiled,
+    void ags_linear_q8_0_tiled(int M, int N, int K,
+                               ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+        ACE_SHARED(float, part, 4096);
+        ACE_SHARED(ACE_T, xsh, 2112);
+        int bid = GID / BSIZE;
+        int lid = LID;
+        int nblk = (N + 63) / 64;
+        int mb = bid / nblk;
+        int rb = bid - mb * nblk;
+        int m0 = mb * 8;
+        if (m0 >= M) return;
+        int rg = lid / 8;
+        int ln = lid - rg * 8;
+        int row0 = rb * 64 + rg * 2;
+        int row1 = row0 + 1;
+        int r0s = row0;
+        if (row0 >= N) r0s = 0;
+        int r1s = row1;
+        if (row1 >= N) r1s = 0;
+        int nb = (K + 31) >> 5;
+        int nt = M - m0;
+        if (nt > 8) nt = 8;
+        float acc0[8];
+        float acc1[8];
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+        for (int base = 0; base < nb; base += 8) {
+            int total = nt * 256;
+            for (int i = lid; i < total; i += 256) {
+                int tok = i >> 8;
+                int rem = i & 255;
+                int b = rem >> 5;
+                int j = rem & 31;
+                xsh[tok * 264 + b * 33 + j] = X[(m0 + tok) * K + (base + b) * 32 + j];
+            }
+            BARRIER();
+            int blk = base + ln;
+            int base0 = (r0s * nb + blk) * 34;
+            int base1 = (r1s * nb + blk) * 34;
+            int hb0 = (int)Wq[base0] | ((int)Wq[base0 + 1] << 8);
+            int hb1 = (int)Wq[base1] | ((int)Wq[base1 + 1] << 8);
+            float d0 = k_f16_to_f32((unsigned short)hb0);
+            float d1 = k_f16_to_f32((unsigned short)hb1);
+            for (int w = 0; w < 8; ++w) {
+                int o0 = base0 + 2 + w * 4;
+                int o1 = base1 + 2 + w * 4;
+                int v0 = (int)Wq[o0] | ((int)Wq[o0 + 1] << 8) |
+                         ((int)Wq[o0 + 2] << 16) | ((int)Wq[o0 + 3] << 24);
+                int v1 = (int)Wq[o1] | ((int)Wq[o1 + 1] << 8) |
+                         ((int)Wq[o1 + 2] << 16) | ((int)Wq[o1 + 3] << 24);
+                int q00 = ((v0 & 255) ^ 128) - 128;
+                int q01 = (((v0 >> 8) & 255) ^ 128) - 128;
+                int q02 = (((v0 >> 16) & 255) ^ 128) - 128;
+                int q03 = (((v0 >> 24) & 255) ^ 128) - 128;
+                int q10 = ((v1 & 255) ^ 128) - 128;
+                int q11 = (((v1 >> 8) & 255) ^ 128) - 128;
+                int q12 = (((v1 >> 16) & 255) ^ 128) - 128;
+                int q13 = (((v1 >> 24) & 255) ^ 128) - 128;
+                ACE_LOOP_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    if (t < nt) {
+                        int xb = t * 264 + ln * 33 + w * 4;
+                        float x0 = k_to_float(xsh[xb]);
+                        float x1 = k_to_float(xsh[xb + 1]);
+                        float x2 = k_to_float(xsh[xb + 2]);
+                        float x3 = k_to_float(xsh[xb + 3]);
+                        acc0[t] += d0 * (x0 * (float)q00 + x1 * (float)q01 +
+                                         x2 * (float)q02 + x3 * (float)q03);
+                        acc1[t] += d1 * (x0 * (float)q10 + x1 * (float)q11 +
+                                         x2 * (float)q12 + x3 * (float)q13);
+                    }
+                }
+            }
+            BARRIER();
+        }
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) {
+            part[rg * 128 + t * 8 + ln] = acc0[t];
+            part[rg * 128 + 64 + t * 8 + ln] = acc1[t];
+        }
+        BARRIER();
+        if (ln == 0) {
+            for (int rr = 0; rr < 2; ++rr) {
+                int row = row1;
+                if (rr == 0) row = row0;
+                if (row >= N) continue;
+                int pbase = rg * 128 + rr * 64;
+                ACE_LOOP_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    if (t < nt) {
+                        float s = 0.0f;
+                        ACE_LOOP_UNROLL
+                        for (int l = 0; l < 8; ++l) s += part[pbase + t * 8 + l];
+                        Y[(m0 + t) * N + row] =
+                            k_from_float(s + k_to_float(bias[row]));
+                    }
+                }
+            }
+        }
+    }
+)
+
+// F32 GEMV (M=1): lanes split K so reads are coalesced and the grid fills
+// the device (e.g. router n=256,k=2048 -> 64 blocks).
+ACE_KERNEL(ags_linear_f32_merged,
+    void ags_linear_f32_merged(int N, int K, int R, int lanes,
+                               ACE_T* X, ACE_T* W, ACE_T* bias, ACE_T* Y) {
+        ACE_SHARED(ACE_T, xcache, 8192);
+        ACE_SHARED(float, part, 256);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int row = bid * R + rg;
+        for (int i = lid; i < K && i < 8192; i += BSIZE) xcache[i] = X[i];
+        BARRIER();
+        float acc = 0.0f;
+        if (row < N) {
+            for (int k = ln; k < K; k += lanes) {
+                acc += k_to_float(xcache[k]) * k_to_float(W[row * K + k]);
+            }
+        }
+        part[lid] = acc;
+        BARRIER();
+        if (ln == 0 && row < N) {
+            float s = 0.0f;
+            for (int i = 0; i < lanes; ++i) s += part[rg * lanes + i];
+            Y[row] = k_from_float(s + k_to_float(bias[row]));
+        }
+    }
+)
+
+// F32 tiled (M>1): 16-token x 16-row block tile with K=64 shared-memory
+// staging of both X and W (padded stride 65 to avoid bank conflicts).
+// Greatly cuts global load instructions for the F32 router GEMM.
+ACE_KERNEL(ags_linear_f32_tiled,
+    void ags_linear_f32_tiled(int M, int N, int K, int Mt, int R,
+                              ACE_T* X, ACE_T* W, ACE_T* bias, ACE_T* Y) {
+        ACE_SHARED(ACE_T, xs, 1040);
+        ACE_SHARED(ACE_T, ws, 1040);
+        int bid = GID / BSIZE;
+        int lid = LID;
+        int nblk = (N + R - 1) / R;
+        int mb = bid / nblk;
+        int rb = bid - mb * nblk;
+        int tok = lid % Mt;
+        int rl = lid / Mt;
+        int row0 = rb * R;
+        int m0 = mb * Mt;
+        int row = row0 + rl;
+        int m = m0 + tok;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        float acc4 = 0.0f;
+        float acc5 = 0.0f;
+        float acc6 = 0.0f;
+        float acc7 = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += 64) {
+            for (int i = lid; i < 1024; i += BSIZE) {
+                int tk2 = i >> 6;
+                int kk = i & 63;
+                int gm = m0 + tk2;
+                int gk = k0 + kk;
+                ACE_T v = k_from_float(0.0f);
+                if (gm < M && gk < K) v = X[gm * K + gk];
+                xs[tk2 * 65 + kk] = v;
+            }
+            for (int i = lid; i < 1024; i += BSIZE) {
+                int rk2 = i >> 6;
+                int kk = i & 63;
+                int gr = row0 + rk2;
+                int gk = k0 + kk;
+                ACE_T v = k_from_float(0.0f);
+                if (gr < N && gk < K) v = W[gr * K + gk];
+                ws[rk2 * 65 + kk] = v;
+            }
+            BARRIER();
+            int xb = tok * 65;
+            int wb = rl * 65;
+            ACE_LOOP_UNROLL
+            for (int kk = 0; kk < 64; kk += 8) {
+                float x0 = k_to_float(xs[xb + kk + 0]);
+                float x1 = k_to_float(xs[xb + kk + 1]);
+                float x2 = k_to_float(xs[xb + kk + 2]);
+                float x3 = k_to_float(xs[xb + kk + 3]);
+                float x4 = k_to_float(xs[xb + kk + 4]);
+                float x5 = k_to_float(xs[xb + kk + 5]);
+                float x6 = k_to_float(xs[xb + kk + 6]);
+                float x7 = k_to_float(xs[xb + kk + 7]);
+                acc0 += x0 * k_to_float(ws[wb + kk + 0]);
+                acc1 += x1 * k_to_float(ws[wb + kk + 1]);
+                acc2 += x2 * k_to_float(ws[wb + kk + 2]);
+                acc3 += x3 * k_to_float(ws[wb + kk + 3]);
+                acc4 += x4 * k_to_float(ws[wb + kk + 4]);
+                acc5 += x5 * k_to_float(ws[wb + kk + 5]);
+                acc6 += x6 * k_to_float(ws[wb + kk + 6]);
+                acc7 += x7 * k_to_float(ws[wb + kk + 7]);
+            }
+            BARRIER();
+        }
+        if (row < N && m < M) {
+            float acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
+            Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+        }
+    }
+)
+
+// BF16 tiled (M>1) used by indexer projections and PLE matrices.
+ACE_KERNEL(ags_linear_bf16_tiled,
+    void ags_linear_bf16_tiled(int M, int N, int K, int Mt, int R,
+                               ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+        int bid = GID / BSIZE;
+        int lid = LID;
+        int nblk = (N + R - 1) / R;
+        int mb = bid / nblk;
+        int rb = bid - mb * nblk;
+        int tok = lid % Mt;
+        int rl = lid / Mt;
+        int row = rb * R + rl;
+        int m = mb * Mt + tok;
+        if (row >= N || m >= M) return;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        float acc4 = 0.0f;
+        float acc5 = 0.0f;
+        float acc6 = 0.0f;
+        float acc7 = 0.0f;
+        int xb = m * K;
+        int xi = xb >> 2;
+        int wvi = (row * K) >> 3;
+        int k = 0;
+        for (; k + 7 < K; k += 8) {
+            float x0;
+            float x1;
+            float x2;
+            float x3;
+            float x4;
+            float x5;
+            float x6;
+            float x7;
+            unsigned int a0;
+            unsigned int a1;
+            unsigned int a2;
+            unsigned int a3;
+            k_vload4f(X, xi, x0, x1, x2, x3);
+            k_vload4f(X, xi + 1, x4, x5, x6, x7);
+            k_vload4u(Wq, wvi, a0, a1, a2, a3);
+            acc0 += k_to_float(x0) * k_bf16_to_f32((unsigned short)(a0 & 0xffffu));
+            acc1 += k_to_float(x1) * k_bf16_to_f32((unsigned short)((a0 >> 16) & 0xffffu));
+            acc2 += k_to_float(x2) * k_bf16_to_f32((unsigned short)(a1 & 0xffffu));
+            acc3 += k_to_float(x3) * k_bf16_to_f32((unsigned short)((a1 >> 16) & 0xffffu));
+            acc4 += k_to_float(x4) * k_bf16_to_f32((unsigned short)(a2 & 0xffffu));
+            acc5 += k_to_float(x5) * k_bf16_to_f32((unsigned short)((a2 >> 16) & 0xffffu));
+            acc6 += k_to_float(x6) * k_bf16_to_f32((unsigned short)(a3 & 0xffffu));
+            acc7 += k_to_float(x7) * k_bf16_to_f32((unsigned short)((a3 >> 16) & 0xffffu));
+            xi += 2;
+            wvi += 1;
+        }
+        float acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
+        Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+    }
+)
+
+
+
+// BF16 GEMM for prefill (M >= 32, K % 32 == 0): 64x64 C tile per 256-thread
+// block, 16 accumulators per thread, X and W staged through shared memory.
+ACE_KERNEL(ags_linear_bf16_mm,
+    void ags_linear_bf16_mm(int M, int N, int K, ACE_T* X, unsigned char* Wq,
+                            ACE_T* bias, ACE_T* Y) {
+        ACE_SHARED(float, Xsh, 2112);
+        ACE_SHARED(float, Wsh, 2176);
+        int bid = GID / BSIZE;
+        int lid = LID;
+        int nt = (N + 63) >> 6;
+        int mt = (M + 63) >> 6;
+        if (bid >= mt * nt) return;
+        int mb = bid / nt;
+        int rb = bid - mb * nt;
+        int m0 = mb * 64;
+        int n0 = rb * 64;
+        int xr = lid >> 3;
+        int xc = (lid & 7) * 4;
+        int wr = lid >> 2;
+        int wc = (lid & 3) * 8;
+        int r0 = (lid >> 4) * 4;
+        int c0 = (lid & 15) * 4;
+        float acc[16];
+        for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+        for (int kc = 0; kc < K; kc += 32) {
+            float x00 = 0.0f; float x01 = 0.0f; float x02 = 0.0f; float x03 = 0.0f;
+            float x10 = 0.0f; float x11 = 0.0f; float x12 = 0.0f; float x13 = 0.0f;
+            int gm0 = m0 + xr;
+            int gm1 = m0 + xr + 32;
+            if (gm0 < M) {
+                k_vload4f(X, (gm0 * K + kc + xc) >> 2, x00, x01, x02, x03);
+                x00 = k_to_float(x00); x01 = k_to_float(x01);
+                x02 = k_to_float(x02); x03 = k_to_float(x03);
+            }
+            if (gm1 < M) {
+                k_vload4f(X, (gm1 * K + kc + xc) >> 2, x10, x11, x12, x13);
+                x10 = k_to_float(x10); x11 = k_to_float(x11);
+                x12 = k_to_float(x12); x13 = k_to_float(x13);
+            }
+            Xsh[xr * 33 + xc + 0] = x00; Xsh[xr * 33 + xc + 1] = x01;
+            Xsh[xr * 33 + xc + 2] = x02; Xsh[xr * 33 + xc + 3] = x03;
+            Xsh[(xr + 32) * 33 + xc + 0] = x10; Xsh[(xr + 32) * 33 + xc + 1] = x11;
+            Xsh[(xr + 32) * 33 + xc + 2] = x12; Xsh[(xr + 32) * 33 + xc + 3] = x13;
+            unsigned int a0 = 0; unsigned int a1 = 0; unsigned int a2 = 0; unsigned int a3 = 0;
+            if (n0 + wr < N) {
+                int wu = ((((n0 + wr) * (K >> 1)) + (kc >> 1)) >> 2) + (wc >> 3);
+                k_vload4u(Wq, wu, a0, a1, a2, a3);
+            }
+            float b0; float b1; float b2; float b3; float b4; float b5; float b6; float b7;
+            k_bf16x2_to_f32(a0, b0, b1); k_bf16x2_to_f32(a1, b2, b3);
+            k_bf16x2_to_f32(a2, b4, b5); k_bf16x2_to_f32(a3, b6, b7);
+            Wsh[(wc + 0) * 68 + wr] = b0; Wsh[(wc + 1) * 68 + wr] = b1;
+            Wsh[(wc + 2) * 68 + wr] = b2; Wsh[(wc + 3) * 68 + wr] = b3;
+            Wsh[(wc + 4) * 68 + wr] = b4; Wsh[(wc + 5) * 68 + wr] = b5;
+            Wsh[(wc + 6) * 68 + wr] = b6; Wsh[(wc + 7) * 68 + wr] = b7;
+            BARRIER();
+            for (int kk = 0; kk < 32; ++kk) {
+                float x0 = Xsh[(r0 + 0) * 33 + kk];
+                float x1 = Xsh[(r0 + 1) * 33 + kk];
+                float x2 = Xsh[(r0 + 2) * 33 + kk];
+                float x3 = Xsh[(r0 + 3) * 33 + kk];
+                float w0 = Wsh[kk * 68 + c0 + 0];
+                float w1 = Wsh[kk * 68 + c0 + 1];
+                float w2 = Wsh[kk * 68 + c0 + 2];
+                float w3 = Wsh[kk * 68 + c0 + 3];
+                acc[0] = k_fma(x0, w0, acc[0]); acc[1] = k_fma(x0, w1, acc[1]);
+                acc[2] = k_fma(x0, w2, acc[2]); acc[3] = k_fma(x0, w3, acc[3]);
+                acc[4] = k_fma(x1, w0, acc[4]); acc[5] = k_fma(x1, w1, acc[5]);
+                acc[6] = k_fma(x1, w2, acc[6]); acc[7] = k_fma(x1, w3, acc[7]);
+                acc[8] = k_fma(x2, w0, acc[8]); acc[9] = k_fma(x2, w1, acc[9]);
+                acc[10] = k_fma(x2, w2, acc[10]); acc[11] = k_fma(x2, w3, acc[11]);
+                acc[12] = k_fma(x3, w0, acc[12]); acc[13] = k_fma(x3, w1, acc[13]);
+                acc[14] = k_fma(x3, w2, acc[14]); acc[15] = k_fma(x3, w3, acc[15]);
+            }
+            BARRIER();
+        }
+        for (int i = 0; i < 4; ++i) {
+            int m = m0 + r0 + i;
+            if (m < M) {
+                for (int j = 0; j < 4; ++j) {
+                    int row = n0 + c0 + j;
+                    if (row < N) {
+                        Y[m * N + row] = k_from_float(acc[i * 4 + j] + k_to_float(bias[row]));
+                    }
+                }
+            }
+        }
+    }
+)
+
+// Per-32-element symmetric activation quantization for the int8 dp4a
+// prefill GEMMs. One thread per (token, 32-value block): writes signed int8
+// codes [m, k] and the float scale / code-sum per block.
+ACE_KERNEL(ags_quant_act_i8,
+void ags_quant_act_i8(int M, int K, ACE_T* X, signed char* Xq, float* Xs,
+                      float* Xsum) {
+    ACE_SHARED(float, xs_t, 4224);
+    ACE_SHARED(int, q_t, 4096);
+    int lid = LID;
+    int total = M * (K >> 5);
+    int g0 = GID - lid;
+    for (int t = 0; t < 2; ++t) {
+        int gt = g0 + t * 128;
+        if (gt >= total) break;
+        for (int i = 0; i < 16; ++i) {
+            int l = i * 256 + lid;
+            int qq = l >> 5;
+            int jj = l - qq * 32;
+            float val = 0.0f;
+            if (gt + qq < total) val = k_to_float(X[gt * 32 + l]);
+            xs_t[qq * 33 + jj] = val;
+        }
+        BARRIER();
+        if (lid < 128 && gt + lid < total) {
+            int b = lid * 33;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                float v = xs_t[b + j];
+                float a = v;
+                if (a < 0.0f) a = -a;
+                if (a > amax) amax = a;
+            }
+            float scale = amax / 127.0f;
+            float inv = 0.0f;
+            if (amax > 0.0f) inv = 127.0f / amax;
+            int sum = 0;
+            for (int j = 0; j < 32; ++j) {
+                float v = xs_t[b + j] * inv;
+                int qv = 0;
+                if (v >= 0.0f) qv = (int)(v + 0.5f);
+                else qv = (int)(v - 0.5f);
+                if (qv > 127) qv = 127;
+                if (qv < -127) qv = -127;
+                q_t[lid * 32 + j] = qv;
+                sum += qv;
+            }
+            Xs[gt + lid] = scale;
+            Xsum[gt + lid] = (float)sum;
+        }
+        BARRIER();
+        for (int i = 0; i < 16; ++i) {
+            int l = i * 256 + lid;
+            if (l < 4096 && gt * 32 + l < total * 32) {
+                Xq[gt * 32 + l] = (signed char)q_t[l];
+            }
+        }
+        BARRIER();
+    }
+}
+)
+
+// Q8_0 dp4a prefill GEMM: 8 tokens x 64 output rows per block, 32 row groups
+// of 2 rows x 8 K-split lanes. Each thread decodes two Q8_0 rows once per
+// 32-value block and reuses them across 8 tokens with k_vdot4_i8
+// (int8xint8 -> int32, 16 MACs per call). Activations stay int8.
+ACE_KERNEL(ags_linear_q8_0_dp4a,
+void ags_linear_q8_0_dp4a(int M, int N, int K, int lanes, unsigned char* Xq, float* Xs,
+                          unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+    ACE_SHARED(float, part, 4096);
+    int bid = GID / BSIZE;
+    int lid = LID;
+    int rowgroups = BSIZE / lanes;
+    int rows_per_block = rowgroups * 2;
+    int nblk = (N + rows_per_block - 1) / rows_per_block;
+    int mb = bid / nblk;
+    int rb = bid - mb * nblk;
+    int m0 = mb * 8;
+    if (m0 >= M) return;
+    int rg = lid / lanes;
+    int ln = lid - rg * lanes;
+    int row0 = rb * rows_per_block + rg * 2;
+    int row1 = row0 + 1;
+    int r0s = row0;
+    if (r0s >= N) r0s = 0;
+    int r1s = row1;
+    if (r1s >= N) r1s = 0;
+    int nb = K >> 5;
+    int kw4 = K >> 4;
+    int nt = M - m0;
+    if (nt > 8) nt = 8;
+    float acc0[8];
+    float acc1[8];
+    ACE_LOOP_UNROLL
+    for (int t = 0; t < 8; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+    if (row0 < N) {
+    for (int blk = ln; blk < nb; blk += lanes) {
+        int base0 = (r0s * nb + blk) * 34;
+        int base1 = (r1s * nb + blk) * 34;
+        float d0 = k_f16_to_f32((unsigned short)((unsigned int)Wq[base0] |
+                              ((unsigned int)Wq[base0 + 1] << 8)));
+        float d1 = k_f16_to_f32((unsigned short)((unsigned int)Wq[base1] |
+                              ((unsigned int)Wq[base1 + 1] << 8)));
+        unsigned int w0[8];
+        unsigned int w1[8];
+        ACE_LOOP_UNROLL
+        for (int w = 0; w < 8; ++w) {
+            int o0 = base0 + 2 + w * 4;
+            w0[w] = (unsigned int)((int)Wq[o0] | ((int)Wq[o0 + 1] << 8) |
+                                   ((int)Wq[o0 + 2] << 16) | ((int)Wq[o0 + 3] << 24));
+            int o1 = base1 + 2 + w * 4;
+            w1[w] = (unsigned int)((int)Wq[o1] | ((int)Wq[o1 + 1] << 8) |
+                                   ((int)Wq[o1 + 2] << 16) | ((int)Wq[o1 + 3] << 24));
+        }
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) {
+            if (t < nt) {
+                int vi = (m0 + t) * kw4 + blk * 2;
+                unsigned int a0;
+                unsigned int a1;
+                unsigned int a2;
+                unsigned int a3;
+                unsigned int b0;
+                unsigned int b1;
+                unsigned int b2;
+                unsigned int b3;
+                k_vload4u(Xq, vi, a0, a1, a2, a3);
+                k_vload4u(Xq, vi + 1, b0, b1, b2, b3);
+                int d0a = k_vdot4_i8(a0, a1, a2, a3, w0[0], w0[1], w0[2], w0[3]);
+                int d0b = k_vdot4_i8(b0, b1, b2, b3, w0[4], w0[5], w0[6], w0[7]);
+                int d1a = k_vdot4_i8(a0, a1, a2, a3, w1[0], w1[1], w1[2], w1[3]);
+                int d1b = k_vdot4_i8(b0, b1, b2, b3, w1[4], w1[5], w1[6], w1[7]);
+                float sx = Xs[(m0 + t) * nb + blk];
+                acc0[t] += sx * d0 * (float)(d0a + d0b);
+                acc1[t] += sx * d1 * (float)(d1a + d1b);
+            }
+        }
+    }
+    }
+    int pi_base = rg * 16 * lanes;
+    ACE_LOOP_UNROLL
+    for (int t = 0; t < 8; ++t) {
+        if (t < nt) {
+            part[pi_base + t * 2 * lanes + ln] = acc0[t];
+            part[pi_base + t * 2 * lanes + lanes + ln] = acc1[t];
+        }
+    }
+    BARRIER();
+    if (ln == 0 && row0 < N) {
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) {
+            if (t < nt) {
+                float s0 = 0.0f;
+                float s1 = 0.0f;
+                ACE_LOOP_UNROLL
+                for (int l = 0; l < lanes; ++l) {
+                    s0 += part[pi_base + t * 2 * lanes + l];
+                    s1 += part[pi_base + t * 2 * lanes + lanes + l];
+                }
+                Y[(m0 + t) * N + row0] = k_to_float(bias[row0]) + s0;
+                if (row1 < N) Y[(m0 + t) * N + row1] = k_to_float(bias[row1]) + s1;
+            }
+        }
+    }
+}
+)
+
+// Shared-memory tiled Q8_0 dp4a GEMM for prefill: block tile M=64 tokens x
+// N=32 rows, K chunk 128. Weight rows are decoded once per 64-token tile into
+// shared packed-int8 words (instead of once per 8 tokens), while the activation
+// tile is loaded once per N=32 tile. Each thread accumulates 2 rows x 4 tokens
+// in registers; four sub-blocks of 32 values per K chunk.
+ACE_KERNEL(ags_linear_q8_0_dp4a_tiled,
+void ags_linear_q8_0_dp4a_tiled(int M, int N, int K, unsigned char* Xq, float* Xs,
+                                unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+    ACE_SHARED(int, Wsh, 1056);
+    ACE_SHARED(int, Xsh, 2112);
+    ACE_SHARED(float, Wsc, 128);
+    ACE_SHARED(float, Xsc, 256);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ntiles = (N + 31) >> 5;
+    int mtiles = (M + 63) >> 6;
+    int mb = bid / ntiles;
+    int rb = bid - mb * ntiles;
+    if (mb >= mtiles || rb >= ntiles) return;
+    int m0 = mb * 64;
+    int n0 = rb * 32;
+    int nb = K >> 5;
+    int rpair = lid >> 4;
+    int tquad = lid & 15;
+    int row0 = n0 + rpair * 2;
+    int row1 = row0 + 1;
+    int t0 = m0 + tquad * 4;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    float acc4 = 0.0f;
+    float acc5 = 0.0f;
+    float acc6 = 0.0f;
+    float acc7 = 0.0f;
+    for (int kc = 0; kc < K; kc += 128) {
+        int kblk = kc >> 5;
+        if (lid < 128) {
+            int wr = lid >> 2;
+            int sb = lid & 3;
+            int grow = n0 + wr;
+            int gblk = kblk + sb;
+            int dst = wr * 33 + sb * 8;
+            if (grow < N) {
+                int off = (grow * nb + gblk) * 34;
+                Wsc[wr * 4 + sb] = k_f16_to_f32((unsigned short)((int)Wq[off] |
+                                   ((int)Wq[off + 1] << 8)));
+                for (int w = 0; w < 8; ++w) {
+                    int o = off + 2 + w * 4;
+                    Wsh[dst + w] = (int)((unsigned int)Wq[o] |
+                                         ((unsigned int)Wq[o + 1] << 8) |
+                                         ((unsigned int)Wq[o + 2] << 16) |
+                                         ((unsigned int)Wq[o + 3] << 24));
+                }
+            } else {
+                Wsc[wr * 4 + sb] = 0.0f;
+                for (int w = 0; w < 8; ++w) Wsh[dst + w] = 0;
+            }
+        }
+        {
+            int xr = lid >> 2;
+            int sb = lid & 3;
+            int grow_t = m0 + xr;
+            int gblk = kblk + sb;
+            int dst = xr * 33 + sb * 8;
+            if (grow_t < M) {
+                Xsc[lid] = Xs[grow_t * nb + gblk];
+                int off = grow_t * K + gblk * 32;
+                for (int w = 0; w < 8; ++w) {
+                    Xsh[dst + w] = (int)(((const unsigned int*)(Xq + off))[w]);
+                }
+            } else {
+                Xsc[lid] = 0.0f;
+                for (int w = 0; w < 8; ++w) Xsh[dst + w] = 0;
+            }
+        }
+        BARRIER();
+        if (t0 < M) {
+            ACE_LOOP_UNROLL_N(1)
+            for (int sb = 0; sb < 4; ++sb) {
+                float xs0 = Xsc[(tquad + 0) * 4 + sb];
+                float xs1 = Xsc[(tquad + 16) * 4 + sb];
+                float xs2 = Xsc[(tquad + 32) * 4 + sb];
+                float xs3 = Xsc[(tquad + 48) * 4 + sb];
+                float ws0 = Wsc[(rpair * 2 + 0) * 4 + sb];
+                float ws1 = Wsc[(rpair * 2 + 1) * 4 + sb];
+                int wbase0 = (rpair * 2 + 0) * 33 + sb * 8;
+                int wbase1 = (rpair * 2 + 1) * 33 + sb * 8;
+                unsigned int a0 = (unsigned int)Wsh[wbase0 + 0];
+                unsigned int a1 = (unsigned int)Wsh[wbase0 + 1];
+                unsigned int a2 = (unsigned int)Wsh[wbase0 + 2];
+                unsigned int a3 = (unsigned int)Wsh[wbase0 + 3];
+                unsigned int a4 = (unsigned int)Wsh[wbase0 + 4];
+                unsigned int a5 = (unsigned int)Wsh[wbase0 + 5];
+                unsigned int a6 = (unsigned int)Wsh[wbase0 + 6];
+                unsigned int a7 = (unsigned int)Wsh[wbase0 + 7];
+                unsigned int b0 = (unsigned int)Wsh[wbase1 + 0];
+                unsigned int b1 = (unsigned int)Wsh[wbase1 + 1];
+                unsigned int b2 = (unsigned int)Wsh[wbase1 + 2];
+                unsigned int b3 = (unsigned int)Wsh[wbase1 + 3];
+                unsigned int b4 = (unsigned int)Wsh[wbase1 + 4];
+                unsigned int b5 = (unsigned int)Wsh[wbase1 + 5];
+                unsigned int b6 = (unsigned int)Wsh[wbase1 + 6];
+                unsigned int b7 = (unsigned int)Wsh[wbase1 + 7];
+                for (int q = 0; q < 4; ++q) {
+                    int xt = tquad + q * 16;
+                    int xb = xt * 33 + sb * 8;
+                    unsigned int x0 = (unsigned int)Xsh[xb + 0];
+                    unsigned int x1 = (unsigned int)Xsh[xb + 1];
+                    unsigned int x2 = (unsigned int)Xsh[xb + 2];
+                    unsigned int x3 = (unsigned int)Xsh[xb + 3];
+                    unsigned int x4 = (unsigned int)Xsh[xb + 4];
+                    unsigned int x5 = (unsigned int)Xsh[xb + 5];
+                    unsigned int x6 = (unsigned int)Xsh[xb + 6];
+                    unsigned int x7 = (unsigned int)Xsh[xb + 7];
+                    int d0a = k_vdot4_i8(x0, x1, x2, x3, a0, a1, a2, a3);
+                    int d0b = k_vdot4_i8(x4, x5, x6, x7, a4, a5, a6, a7);
+                    int d1a = k_vdot4_i8(x0, x1, x2, x3, b0, b1, b2, b3);
+                    int d1b = k_vdot4_i8(x4, x5, x6, x7, b4, b5, b6, b7);
+                    float sxv = xs0;
+                    if (q == 1) sxv = xs1;
+                    else if (q == 2) sxv = xs2;
+                    else if (q == 3) sxv = xs3;
+                    float p0 = sxv * ws0 * (float)(d0a + d0b);
+                    float p1 = sxv * ws1 * (float)(d1a + d1b);
+                    if (q == 0) {
+                        acc0 += p0;
+                        acc4 += p1;
+                    } else if (q == 1) {
+                        acc1 += p0;
+                        acc5 += p1;
+                    } else if (q == 2) {
+                        acc2 += p0;
+                        acc6 += p1;
+                    } else {
+                        acc3 += p0;
+                        acc7 += p1;
+                    }
+                }
+            }
+        }
+        BARRIER();
+    }
+    float bias0 = 0.0f;
+    float bias1 = 0.0f;
+    if (row0 < N) bias0 = k_to_float(bias[row0]);
+    if (row1 < N) bias1 = k_to_float(bias[row1]);
+    for (int q = 0; q < 4; ++q) {
+        int tr = m0 + tquad + q * 16;
+        if (tr < M) {
+            float v0 = bias0;
+            float v1 = bias1;
+            if (q == 0) {
+                v0 += acc0;
+                v1 += acc4;
+            } else if (q == 1) {
+                v0 += acc1;
+                v1 += acc5;
+            } else if (q == 2) {
+                v0 += acc2;
+                v1 += acc6;
+            } else {
+                v0 += acc3;
+                v1 += acc7;
+            }
+            if (row0 < N) Y[tr * N + row0] = k_from_float(v0);
+            if (row1 < N) Y[tr * N + row1] = k_from_float(v1);
+        }
+    }
+}
+)
+
+// v4 shared-memory tiled Q8_0 dp4a GEMM for prefill: block tile M=64 tokens x
+// N=32 rows, 256 threads, thread tile 2 rows x 4 tokens. Shared weights and
+// activations use the same aligned 16-byte word-group layout as tiled3 so
+// every shared read is a single 128-bit load. Each 32-value dot product is
+// split into four independent length-2 sdot4 chains to hide instruction
+// latency while keeping VGPR use low enough for four resident blocks per CU.
+ACE_KERNEL(ags_linear_q8_0_dp4a_tiled4,
+void ags_linear_q8_0_dp4a_tiled4(int M, int N, int K, unsigned int* Xq, float* Xs,
+                                 unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+    ACE_SHARED(unsigned int, Wsh, 1024);
+    ACE_SHARED(unsigned int, Xsh, 2048);
+    ACE_SHARED(float, Wsc, 128);
+    ACE_SHARED(float, Xsc, 256);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ntiles = (N + 31) >> 5;
+    int mtiles = (M + 63) >> 6;
+    int mb = bid / ntiles;
+    int rb = bid - mb * ntiles;
+    if (mb >= mtiles || rb >= ntiles) return;
+    int m0 = mb * 64;
+    int n0 = rb * 32;
+    int nb = K >> 5;
+    int stage_r = lid >> 2;
+    int stage_sb = lid & 3;
+    int tquad = lid & 15;
+    int rpair = lid >> 4;
+    int row0 = rpair * 2;
+    int row1 = row0 + 1;
+    float acc0[4];
+    float acc1[4];
+    ACE_LOOP_UNROLL
+    for (int q = 0; q < 4; ++q) {
+        acc0[q] = 0.0f;
+        acc1[q] = 0.0f;
+    }
+    for (int kc = 0; kc < K; kc += 128) {
+        int kblk = kc >> 5;
+        if (lid < 128) {
+            int grow = n0 + stage_r;
+            int gblk = kblk + stage_sb;
+            unsigned int w0 = 0;
+            unsigned int w1 = 0;
+            unsigned int w2 = 0;
+            unsigned int w3 = 0;
+            unsigned int w4 = 0;
+            unsigned int w5 = 0;
+            unsigned int w6 = 0;
+            unsigned int w7 = 0;
+            if (grow < N) {
+                int off = (grow * nb + gblk) * 34;
+                Wsc[stage_sb * 32 + stage_r] =
+                    k_f16_to_f32((unsigned short)(int(Wq[off]) | (int(Wq[off + 1]) << 8)));
+                int o = off + 2;
+                w0 = (unsigned int)(int(Wq[o]) | (int(Wq[o + 1]) << 8) |
+                                    (int(Wq[o + 2]) << 16) | (int(Wq[o + 3]) << 24));
+                w1 = (unsigned int)(int(Wq[o + 4]) | (int(Wq[o + 5]) << 8) |
+                                    (int(Wq[o + 6]) << 16) | (int(Wq[o + 7]) << 24));
+                w2 = (unsigned int)(int(Wq[o + 8]) | (int(Wq[o + 9]) << 8) |
+                                    (int(Wq[o + 10]) << 16) | (int(Wq[o + 11]) << 24));
+                w3 = (unsigned int)(int(Wq[o + 12]) | (int(Wq[o + 13]) << 8) |
+                                    (int(Wq[o + 14]) << 16) | (int(Wq[o + 15]) << 24));
+                w4 = (unsigned int)(int(Wq[o + 16]) | (int(Wq[o + 17]) << 8) |
+                                    (int(Wq[o + 18]) << 16) | (int(Wq[o + 19]) << 24));
+                w5 = (unsigned int)(int(Wq[o + 20]) | (int(Wq[o + 21]) << 8) |
+                                    (int(Wq[o + 22]) << 16) | (int(Wq[o + 23]) << 24));
+                w6 = (unsigned int)(int(Wq[o + 24]) | (int(Wq[o + 25]) << 8) |
+                                    (int(Wq[o + 26]) << 16) | (int(Wq[o + 27]) << 24));
+                w7 = (unsigned int)(int(Wq[o + 28]) | (int(Wq[o + 29]) << 8) |
+                                    (int(Wq[o + 30]) << 16) | (int(Wq[o + 31]) << 24));
+            } else {
+                Wsc[stage_sb * 32 + stage_r] = 0.0f;
+            }
+            int base = (stage_sb * 2) * 32 + stage_r;
+            k_vstore4u_a(Wsh, base, w0, w1, w2, w3);
+            k_vstore4u_a(Wsh, base + 32, w4, w5, w6, w7);
+        }
+        {
+            int grow_t = m0 + stage_r;
+            int gblk = kblk + stage_sb;
+            unsigned int x0 = 0;
+            unsigned int x1 = 0;
+            unsigned int x2 = 0;
+            unsigned int x3 = 0;
+            unsigned int x4 = 0;
+            unsigned int x5 = 0;
+            unsigned int x6 = 0;
+            unsigned int x7 = 0;
+            if (grow_t < M) {
+                Xsc[stage_sb * 64 + stage_r] = Xs[grow_t * nb + gblk];
+                int off = grow_t * K + gblk * 32;
+                int xv = off >> 4;
+                k_vload4u_a(Xq, xv, x0, x1, x2, x3);
+                k_vload4u_a(Xq, xv + 1, x4, x5, x6, x7);
+            } else {
+                Xsc[stage_sb * 64 + stage_r] = 0.0f;
+            }
+            int base = (stage_sb * 2) * 64 + stage_r;
+            k_vstore4u_a(Xsh, base, x0, x1, x2, x3);
+            k_vstore4u_a(Xsh, base + 64, x4, x5, x6, x7);
+        }
+        BARRIER();
+        ACE_LOOP_UNROLL_N(1)
+        for (int sb = 0; sb < 4; ++sb) {
+            int wb0 = (sb * 2) * 32 + row0;
+            int wb1 = wb0 + 1;
+            unsigned int w00;
+            unsigned int w01;
+            unsigned int w02;
+            unsigned int w03;
+            unsigned int w04;
+            unsigned int w05;
+            unsigned int w06;
+            unsigned int w07;
+            unsigned int w10;
+            unsigned int w11;
+            unsigned int w12;
+            unsigned int w13;
+            unsigned int w14;
+            unsigned int w15;
+            unsigned int w16;
+            unsigned int w17;
+            k_vload4u_a(Wsh, wb0, w00, w01, w02, w03);
+            k_vload4u_a(Wsh, wb0 + 32, w04, w05, w06, w07);
+            k_vload4u_a(Wsh, wb1, w10, w11, w12, w13);
+            k_vload4u_a(Wsh, wb1 + 32, w14, w15, w16, w17);
+            float ws0 = Wsc[sb * 32 + row0];
+            float ws1 = Wsc[sb * 32 + row1];
+            for (int q = 0; q < 4; ++q) {
+                int tok = tquad + q * 16;
+                int xb = (sb * 2) * 64 + tok;
+                unsigned int x0;
+                unsigned int x1;
+                unsigned int x2;
+                unsigned int x3;
+                unsigned int x4;
+                unsigned int x5;
+                unsigned int x6;
+                unsigned int x7;
+                k_vload4u_a(Xsh, xb, x0, x1, x2, x3);
+                k_vload4u_a(Xsh, xb + 64, x4, x5, x6, x7);
+                float xs = Xsc[sb * 64 + tok];
+                int a0 = k_dot4_i8((int)x0, (int)w00, 0);
+                int a1 = k_dot4_i8((int)x2, (int)w02, 0);
+                int a2 = k_dot4_i8((int)x4, (int)w04, 0);
+                int a3 = k_dot4_i8((int)x6, (int)w06, 0);
+                a0 = k_dot4_i8((int)x1, (int)w01, a0);
+                a1 = k_dot4_i8((int)x3, (int)w03, a1);
+                a2 = k_dot4_i8((int)x5, (int)w05, a2);
+                a3 = k_dot4_i8((int)x7, (int)w07, a3);
+                float d0 = (float)((a0 + a1) + (a2 + a3));
+                int b0 = k_dot4_i8((int)x0, (int)w10, 0);
+                int b1 = k_dot4_i8((int)x2, (int)w12, 0);
+                int b2 = k_dot4_i8((int)x4, (int)w14, 0);
+                int b3 = k_dot4_i8((int)x6, (int)w16, 0);
+                b0 = k_dot4_i8((int)x1, (int)w11, b0);
+                b1 = k_dot4_i8((int)x3, (int)w13, b1);
+                b2 = k_dot4_i8((int)x5, (int)w15, b2);
+                b3 = k_dot4_i8((int)x7, (int)w17, b3);
+                float d1 = (float)((b0 + b1) + (b2 + b3));
+                acc0[q] += (xs * ws0) * d0;
+                acc1[q] += (xs * ws1) * d1;
+            }
+        }
+        BARRIER();
+    }
+    for (int q = 0; q < 4; ++q) {
+        int tr = m0 + tquad + q * 16;
+        if (tr < M) {
+            int gr0 = n0 + row0;
+            int gr1 = n0 + row1;
+            if (gr0 < N) Y[tr * N + gr0] = k_from_float(k_to_float(bias[gr0]) + acc0[q]);
+            if (gr1 < N) Y[tr * N + gr1] = k_from_float(k_to_float(bias[gr1]) + acc1[q]);
+        }
+    }
+}
+)
+
+#ifndef AGSERVE_KERNELS_ONLY
 
 namespace {
 
@@ -84,6 +1810,33 @@ public:
 
         ace_error_t err = ACE_ERROR;
         if (args->format == QuantFormat::kF32) {
+            if (M == 1 && K <= 8192) {
+                int R = 1;
+                int lanes = 256;
+                if (N >= 64) { R = 4; lanes = 64; }
+                else if (N >= 16) { R = 2; lanes = 128; }
+                void* margs[] = {&N, &K, &R, &lanes, x, w, bias, y};
+                int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f32_merged(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>((N + R - 1) / R) * R * (256 / R), 256,
+                                        margs, msizes, 8);
+                return CheckAce(err, "f32 merged launch");
+            }
+            if (M > 1 && (K % 8) == 0) {
+                int Mt = 16;
+                int R = 16;
+                int nblk = (N + R - 1) / R;
+                int mblk = (M + Mt - 1) / Mt;
+                void* targs[] = {&M, &N, &K, &Mt, &R, x, w, bias, y};
+                int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f32_tiled(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(nblk) * mblk * 256, 256,
+                                        targs, tsizes, 9);
+                return CheckAce(err, "f32 tiled launch");
+            }
             void* kargs[] = {&M, &N, &K, x, w, bias, y, scratch, &split_i};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, sizeof(int)};
             err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f32(), ACE_DTYPE_FLOAT32,
@@ -128,6 +1881,107 @@ public:
             // same row, and R rows share one cooperative activation LDS load.
             // Geometry is chosen purely from (N, K) by ags_q8_0_merged_r, so
             // no device-specific logic is needed at this call site.
+            if (fmt == 8 && args->m > 1 && (K % 8) == 0) {
+                if ((K % 32) == 0 && M >= 32) {
+                    int nblk = (N + 63) / 64;
+                    int mblk = (M + 63) / 64;
+                    void* targs[] = {&M, &N, &K, x, w, bias, y};
+                    int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_bf16_mm(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(nblk) * mblk * 256, 256,
+                                            targs, tsizes, 7);
+                    return CheckAce(err, "bf16 mm launch");
+                }
+                int Mt = 16;
+                int R = 16;
+                int nblk = (N + R - 1) / R;
+                int mblk = (M + Mt - 1) / Mt;
+                void* targs[] = {&M, &N, &K, &Mt, &R, x, w, bias, y};
+                int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_bf16_tiled(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(nblk) * mblk * 256, 256,
+                                        targs, tsizes, 9);
+                return CheckAce(err, "bf16 tiled launch");
+            }
+            // Keep small batches (<= 8 concurrent decode tokens) on the exact
+            // FP32 path so batched decode stays bit-consistent with single-token
+            // decode; prefill chunks (M >= 16) use the int8 dp4a path.
+            if (fmt == 0 && M >= 16 && N >= 1 && K <= 8192 && (K % 256) == 0 &&
+                args->xq && args->xs && args->xsum) {
+                // Int8 dp4a prefill path: quantize activations once per GEMM,
+                // then reuse each decoded Q8_0 weight row across 8 tokens.
+                ace_buffer_t xq = AceBuffer(args->xq);
+                ace_buffer_t xs = AceBuffer(args->xs);
+                ace_buffer_t xsum = AceBuffer(args->xsum);
+                void* qargs[] = {&M, &K, x, xq, xs, xsum};
+                int qsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_quant_act_i8(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(M) * (K >> 5), 256,
+                                        qargs, qsizes, 6);
+                if (err != ACE_OK) return CheckAce(err, "quant act launch");
+                // Shared-memory tiled path (64-token x 32-row blocks, 256
+                // threads): decode each Q8_0 weight row once per 64 tokens
+                // and stage the activation tile once per N=32 tile. It beats
+                // the 8-token dp4a kernel from M=64 upward for every N>=32
+                // (including small K and N=64/128); keep N<32 on the old
+                // path where a 32-row tile would mostly be masked.
+                if (M >= 64 && N >= 32) {
+                    int ntiles = (N + 31) / 32;
+                    int mtiles = (M + 63) / 64;
+                    void* targs[] = {&M, &N, &K, xq, xs, w, bias, y};
+                    int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream,
+                                            _ace_get_ags_linear_q8_0_dp4a_tiled4(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(ntiles) * mtiles * 256, 256,
+                                            targs, tsizes, 8);
+                    return CheckAce(err, "gemm dp4a tiled launch");
+                }
+                int lanes = ags_q8_dp4a_lanes(N, K);
+                int rows_per_block = (256 / lanes) * 2;
+                int nblk = (N + rows_per_block - 1) / rows_per_block;
+                int mblk = (M + 7) / 8;
+                void* dargs[] = {&M, &N, &K, &lanes, xq, xs, w, bias, y};
+                int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_q8_0_dp4a(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(nblk) * mblk * 256, 256,
+                                        dargs, dsizes, 9);
+                return CheckAce(err, "gemm dp4a launch");
+            }
+            if (fmt == 0 && args->m > 1 && (K % 32) == 0 && (K % 256) == 0) {
+                if (N >= 256) {
+                    // v2 batched kernel: 8-token x 2-row register tiling.
+                    int nblk = (N + 63) / 64;
+                    int mblk = (M + 7) / 8;
+                    void* targs[] = {&M, &N, &K, x, w, bias, y};
+                    int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream,
+                                            _ace_get_ags_linear_q8_0_tiled(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(nblk) * mblk * 256, 256,
+                                            targs, tsizes, 7);
+                } else {
+                    int mt = ags_q8_0_tiled_row_mt(M);
+                    int rt = ags_q8_0_tiled_row_r(N);
+                    int nblk = (N + rt - 1) / rt;
+                    int mblk = (M + mt - 1) / mt;
+                    void* targs[] = {&M, &N, &K, &mt, &rt, x, w, bias, y};
+                    int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream,
+                                            _ace_get_ags_linear_q8_0_tiled_row(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(nblk) * mblk * 256, 256,
+                                            targs, tsizes, 9);
+                }
+                return CheckAce(err, "gemm tiled launch");
+            }
             if (fmt == 0 && args->m == 1 && K <= 8192 && (K % 32) == 0) {
                 // Fused pair of Q8_0 GEMVs sharing x/k (e.g. HC down+inject).
                 if (args->n2 > 0 && args->weight2 && args->y2) {
@@ -188,3 +2042,5 @@ public:
 }  // namespace
 
 AGSERVE_REGISTER_MODULE(GemmModule)
+
+#endif  // AGSERVE_KERNELS_ONLY

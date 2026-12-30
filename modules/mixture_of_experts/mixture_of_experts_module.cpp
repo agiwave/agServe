@@ -12,7 +12,2954 @@
 #include "agserve/core/registry.h"
 
 // AgCompute kernels live in moe_kernels.h (shared with tools/q4_modbench).
-#include "moe_kernels.h"
+// AgCompute kernels are kept in this module source.
+// `has_perm` flags the optional expert-id -> physical-slot remap `perm`
+// (multi-GPU hot/cold sharding). Like ags_moe_merge's has_other, presence
+// is an explicit int flag rather than a null test: the Vulkan backend
+// declares buffer params as always-live SSBOs and rejects null handles.
+// Callers without a remap pass has_perm = 0 and alias perm to another
+// live int buffer; the kernel then never reads it.
+ACE_KERNEL(ags_moe_router,
+    void ags_moe_router(int M, int E, int top_k, ACE_T* logits, ACE_T* shared_logits,
+                        int* idx, ACE_T* weights, ACE_T* sg, int* perm, int has_perm) {
+        // One block per token, 256 lanes over the experts. The old version
+        // ran the whole softmax and O(E*top_k) insertion list on a single
+        // lane with dynamically indexed local arrays (spilled to local
+        // memory): ~0.3 ms per layer at decode. Shared arrays + block
+        // reduction cut that to a few microseconds; tie semantics are kept
+        // bit-identical to the single-lane insertion list (strict > moves up).
+        ACE_SHARED(float, probs, 512);
+        ACE_SHARED(float, work, 256);
+        ACE_SHARED(int, k_idx, 64);
+        ACE_SHARED(float, k_val, 64);
+        int t = GID / BSIZE;
+        if (t >= M) return;
+        float mx = k_to_float(logits[t * E]);
+        for (int e = LID; e < E; e += BSIZE) {
+            float v = k_to_float(logits[t * E + e]);
+            if (v > mx) mx = v;
+        }
+        // Block max via k_reduce_max (same primitive as sum). The first
+        // expert's value seeds every lane so NaN propagation matches the
+        // scalar loop's initial value.
+        k_reduce_max(mx, work);
+        mx = work[0];
+        BARRIER();
+        float lsum = 0.0f;
+        for (int e = LID; e < E; e += BSIZE) {
+            float ex = kexp(k_to_float(logits[t * E + e]) - mx);
+            probs[e] = ex;
+            lsum += ex;
+        }
+        k_reduce_sum(lsum, work);
+        float sum = work[0];
+        float inv = 1.0f / sum;
+        BARRIER();
+        if (LID == 0) {
+            int nk = 0;
+            for (int e = 0; e < E; ++e) {
+                float pe = probs[e];
+                if (pe != pe) continue;
+                if (nk < top_k || pe > k_val[nk - 1]) {
+                    int pos = nk < top_k ? nk : top_k - 1;
+                    while (pos > 0 && k_val[pos - 1] < pe) {
+                        k_val[pos] = k_val[pos - 1];
+                        k_idx[pos] = k_idx[pos - 1];
+                        --pos;
+                    }
+                    k_val[pos] = pe;
+                    k_idx[pos] = e;
+                    if (nk < top_k) ++nk;
+                }
+            }
+            float chosen_sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) {
+                float pe = k < nk ? k_val[k] * inv : 0.0f;
+                k_val[k] = pe;
+                chosen_sum += pe;
+            }
+            if (chosen_sum < 6.103515625e-5f) chosen_sum = 6.103515625e-5f;
+            float inv_chosen = 1.0f / chosen_sum;
+            for (int k = 0; k < top_k; ++k) {
+                int e = k_idx[k];
+                int slot = e;
+                if (has_perm != 0 && k < nk) slot = perm[e];
+                idx[t * top_k + k] = slot;
+                float pe = (k < nk) ? k_val[k] * inv_chosen : 0.0f;
+                weights[t * top_k + k] = k_from_float(pe);
+            }
+            float s = k_to_float(shared_logits[t]);
+            sg[t] = k_from_float(1.0f / (1.0f + kexp(-s)));
+        }
+        // Restore the full normalized distribution in logits[] so downstream
+        // consumers (if any) still see softmax probabilities.
+        for (int e = LID; e < E; e += BSIZE) {
+            logits[t * E + e] = k_from_float(probs[e] * inv);
+        }
+    }
+)
+
+// Quantized dot products. Format ids match core::QuantFormat:
+//   0 Q8_0, 2 Q4_K, 3 Q5_K, 4 Q6_K, 6 IQ4_XS, 8 BF16.
+// Builds a compact per-expert token/expert-pair list in one block. The
+// scratch buffer layout is: [0..256] expert offsets, [260..] pair indices
+// (p = t*top_k + k). Grouping lets the expert GEMMs read each expert's
+// weights once for all tokens routed to it instead of once per token.
+ACE_KERNEL(ags_moe_group,
+    void ags_moe_group(int M, int top_k, int e_begin, int e_end, int* idx,
+                       int* group_buf) {
+        ACE_SHARED(int, red, 256);
+        int lid = LID;
+        int bid = (GID - lid) / 256;
+        int ne = e_end - e_begin;
+        int pairs = M * top_k;
+        if (bid >= ne) return;
+        int e = e_begin + bid;
+        int c = 0;
+        for (int p = lid; p < pairs; p += 256) {
+            if (idx[p] == e) c++;
+        }
+        red[lid] = c;
+        BARRIER();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (lid < s) red[lid] = red[lid] + red[lid + s];
+            BARRIER();
+        }
+        if (lid == 0) group_buf[131072 + bid] = red[0];
+    }
+)
+
+// Second pass of expert grouping: converts raw per-expert counts (temporarily
+// staged at group_buf[131072..131327], well past the 260+ pair list for chunk
+// sizes with M*top_k < 130000) into exclusive offsets group_buf[0..ne] and
+// scatters pair indices into group_buf[260 + pos] in ascending p order. Each
+// block handles one expert with 256 threads over contiguous pair segments.
+ACE_KERNEL(ags_moe_group_scat,
+    void ags_moe_group_scat(int M, int top_k, int e_begin, int e_end, int* idx,
+                            int* group_buf) {
+        ACE_SHARED(int, soff, 256);
+        ACE_SHARED(int, sc, 256);
+        int lid = LID;
+        int bid = (GID - lid) / 256;
+        int ne = e_end - e_begin;
+        int pairs = M * top_k;
+        if (bid >= ne) return;
+        int e = e_begin + bid;
+        int rawc = group_buf[131072 + bid];
+        soff[lid] = 0;
+        if (lid < ne) soff[lid] = group_buf[131072 + lid];
+        BARRIER();
+        for (int d = 1; d < ne; d <<= 1) {
+            int add = 0;
+            if (lid >= d) add = soff[lid - d];
+            BARRIER();
+            if (lid >= d) soff[lid] = soff[lid] + add;
+            BARRIER();
+        }
+        int start_b = soff[bid] - rawc;
+        if (lid == 0) {
+            group_buf[bid] = start_b;
+            if (bid == 0) group_buf[ne] = soff[ne - 1];
+        }
+        int p0 = (lid * pairs) >> 8;
+        int p1 = ((lid + 1) * pairs) >> 8;
+        int lc = 0;
+        for (int p = p0; p < p1; ++p) {
+            if (idx[p] == e) lc++;
+        }
+        sc[lid] = lc;
+        BARRIER();
+        for (int d = 1; d < 256; d <<= 1) {
+            int add = 0;
+            if (lid >= d) add = sc[lid - d];
+            BARRIER();
+            if (lid >= d) sc[lid] = sc[lid] + add;
+            BARRIER();
+        }
+        int my_off = start_b + sc[lid] - lc;
+        for (int p = p0; p < p1; ++p) {
+            if (idx[p] == e) {
+                group_buf[260 + my_off] = p;
+                my_off++;
+            }
+        }
+    }
+)
+
+ACE_KERNEL(ags_moe_expert_gu,
+    float ags_moe_iq4nl_value(int i) {
+        if (i == 0) return -127.0f;
+        if (i == 1) return -104.0f;
+        if (i == 2) return -83.0f;
+        if (i == 3) return -65.0f;
+        if (i == 4) return -49.0f;
+        if (i == 5) return -35.0f;
+        if (i == 6) return -22.0f;
+        if (i == 7) return -10.0f;
+        if (i == 8) return 1.0f;
+        if (i == 9) return 13.0f;
+        if (i == 10) return 25.0f;
+        if (i == 11) return 38.0f;
+        if (i == 12) return 53.0f;
+        if (i == 13) return 69.0f;
+        if (i == 14) return 89.0f;
+        return 113.0f;
+    }
+    float ags_moe_dot(unsigned char* Wq, int row, int nb, int K, int fmt, int k0,
+                      float x0, float x1, float x2, float x3,
+                      float x4, float x5, float x6, float x7) {
+        if (fmt == 0) {
+            int base = (row * nb + (k0 >> 5)) * 34;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int l0 = k0 & 31;
+            int q0 = (((int)Wq[base + 2 + l0 + 0]) ^ 128) - 128;
+            int q1 = (((int)Wq[base + 2 + l0 + 1]) ^ 128) - 128;
+            int q2 = (((int)Wq[base + 2 + l0 + 2]) ^ 128) - 128;
+            int q3 = (((int)Wq[base + 2 + l0 + 3]) ^ 128) - 128;
+            int q4 = (((int)Wq[base + 2 + l0 + 4]) ^ 128) - 128;
+            int q5 = (((int)Wq[base + 2 + l0 + 5]) ^ 128) - 128;
+            int q6 = (((int)Wq[base + 2 + l0 + 6]) ^ 128) - 128;
+            int q7 = (((int)Wq[base + 2 + l0 + 7]) ^ 128) - 128;
+            return d * (x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3 +
+                        x4 * q4 + x5 * q5 + x6 * q6 + x7 * q7);
+        }
+        if (fmt == 2 || fmt == 3) {
+            int kk = k0 & 255;
+            int j = kk >> 5;
+            int l0 = kk & 31;
+            int g = j >> 1;
+            int nib = j & 1;
+            int bsize;
+            int ql;
+            if (fmt == 2) {
+                bsize = 144;
+                ql = 16 + 32 * g + l0;
+            } else {
+                bsize = 176;
+                ql = 48 + 32 * g + l0;
+            }
+            int base = (row * nb + (k0 >> 8)) * bsize;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float dmin = k_f16_to_f32((unsigned short)mb);
+            int sc;
+            int mn;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
+            } else {
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+            }
+            int qbase = base + ql;
+            int qhbase = base + 16 + l0;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                float xv;
+                if (u == 0) xv = x0;
+                else if (u == 1) xv = x1;
+                else if (u == 2) xv = x2;
+                else if (u == 3) xv = x3;
+                else if (u == 4) xv = x4;
+                else if (u == 5) xv = x5;
+                else if (u == 6) xv = x6;
+                else xv = x7;
+                int q = (((int)Wq[qbase + u]) >> (nib * 4)) & 15;
+                if (fmt == 3) q += ((((int)Wq[qhbase + u] >> j) & 1) * 16);
+                sq += xv * (float)q;
+                sx += xv;
+            }
+            return d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        if (fmt == 4) {
+            int kk = k0 & 255;
+            int j = kk >> 5;
+            int l0 = kk & 31;
+            int nseg = j >> 2;
+            int seg = j & 3;
+            int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
+            int base = (row * nb + (k0 >> 8)) * 210;
+            int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+            int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
+            int qhbase = base + 128 + nseg * 32 + l0;
+            int shift = seg * 2;
+            int hi_nib = seg >> 1;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                float xv;
+                if (u == 0) xv = x0;
+                else if (u == 1) xv = x1;
+                else if (u == 2) xv = x2;
+                else if (u == 3) xv = x3;
+                else if (u == 4) xv = x4;
+                else if (u == 5) xv = x5;
+                else if (u == 6) xv = x6;
+                else xv = x7;
+                int q = ((((int)Wq[qlbase + u]) >> (hi_nib * 4)) & 15) |
+                        ((((int)Wq[qhbase + u] >> shift) & 3) << 4);
+                sq += xv * (float)q;
+                sx += xv;
+            }
+            return d * (float)sc * (sq - 32.0f * sx);
+        }
+        if (fmt == 6) {
+            int base = (row * nb + (k0 >> 8)) * 136;
+            int sub = (k0 & 255) >> 5;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int sh = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            int sbyte = (int)Wq[base + 4 + (sub >> 1)];
+            int sl = (sbyte >> ((sub & 1) * 4)) & 15;
+            int ls = sl | (((sh >> (2 * sub)) & 3) << 4);
+            float dl = d * (float)(ls - 32);
+            int qs = base + 8 + sub * 16;
+            int i0 = (k0 & 31) & 15;
+            int hi = (k0 & 31) >> 4;
+            float sq = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                float xv;
+                if (u == 0) xv = x0;
+                else if (u == 1) xv = x1;
+                else if (u == 2) xv = x2;
+                else if (u == 3) xv = x3;
+                else if (u == 4) xv = x4;
+                else if (u == 5) xv = x5;
+                else if (u == 6) xv = x6;
+                else xv = x7;
+                int idx;
+                // NOTE: `hi != 0`, not `hi` — the Vulkan helper-specialization
+                // path does not run the bool-condition rewrite that the entry
+                // path applies, and GLSL rejects a bare int as a condition.
+                if (hi != 0) idx = ((int)Wq[qs + i0 + u]) >> 4;
+                else idx = ((int)Wq[qs + i0 + u]) & 15;
+                sq += xv * ags_moe_iq4nl_value(idx);
+            }
+            return dl * sq;
+        }
+        int b0 = (int)Wq[(row * K + k0 + 0) * 2] | ((int)Wq[(row * K + k0 + 0) * 2 + 1] << 8);
+        int b1 = (int)Wq[(row * K + k0 + 1) * 2] | ((int)Wq[(row * K + k0 + 1) * 2 + 1] << 8);
+        int b2 = (int)Wq[(row * K + k0 + 2) * 2] | ((int)Wq[(row * K + k0 + 2) * 2 + 1] << 8);
+        int b3 = (int)Wq[(row * K + k0 + 3) * 2] | ((int)Wq[(row * K + k0 + 3) * 2 + 1] << 8);
+        int b4 = (int)Wq[(row * K + k0 + 4) * 2] | ((int)Wq[(row * K + k0 + 4) * 2 + 1] << 8);
+        int b5 = (int)Wq[(row * K + k0 + 5) * 2] | ((int)Wq[(row * K + k0 + 5) * 2 + 1] << 8);
+        int b6 = (int)Wq[(row * K + k0 + 6) * 2] | ((int)Wq[(row * K + k0 + 6) * 2 + 1] << 8);
+        int b7 = (int)Wq[(row * K + k0 + 7) * 2] | ((int)Wq[(row * K + k0 + 7) * 2 + 1] << 8);
+        return x0 * k_bf16_to_f32((unsigned short)b0) + x1 * k_bf16_to_f32((unsigned short)b1) +
+               x2 * k_bf16_to_f32((unsigned short)b2) + x3 * k_bf16_to_f32((unsigned short)b3) +
+               x4 * k_bf16_to_f32((unsigned short)b4) + x5 * k_bf16_to_f32((unsigned short)b5) +
+               x6 * k_bf16_to_f32((unsigned short)b6) + x7 * k_bf16_to_f32((unsigned short)b7);
+    }
+    // Q4_K fast path: decode the block header (d/dmin fp16 and the 6-bit
+    // scale/min) once for a 32-element sub-block instead of re-decoding it in
+    // every 8-element dot. The 32 elements are still accumulated four chunks
+    // at a time in the original order, so results are bit-identical to
+    // ags_moe_dot(fmt=2). `k0` must be 32-aligned; `x` points at LDS xcache.
+    float ags_moe_q4k_dot32(unsigned char* Wq, int row, int nb, int K, int k0, ACE_T* x) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc = 0;
+        int mn = 0;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g;
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                if (k0 + cc + u < K) {
+                    int q = (((int)Wq[qbase + cc + u]) >> (nib * 4)) & 15;
+                    float xv = k_to_float(x[k0 + cc + u]);
+                    sq += xv * (float)q;
+                    sx += xv;
+                }
+            }
+            total += d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        return total;
+    }
+    // Split-K variant of the gate/up expert GEMV. With split > 1 the K
+    // reduction is cut into `split` contiguous chunk ranges; each work item
+    // computes one (t, expert, n, split-slice) partial dot and stores it to
+    // scratch[(tk*2*inter + o)*split + s]. A follow-up ags_moe_reduce kernel
+    // folds the partials into gu. split == 1 keeps the original single-pass
+    // behaviour (direct write to gu), so CPU and large-batch paths are
+    // unchanged. The residency check is repeated per slice; non-resident
+    // experts contribute zero partials so the reduce still yields zero.
+    void ags_moe_expert_gu(int M, int D, int inter, int top_k, int fmt,
+                           ACE_T* x, int* idx, unsigned char* w_gate, unsigned char* w_up,
+                           ACE_T* gu, int e_begin, int e_end, int e_shift,
+                           int* slot_list, int slot_count, int split, ACE_T* scratch) {
+        int gid = GID;
+        int pair_n = M * top_k * inter;
+        int total = (split > 1) ? pair_n * split : pair_n;
+        int s = 0;
+        // NOTE: one declaration per line — a comma-separated declarator list
+        // (e.g. `int n, tk;`) trips a GCC-15 preprocessor bug where the ACE_KERNEL
+        // macro miscounts the code argument.
+        int n = 0;
+        int tk = 0;
+        if (split > 1) {
+            s = gid % split;
+            int rest = gid / split;
+            n = rest % inter;
+            tk = rest / inter;
+        } else {
+            n = gid % inter;
+            tk = gid / inter;
+        }
+        int k = tk % top_k;
+        int t = tk / top_k;
+        // LDS-resident activation. inter=512 is divisible by block=128 and the
+        // split factor is a power of two, so all 128 work items in a block map
+        // to the same (t,k) and read the same x[t]. Load it once cooperatively
+        // instead of every item re-reading 2048 floats from global memory.
+        // Every item (including out-of-range ones) must reach BARRIER, so the
+        // range check is deferred until after the load.
+        ACE_SHARED(ACE_T, xcache, 2048);
+        int tsafe = (t < M) ? t : 0;
+        for (int i = LID; i < D; i += BSIZE) {
+            xcache[i] = x[tsafe * D + i];
+        }
+        BARRIER();
+        if (gid >= total) return;
+        int e = idx[t * top_k + k];
+        bool resident = true;
+        if (slot_count > 0) {
+            resident = false;
+            for (int i = 0; i < slot_count; ++i) {
+                if (slot_list[i] == e) { resident = true; break; }
+            }
+        } else if (e < e_begin || e >= e_end) {
+            resident = false;
+        }
+        int o_base = tk * 2 * inter;
+        if (!resident) {
+            if (split > 1) {
+                scratch[(o_base + n) * split + s] = k_from_float(0.0f);
+                scratch[(o_base + inter + n) * split + s] = k_from_float(0.0f);
+            } else {
+                gu[o_base + n] = k_from_float(0.0f);
+                gu[o_base + inter + n] = k_from_float(0.0f);
+            }
+            return;
+        }
+        int row = (e - e_shift) * inter + n;
+        int nb = (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6) ? ((D + 255) >> 8) : ((D + 31) >> 5);
+        int nchunks = (D + 7) >> 3;
+        int c0 = 0;
+        int c1 = nchunks;
+        if (split > 1) {
+            // Plain int32 math on purpose: nchunks*s <= D and c0*subn <=
+            // D^2/256 are far below INT32_MAX for real shapes, and a
+            // (long long) cast would nest inside the outer (int) cast,
+            // which the single-pass Vulkan C->GLSL cast rewrite cannot
+            // translate (the inner C-style cast survives and fails parsing).
+            c0 = nchunks * s / split;
+            c1 = nchunks * (s + 1) / split;
+        }
+        float ag = 0.0f;
+        float au = 0.0f;
+        if (fmt == 2) {
+            // Q4_K: iterate 32-element sub-blocks. c0/c1 are chunk (8-elem)
+            // indices; map them proportionally onto sub-block boundaries so
+            // the block header is decoded once per 32 elements and the split
+            // ranges tile [0, subn) exactly once for any split factor.
+            int subn = (D + 31) >> 5;
+            int sub0 = c0 * subn / nchunks;
+            int sub1 = c1 * subn / nchunks;
+            for (int sb = sub0; sb < sub1 && sb < subn; ++sb) {
+                int k0 = sb << 5;
+                ag += ags_moe_q4k_dot32(w_gate, row, nb, D, k0, xcache);
+                au += ags_moe_q4k_dot32(w_up, row, nb, D, k0, xcache);
+            }
+        } else {
+            for (int c = c0; c < c1; ++c) {
+                int k0 = c << 3;
+                float xv[8];
+                for (int u = 0; u < 8; ++u) {
+                    if (k0 + u < D) xv[u] = k_to_float(xcache[k0 + u]);
+                    else xv[u] = 0.0f;
+                }
+                ag += ags_moe_dot(w_gate, row, nb, D, fmt, k0,
+                                  xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+                au += ags_moe_dot(w_up, row, nb, D, fmt, k0,
+                                  xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+            }
+        }
+        if (split > 1) {
+            scratch[(o_base + n) * split + s] = k_from_float(ag);
+            scratch[(o_base + inter + n) * split + s] = k_from_float(au);
+        } else {
+            gu[o_base + n] = k_from_float(ag);
+            gu[o_base + inter + n] = k_from_float(au);
+        }
+    }
+)
+
+// Coalesced, K-parallel decode (M=1) variant of ags_moe_expert_gu. The scalar
+// kernel above assigns one thread to one (tk, n) output and serially reduces
+// all D=2048 K elements while reading two rows (gate + up) strided by nb*bsize
+// bytes -- warp loads are scattered and only one 128B line per 10-20 B is used.
+// Here one 256-thread block cooperates on R rows of the SAME (t,k), sharing a
+// single cooperative activation load, and `lanes = 256/R` lanes split K on
+// 32-element quantization sub-block boundaries so each lane reads consecutive
+// weight bytes from the same row. Partial gate/up sums are reduced via LDS.
+// Geometry (R, lanes) is chosen purely by the host from the shape, never by
+// device. Launch with block=256, grid=top_k*(inter/R)*256.
+ACE_KERNEL(ags_moe_expert_gu_merged,
+    float ags_moe_iq4nl_value(int i, float* tab) {
+        return tab[i];
+    }
+    float ags_moe_q4k_dot32(unsigned char* Wq, int row, int nb, int K, int k0,
+                            ACE_T* x, int xoff) {
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int g = j >> 1;
+        int nib = j & 1;
+        int base = (row * nb + (k0 >> 8)) * 144;
+        int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+        int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        float dmin = k_f16_to_f32((unsigned short)mb);
+        int sc;
+        int mn;
+        if (j < 4) {
+            sc = ((int)Wq[base + 4 + j]) & 63;
+            mn = ((int)Wq[base + 8 + j]) & 63;
+        } else {
+            sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+            mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+        }
+        int qbase = base + 16 + 32 * g;
+        const unsigned char* qp = Wq + qbase;
+        int shift = nib * 4;
+        float sq = 0.0f;
+        float sx = 0.0f;
+        /* Four offset bytes assemble into one 32-bit word (qbase and base are
+         * 16-byte aligned), so the compiler emits one 32-bit load per 4 values
+         * instead of 4 byte loads. K is a multiple of 256 on decode shapes. */
+        for (int w = 0; w < 8; ++w) {
+            int v = (int)qp[w * 4] | ((int)qp[w * 4 + 1] << 8) |
+                    ((int)qp[w * 4 + 2] << 16) | ((int)qp[w * 4 + 3] << 24);
+            int u = w * 4;
+            float x0 = k_to_float(x[xoff + k0 + u + 0]);
+            float x1 = k_to_float(x[xoff + k0 + u + 1]);
+            float x2 = k_to_float(x[xoff + k0 + u + 2]);
+            float x3 = k_to_float(x[xoff + k0 + u + 3]);
+            sx += x0 + x1 + x2 + x3;
+            sq += x0 * (float)(((v >> shift) & 15))
+                + x1 * (float)(((v >> (8 + shift)) & 15))
+                + x2 * (float)(((v >> (16 + shift)) & 15))
+                + x3 * (float)(((v >> (24 + shift)) & 15));
+        }
+        return d * (float)sc * sq - dmin * (float)mn * sx;
+    }
+    float ags_moe_dot32(int fmt, unsigned char* Wq, int row, int nb, int K, int k0,
+                        ACE_T* x, int xoff, float* tab) {
+        if (fmt == 2) return ags_moe_q4k_dot32(Wq, row, nb, K, k0, x, xoff);
+        if (fmt == 6) {
+            int base = (row * nb + (k0 >> 8)) * 136;
+            int sub = (k0 & 255) >> 5;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            int sh = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            int sbyte = (int)Wq[base + 4 + (sub >> 1)];
+            int sl = (sbyte >> ((sub & 1) * 4)) & 15;
+            int ls = sl | (((sh >> (2 * sub)) & 3) << 4);
+            float dl = d * (float)(ls - 32);
+            const unsigned char* qs = Wq + base + 8 + sub * 16;
+            float sq = 0.0f;
+            /* 16 bytes = 4 words; each byte holds two 4-bit indices (low
+             * nibble -> element j, high nibble -> element j+16). Assemble one
+             * 32-bit load per 4 bytes and look up the 16-entry LDS table. */
+            for (int w = 0; w < 4; ++w) {
+                int v = (int)qs[w * 4] | ((int)qs[w * 4 + 1] << 8) |
+                        ((int)qs[w * 4 + 2] << 16) | ((int)qs[w * 4 + 3] << 24);
+                int u = w * 4;
+                for (int j = 0; j < 4; ++j) {
+                    int idx0 = (v >> (8 * j)) & 15;
+                    int idx1 = (v >> (8 * j + 4)) & 15;
+                    sq += k_to_float(x[xoff + k0 + u + j]) * ags_moe_iq4nl_value(idx0, tab)
+                        + k_to_float(x[xoff + k0 + u + j + 16]) * ags_moe_iq4nl_value(idx1, tab);
+                }
+            }
+            return dl * sq;
+        }
+        if (fmt == 3) {
+            int j = (k0 & 255) >> 5;
+            int g = j >> 1;
+            int nib = j & 1;
+            int base = (row * nb + (k0 >> 8)) * 176;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float dmin = k_f16_to_f32((unsigned short)mb);
+            int sc;
+            int mn;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
+            } else {
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+            }
+            const unsigned char* ql = Wq + base + 48 + 32 * g;
+            const unsigned char* qh = Wq + base + 16;
+            int ls = nib * 4;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                int vl = (int)ql[w * 4] | ((int)ql[w * 4 + 1] << 8) |
+                         ((int)ql[w * 4 + 2] << 16) | ((int)ql[w * 4 + 3] << 24);
+                int vh = (int)qh[w * 4] | ((int)qh[w * 4 + 1] << 8) |
+                         ((int)qh[w * 4 + 2] << 16) | ((int)qh[w * 4 + 3] << 24);
+                int u = w * 4;
+                float x0 = k_to_float(x[xoff + k0 + u + 0]);
+                float x1 = k_to_float(x[xoff + k0 + u + 1]);
+                float x2 = k_to_float(x[xoff + k0 + u + 2]);
+                float x3 = k_to_float(x[xoff + k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> ls) & 15) + (((vh >> j) & 1) * 16))
+                    + x1 * (float)(((vl >> (8 + ls)) & 15) + (((vh >> (8 + j)) & 1) * 16))
+                    + x2 * (float)(((vl >> (16 + ls)) & 15) + (((vh >> (16 + j)) & 1) * 16))
+                    + x3 * (float)(((vl >> (24 + ls)) & 15) + (((vh >> (24 + j)) & 1) * 16));
+            }
+            return d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        /* fmt 4 (Q6_K): 32 elements split into two 16-element halves with
+         * distinct per-16 scales; each half's 16 bytes assemble into 4 words. */
+        int j = (k0 & 255) >> 5;
+        int nseg = j >> 2;
+        int seg = j & 3;
+        int base = (row * nb + (k0 >> 8)) * 210;
+        int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        const unsigned char* ql = Wq + base + nseg * 64 + (seg & 1) * 32;
+        const unsigned char* qh = Wq + base + 128 + nseg * 32;
+        int shift = seg * 2;
+        int hi_nib = (seg >> 1) * 4;
+        float total = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            int si = nseg * 8 + seg * 2 + half;
+            int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+            const unsigned char* qlh = ql + half * 16;
+            const unsigned char* qhh = qh + half * 16;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                int vl = (int)qlh[w * 4] | ((int)qlh[w * 4 + 1] << 8) |
+                         ((int)qlh[w * 4 + 2] << 16) | ((int)qlh[w * 4 + 3] << 24);
+                int vh = (int)qhh[w * 4] | ((int)qhh[w * 4 + 1] << 8) |
+                         ((int)qhh[w * 4 + 2] << 16) | ((int)qhh[w * 4 + 3] << 24);
+                int u = half * 16 + w * 4;
+                float x0 = k_to_float(x[xoff + k0 + u + 0]);
+                float x1 = k_to_float(x[xoff + k0 + u + 1]);
+                float x2 = k_to_float(x[xoff + k0 + u + 2]);
+                float x3 = k_to_float(x[xoff + k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> hi_nib) & 15) | (((vh >> shift) & 3) << 4))
+                    + x1 * (float)(((vl >> (8 + hi_nib)) & 15) | (((vh >> (8 + shift)) & 3) << 4))
+                    + x2 * (float)(((vl >> (16 + hi_nib)) & 15) | (((vh >> (16 + shift)) & 3) << 4))
+                    + x3 * (float)(((vl >> (24 + hi_nib)) & 15) | (((vh >> (24 + shift)) & 3) << 4));
+            }
+            total += d * (float)sc * (sq - 32.0f * sx);
+        }
+        return total;
+    }
+    void ags_moe_expert_gu_merged(int M, int D, int inter, int top_k, int fmt,
+                                  ACE_T* x, int* idx, unsigned char* w_gate,
+                                  unsigned char* w_up, ACE_T* gu,
+                                  int e_begin, int e_end, int e_shift,
+                                  int* slot_list, int slot_count,
+                                  int R, int lanes, int grouped, int* group_buf) {
+        ACE_SHARED(ACE_T, xcache, 2048);
+        ACE_SHARED(float, part, 2048);
+        ACE_SHARED(float, iq4tab, 16);
+        int lid = LID;
+        if (lid == 0) {
+            iq4tab[0] = -127.0f; iq4tab[1] = -104.0f; iq4tab[2] = -83.0f; iq4tab[3] = -65.0f;
+            iq4tab[4] = -49.0f;  iq4tab[5] = -35.0f;  iq4tab[6] = -22.0f; iq4tab[7] = -10.0f;
+            iq4tab[8] = 1.0f;    iq4tab[9] = 13.0f;   iq4tab[10] = 25.0f; iq4tab[11] = 38.0f;
+            iq4tab[12] = 53.0f;  iq4tab[13] = 69.0f;  iq4tab[14] = 89.0f; iq4tab[15] = 113.0f;
+        }
+        int bid = GID / BSIZE;
+        if (grouped != 0) {
+            // Prefill (M > 1) grouped path: block = expert * row-group; R=32
+            // rows, lanes=8 split K. Lanes read consecutive weight blocks
+            // (coalesced) and each expert's match list is processed in
+            // tiles of 4 tokens with a shared lane reduction.
+            BARRIER();
+            int ne = e_end - e_begin;
+            int ngrp2 = inter / R;
+            int g = bid / ngrp2;
+            int ng2 = bid - g * ngrp2;
+            if (g >= ne || R != 32 || lanes != 8) return;
+            int e = e_begin + g;
+            int start = group_buf[g];
+            int end = group_buf[g + 1];
+            int rg = lid / lanes;
+            int ln = lid - rg * lanes;
+            int n2 = ng2 * R + rg;
+            int row = (e - e_shift) * inter + n2;
+            int nb2 = (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6)
+                ? ((D + 255) >> 8) : ((D + 31) >> 5);
+            int subn2 = (D + 31) >> 5;
+            for (int base = start; base < end; base += 4) {
+                int cnt = end - base;
+                if (cnt > 4) cnt = 4;
+                for (int t = 0; t < 4; ++t) {
+                    if (t < cnt) {
+                        int p = group_buf[260 + base + t];
+                        int t2 = p / top_k;
+                        int k2 = p - t2 * top_k;
+                        int xoff = t2 * D;
+                        float ag = 0.0f;
+                        float au = 0.0f;
+                        if (n2 < inter) {
+                            for (int sb = ln; sb < subn2; sb += lanes) {
+                                int k0 = sb << 5;
+                                ag += ags_moe_dot32(fmt, w_gate, row, nb2, D, k0, x, xoff, iq4tab);
+                                au += ags_moe_dot32(fmt, w_up, row, nb2, D, k0, x, xoff, iq4tab);
+                            }
+                        }
+                        int pi = (rg * 4 + t) * 8 + ln;
+                        part[pi] = ag;
+                        part[1024 + pi] = au;
+                    }
+                }
+                BARRIER();
+                if (ln == 0 && n2 < inter) {
+                    for (int t = 0; t < 4; ++t) {
+                        if (t < cnt) {
+                            int pi = (rg * 4 + t) * 8;
+                            float sg = 0.0f;
+                            float su = 0.0f;
+                            for (int l = 0; l < 8; ++l) {
+                                sg += part[pi + l];
+                                su += part[1024 + pi + l];
+                            }
+                            int p = group_buf[260 + base + t];
+                            int t2 = p / top_k;
+                            int k2 = p - t2 * top_k;
+                            int o_base = (t2 * top_k + k2) * 2 * inter;
+                            gu[o_base + n2] = k_from_float(sg);
+                            gu[o_base + inter + n2] = k_from_float(su);
+                        }
+                    }
+                }
+                BARRIER();
+            }
+            return;
+        }
+        int ngrp = inter / R;
+        int tk = bid / ngrp;
+        int ng = bid - tk * ngrp;
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int t = tk / top_k;
+        int tsafe = (t < M) ? t : 0;
+        for (int i = lid; i < D; i += BSIZE) {
+            xcache[i] = x[tsafe * D + i];
+        }
+        BARRIER();
+        int k = tk - t * top_k;
+        int n = ng * R + rg;
+        int o_base = tk * 2 * inter;
+        int row = 0;
+        float ag = 0.0f;
+        float au = 0.0f;
+        if (t < M && n < inter) {
+            int e = idx[t * top_k + k];
+            bool resident = true;
+            if (slot_count > 0) {
+                resident = false;
+                for (int i = 0; i < slot_count; ++i) {
+                    if (slot_list[i] == e) { resident = true; break; }
+                }
+            } else if (e < e_begin || e >= e_end) {
+                resident = false;
+            }
+            if (resident) {
+                row = (e - e_shift) * inter + n;
+                int nb = (fmt == 2 || fmt == 3 || fmt == 4 || fmt == 6)
+                    ? ((D + 255) >> 8) : ((D + 31) >> 5);
+                int subn = (D + 31) >> 5;
+                for (int sb = ln; sb < subn; sb += lanes) {
+                    int k0 = sb << 5;
+                    ag += ags_moe_dot32(fmt, w_gate, row, nb, D, k0, xcache, 0, iq4tab);
+                    au += ags_moe_dot32(fmt, w_up, row, nb, D, k0, xcache, 0, iq4tab);
+                }
+            }
+        }
+        part[rg * lanes + ln] = ag;
+        part[256 + rg * lanes + ln] = au;
+        BARRIER();
+        if (ln == 0 && t < M && n < inter) {
+            float sg = 0.0f;
+            float su = 0.0f;
+            for (int i = 0; i < lanes; ++i) {
+                sg += part[rg * lanes + i];
+                su += part[256 + rg * lanes + i];
+            }
+            gu[o_base + n] = k_from_float(sg);
+            gu[o_base + inter + n] = k_from_float(su);
+        }
+    }
+)
+
+ACE_KERNEL(ags_moe_expert_act,
+    void ags_moe_expert_act(int total, int inter, ACE_T* gu, ACE_T* act) {
+        int gid = GID;
+        if (gid >= total) return;
+        int tk = gid / inter;
+        int n = gid - tk * inter;
+        float g = k_to_float(gu[tk * 2 * inter + n]);
+        float u = k_to_float(gu[tk * 2 * inter + inter + n]);
+        act[gid] = k_from_float((g / (1.0f + kexp(-g))) * u);
+    }
+)
+
+ACE_KERNEL(ags_moe_expert_down,
+    float ags_moe_down_iq4nl_value(int i) {
+        if (i == 0) return -127.0f;
+        if (i == 1) return -104.0f;
+        if (i == 2) return -83.0f;
+        if (i == 3) return -65.0f;
+        if (i == 4) return -49.0f;
+        if (i == 5) return -35.0f;
+        if (i == 6) return -22.0f;
+        if (i == 7) return -10.0f;
+        if (i == 8) return 1.0f;
+        if (i == 9) return 13.0f;
+        if (i == 10) return 25.0f;
+        if (i == 11) return 38.0f;
+        if (i == 12) return 53.0f;
+        if (i == 13) return 69.0f;
+        if (i == 14) return 89.0f;
+        return 113.0f;
+    }
+    float ags_moe_down_dot(unsigned char* Wq, int row, int nb, int K, int fmt, int k0,
+                           float x0, float x1, float x2, float x3,
+                           float x4, float x5, float x6, float x7) {
+        if (fmt == 3) {
+            int kk = k0 & 255;
+            int j = kk >> 5;
+            int l0 = kk & 31;
+            int g = j >> 1;
+            int nib = j & 1;
+            int base = (row * nb + (k0 >> 8)) * 176;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float dmin = k_f16_to_f32((unsigned short)mb);
+            int sc;
+            int mn;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
+            } else {
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+            }
+            int qlbase = base + 48 + 32 * g + l0;
+            int qhbase = base + 16 + l0;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                float xv;
+                if (u == 0) xv = x0;
+                else if (u == 1) xv = x1;
+                else if (u == 2) xv = x2;
+                else if (u == 3) xv = x3;
+                else if (u == 4) xv = x4;
+                else if (u == 5) xv = x5;
+                else if (u == 6) xv = x6;
+                else xv = x7;
+                int q = ((((int)Wq[qlbase + u]) >> (nib * 4)) & 15) +
+                        ((((int)Wq[qhbase + u] >> j) & 1) * 16);
+                sq += xv * (float)q;
+                sx += xv;
+            }
+            return d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        int kk = k0 & 255;
+        int j = kk >> 5;
+        int l0 = kk & 31;
+        int nseg = j >> 2;
+        int seg = j & 3;
+        int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
+        int base = (row * nb + (k0 >> 8)) * 210;
+        int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+        int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
+        int qhbase = base + 128 + nseg * 32 + l0;
+        int shift = seg * 2;
+        int hi_nib = seg >> 1;
+        float sq = 0.0f;
+        float sx = 0.0f;
+        for (int u = 0; u < 8; ++u) {
+            float xv;
+            if (u == 0) xv = x0;
+            else if (u == 1) xv = x1;
+            else if (u == 2) xv = x2;
+            else if (u == 3) xv = x3;
+            else if (u == 4) xv = x4;
+            else if (u == 5) xv = x5;
+            else if (u == 6) xv = x6;
+            else xv = x7;
+            int q = ((((int)Wq[qlbase + u]) >> (hi_nib * 4)) & 15) |
+                    ((((int)Wq[qhbase + u] >> shift) & 3) << 4);
+            sq += xv * (float)q;
+            sx += xv;
+        }
+        return d * (float)sc * (sq - 32.0f * sx);
+    }
+    // Split-K variant of the down-proj expert GEMV. Same scheme as the gu
+    // kernel: split > 1 cuts the inter-dim reduction into contiguous chunk
+    // ranges, each work item stores one partial to scratch[(tk*D + d)*split + s],
+    // and ags_moe_reduce folds them into ye. split == 1 is the original path.
+    void ags_moe_expert_down(int M, int D, int inter, int top_k, int fmt,
+                             ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye,
+                             int e_begin, int e_end, int e_shift,
+                             int* slot_list, int slot_count, int split, ACE_T* scratch) {
+        int gid = GID;
+        int total_out = M * top_k * D;
+        int total = (split > 1) ? total_out * split : total_out;
+        int s = 0;
+        // NOTE: one declaration per line — see the gu kernel note above.
+        int d = 0;
+        int tk = 0;
+        if (split > 1) {
+            s = gid % split;
+            int rest = gid / split;
+            d = rest % D;
+            tk = rest / D;
+        } else {
+            d = gid % D;
+            tk = gid / D;
+        }
+        int k = tk % top_k;
+        int t = tk / top_k;
+        // LDS-resident activation, same rationale as the gu kernel: D=2048 is
+        // divisible by block=128 and split is a power of two, so all items in
+        // a block share act[tk]. Load cooperatively before the range check so
+        // every item reaches BARRIER.
+        ACE_SHARED(ACE_T, acache, 512);
+        int tsafe = (t < M) ? t : 0;
+        int tksafe = tsafe * top_k + k;
+        for (int i = LID; i < inter; i += BSIZE) {
+            acache[i] = act[tksafe * inter + i];
+        }
+        BARRIER();
+        if (gid >= total) return;
+        int e = idx[t * top_k + k];
+        bool resident = true;
+        if (slot_count > 0) {
+            resident = false;
+            for (int i = 0; i < slot_count; ++i) {
+                if (slot_list[i] == e) { resident = true; break; }
+            }
+        } else if (e < e_begin || e >= e_end) {
+            resident = false;
+        }
+        int out_idx = tk * D + d;
+        if (!resident) {
+            if (split > 1) scratch[out_idx * split + s] = k_from_float(0.0f);
+            else ye[out_idx] = k_from_float(0.0f);
+            return;
+        }
+        int row = (e - e_shift) * D + d;
+        int nb = (fmt == 3 || fmt == 4) ? ((inter + 255) >> 8) : ((inter + 31) >> 5);
+        int nchunks = (inter + 7) >> 3;
+        int c0 = 0;
+        int c1 = nchunks;
+        if (split > 1) {
+            // Plain int32 math; see the note in ags_moe_expert_gu about
+            // nested casts and the Vulkan GLSL cast rewrite.
+            c0 = nchunks * s / split;
+            c1 = nchunks * (s + 1) / split;
+        }
+        float acc = 0.0f;
+        for (int c = c0; c < c1; ++c) {
+            int k0 = c << 3;
+            float xv[8];
+            for (int u = 0; u < 8; ++u) {
+                if (k0 + u < inter) xv[u] = k_to_float(acache[k0 + u]);
+                else xv[u] = 0.0f;
+            }
+            acc += ags_moe_down_dot(w_down, row, nb, inter, fmt, k0,
+                                    xv[0], xv[1], xv[2], xv[3], xv[4], xv[5], xv[6], xv[7]);
+        }
+        if (split > 1) scratch[out_idx * split + s] = k_from_float(acc);
+        else ye[out_idx] = k_from_float(acc);
+    }
+)
+
+// Coalesced, K-parallel decode (M=1) variant of ags_moe_expert_down. Same
+// structure as ags_moe_expert_gu_merged: one 256-thread block cooperates on R
+// output rows of the same (t,k), shares one activation LDS load, and
+// `lanes = 256/R` lanes split K=inter on 32-element quantization sub-blocks.
+// Geometry (R, lanes) is chosen purely from the shape by the host.
+ACE_KERNEL(ags_moe_expert_down_merged,
+    float ags_moe_down_dot32(int fmt, unsigned char* Wq, int row, int nb, int K, int k0,
+                             ACE_T* x, int xoff) {
+        if (fmt == 3) {
+            int j = (k0 & 255) >> 5;
+            int g = j >> 1;
+            int nib = j & 1;
+            int base = (row * nb + (k0 >> 8)) * 176;
+            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            float dmin = k_f16_to_f32((unsigned short)mb);
+            int sc;
+            int mn;
+            if (j < 4) {
+                sc = ((int)Wq[base + 4 + j]) & 63;
+                mn = ((int)Wq[base + 8 + j]) & 63;
+            } else {
+                sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+            }
+            const unsigned char* ql = Wq + base + 48 + 32 * g;
+            const unsigned char* qh = Wq + base + 16;
+            int ls = nib * 4;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                int vl = (int)ql[w * 4] | ((int)ql[w * 4 + 1] << 8) |
+                         ((int)ql[w * 4 + 2] << 16) | ((int)ql[w * 4 + 3] << 24);
+                int vh = (int)qh[w * 4] | ((int)qh[w * 4 + 1] << 8) |
+                         ((int)qh[w * 4 + 2] << 16) | ((int)qh[w * 4 + 3] << 24);
+                int u = w * 4;
+                float x0 = k_to_float(x[xoff + k0 + u + 0]);
+                float x1 = k_to_float(x[xoff + k0 + u + 1]);
+                float x2 = k_to_float(x[xoff + k0 + u + 2]);
+                float x3 = k_to_float(x[xoff + k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> ls) & 15) + (((vh >> j) & 1) * 16))
+                    + x1 * (float)(((vl >> (8 + ls)) & 15) + (((vh >> (8 + j)) & 1) * 16))
+                    + x2 * (float)(((vl >> (16 + ls)) & 15) + (((vh >> (16 + j)) & 1) * 16))
+                    + x3 * (float)(((vl >> (24 + ls)) & 15) + (((vh >> (24 + j)) & 1) * 16));
+            }
+            return d * (float)sc * sq - dmin * (float)mn * sx;
+        }
+        int j = (k0 & 255) >> 5;
+        int nseg = j >> 2;
+        int seg = j & 3;
+        int base = (row * nb + (k0 >> 8)) * 210;
+        int hb = (int)Wq[base + 208] | ((int)Wq[base + 209] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        const unsigned char* ql = Wq + base + nseg * 64 + (seg & 1) * 32;
+        const unsigned char* qh = Wq + base + 128 + nseg * 32;
+        int shift = seg * 2;
+        int hi_nib = (seg >> 1) * 4;
+        float total = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            int si = nseg * 8 + seg * 2 + half;
+            int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+            const unsigned char* qlh = ql + half * 16;
+            const unsigned char* qhh = qh + half * 16;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int w = 0; w < 4; ++w) {
+                int vl = (int)qlh[w * 4] | ((int)qlh[w * 4 + 1] << 8) |
+                         ((int)qlh[w * 4 + 2] << 16) | ((int)qlh[w * 4 + 3] << 24);
+                int vh = (int)qhh[w * 4] | ((int)qhh[w * 4 + 1] << 8) |
+                         ((int)qhh[w * 4 + 2] << 16) | ((int)qhh[w * 4 + 3] << 24);
+                int u = half * 16 + w * 4;
+                float x0 = k_to_float(x[xoff + k0 + u + 0]);
+                float x1 = k_to_float(x[xoff + k0 + u + 1]);
+                float x2 = k_to_float(x[xoff + k0 + u + 2]);
+                float x3 = k_to_float(x[xoff + k0 + u + 3]);
+                sx += x0 + x1 + x2 + x3;
+                sq += x0 * (float)(((vl >> hi_nib) & 15) | (((vh >> shift) & 3) << 4))
+                    + x1 * (float)(((vl >> (8 + hi_nib)) & 15) | (((vh >> (8 + shift)) & 3) << 4))
+                    + x2 * (float)(((vl >> (16 + hi_nib)) & 15) | (((vh >> (16 + shift)) & 3) << 4))
+                    + x3 * (float)(((vl >> (24 + hi_nib)) & 15) | (((vh >> (24 + shift)) & 3) << 4));
+            }
+            total += d * (float)sc * (sq - 32.0f * sx);
+        }
+        return total;
+    }
+    void ags_moe_expert_down_merged(int M, int D, int inter, int top_k, int fmt,
+                                    ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye,
+                                    int e_begin, int e_end, int e_shift,
+                                    int* slot_list, int slot_count,
+                                    int R, int lanes, int grouped, int* group_buf) {
+        ACE_SHARED(ACE_T, acache, 512);
+        ACE_SHARED(float, part, 1024);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        if (grouped != 0) {
+            int ne = e_end - e_begin;
+            int dgrp2 = D / R;
+            int g = bid / dgrp2;
+            int dg2 = bid - g * dgrp2;
+            if (g >= ne || R != 32 || lanes != 8) return;
+            int e = e_begin + g;
+            int start = group_buf[g];
+            int end = group_buf[g + 1];
+            int rg = lid / lanes;
+            int ln = lid - rg * lanes;
+            int d2 = dg2 * R + rg;
+            int row = (e - e_shift) * D + d2;
+            int nb2 = (fmt == 3 || fmt == 4) ? ((inter + 255) >> 8) : ((inter + 31) >> 5);
+            int subn2 = (inter + 31) >> 5;
+            for (int base = start; base < end; base += 4) {
+                int cnt = end - base;
+                if (cnt > 4) cnt = 4;
+                for (int t = 0; t < 4; ++t) {
+                    if (t < cnt) {
+                        int p = group_buf[260 + base + t];
+                        int t2 = p / top_k;
+                        int k2 = p - t2 * top_k;
+                        int xoff = (t2 * top_k + k2) * inter;
+                        float acc2 = 0.0f;
+                        if (d2 < D) {
+                            for (int sb = ln; sb < subn2; sb += lanes) {
+                                acc2 += ags_moe_down_dot32(fmt, w_down, row, nb2, inter,
+                                                           sb << 5, act, xoff);
+                            }
+                        }
+                        part[(rg * 4 + t) * 8 + ln] = acc2;
+                    }
+                }
+                BARRIER();
+                if (ln == 0 && d2 < D) {
+                    for (int t = 0; t < 4; ++t) {
+                        if (t < cnt) {
+                            int pi = (rg * 4 + t) * 8;
+                            float s = 0.0f;
+                            for (int l = 0; l < 8; ++l) s += part[pi + l];
+                            int p = group_buf[260 + base + t];
+                            int t2 = p / top_k;
+                            int k2 = p - t2 * top_k;
+                            ye[(t2 * top_k + k2) * D + d2] = k_from_float(s);
+                        }
+                    }
+                }
+                BARRIER();
+            }
+            return;
+        }
+        int dgrp = D / R;
+        int tk = bid / dgrp;
+        int dg = bid - tk * dgrp;
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int t = tk / top_k;
+        int k = tk - t * top_k;
+        int tsafe = (t < M) ? t : 0;
+        int tksafe = tsafe * top_k + k;
+        for (int i = lid; i < inter; i += BSIZE) {
+            acache[i] = act[tksafe * inter + i];
+        }
+        BARRIER();
+        int d = dg * R + rg;
+        int out_idx = tk * D + d;
+        float acc = 0.0f;
+        if (t < M && d < D) {
+            int e = idx[t * top_k + k];
+            bool resident = true;
+            if (slot_count > 0) {
+                resident = false;
+                for (int i = 0; i < slot_count; ++i) {
+                    if (slot_list[i] == e) { resident = true; break; }
+                }
+            } else if (e < e_begin || e >= e_end) {
+                resident = false;
+            }
+            if (resident) {
+                int row = (e - e_shift) * D + d;
+                int nb = (fmt == 3 || fmt == 4) ? ((inter + 255) >> 8) : ((inter + 31) >> 5);
+                int subn = (inter + 31) >> 5;
+                for (int sb = ln; sb < subn; sb += lanes) {
+                    acc += ags_moe_down_dot32(fmt, w_down, row, nb, inter, sb << 5, acache, 0);
+                }
+            }
+        }
+        part[rg * lanes + ln] = acc;
+        BARRIER();
+        if (ln == 0 && t < M && d < D) {
+            float sum = 0.0f;
+            for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
+            ye[out_idx] = k_from_float(sum);
+        }
+    }
+)
+
+// Folds split-K partial sums: out[gid] = sum_s scratch[gid*split + s]. Shared
+// by the gu and down split paths (the output buffer is passed in).
+ACE_KERNEL(ags_moe_reduce,
+    void ags_moe_reduce(int total, int split, ACE_T* scratch, ACE_T* out) {
+        int gid = GID;
+        if (gid >= total) return;
+        int base = gid * split;
+        float acc = 0.0f;
+        for (int s = 0; s < split; ++s) acc += k_to_float(scratch[base + s]);
+        out[gid] = k_from_float(acc);
+    }
+)
+
+// Merges the top-k expert outputs (weighted by w) plus the shared-expert
+// residual. `has_other` adds the peer-device partial `ye_other` when set.
+// NOTE: presence is an explicit int flag, never a null-pointer test on
+// ye_other — the Vulkan backend turns buffer params into always-declared
+// SSBOs (a bare `if (ye_other)` would not translate, and the Vulkan runtime
+// rejects null buffer handles outright). Callers with no peer device pass
+// has_other = 0 and alias ye_other to any live buffer of the same element
+// type; the kernel then never touches it.
+ACE_KERNEL(ags_moe_merge,
+    void ags_moe_merge(int M, int D, int top_k, ACE_T* ye, ACE_T* ye_other, int has_other,
+                       ACE_T* w, ACE_T* shared_y, ACE_T* sg, ACE_T* y) {
+        int gid = GID;
+        if (gid >= M * D) return;
+        int t = gid / D;
+        float s = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int off = (t * top_k + k) * D + (gid - t * D);
+            float v = k_to_float(ye[off]);
+            if (has_other != 0) v += k_to_float(ye_other[off]);
+            s += k_to_float(w[t * top_k + k]) * v;
+        }
+        float sgv = k_to_float(sg[t]);
+        y[gid] = k_from_float(s + sgv * k_to_float(shared_y[gid]));
+    }
+)
+
+// Host-side launch geometry for ags_moe_expert_gu_merged. A function of the
+// quantization format and inter size only -- never of the device -- so all
+// backends run identical code. R is rows per 256-thread block (must divide
+// inter); lanes = 256/R split the K reduction on 32-element sub-blocks.
+inline int ags_moe_gu_merged_r(int fmt, int inter) {
+    int R = (fmt == 3) ? 32 : 64;
+    while (R > 8 && (inter % R) != 0) R >>= 1;
+    return R;
+}
+
+// Host-side launch geometry for ags_moe_expert_down_merged. Shape/format
+// driven only (never device-specific). R is rows per 256-thread block and
+// must divide D; lanes = 256/R split the K=inter reduction.
+inline int ags_moe_down_merged_r(int fmt, int D) {
+    (void)fmt;
+    int R = 32;
+    while (R > 8 && (D % R) != 0) R >>= 1;
+    return R;
+}
+
+
+// Per-32-element symmetric activation quantization for the grouped MoE dp4a
+// prefill path. One thread per (row, 32-value block).
+ACE_KERNEL(ags_moe_quant_i8,
+void ags_moe_quant_i8(int M, int K, ACE_T* X, signed char* Xq, float* Xs,
+                      float* Xsum) {
+    ACE_SHARED(float, xs_t, 4224);
+    ACE_SHARED(int, q_t, 4096);
+    int lid = LID;
+    int total = M * (K >> 5);
+    int g0 = GID - lid;
+    for (int t = 0; t < 2; ++t) {
+        int gt = g0 + t * 128;
+        if (gt >= total) break;
+        for (int i = 0; i < 16; ++i) {
+            int l = i * 256 + lid;
+            int qq = l >> 5;
+            int jj = l - qq * 32;
+            float val = 0.0f;
+            if (gt + qq < total) val = k_to_float(X[gt * 32 + l]);
+            xs_t[qq * 33 + jj] = val;
+        }
+        BARRIER();
+        if (lid < 128 && gt + lid < total) {
+            int b = lid * 33;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                float v = xs_t[b + j];
+                float a = v;
+                if (a < 0.0f) a = -a;
+                if (a > amax) amax = a;
+            }
+            float scale = amax / 127.0f;
+            float inv = 0.0f;
+            if (amax > 0.0f) inv = 127.0f / amax;
+            int sum = 0;
+            for (int j = 0; j < 32; ++j) {
+                float v = xs_t[b + j] * inv;
+                int qv = 0;
+                if (v >= 0.0f) qv = (int)(v + 0.5f);
+                else qv = (int)(v - 0.5f);
+                if (qv > 127) qv = 127;
+                if (qv < -127) qv = -127;
+                q_t[lid * 32 + j] = qv;
+                sum += qv;
+            }
+            Xs[gt + lid] = scale;
+            Xsum[gt + lid] = (float)sum;
+        }
+        BARRIER();
+        for (int i = 0; i < 16; ++i) {
+            int l = i * 256 + lid;
+            if (l < 4096 && gt * 32 + l < total * 32) {
+                Xq[gt * 32 + l] = (signed char)q_t[l];
+            }
+        }
+        BARRIER();
+    }
+}
+)
+
+// Grouped MoE expert GEMV/GEMM via int8 dp4a. One 256-thread block handles one
+// (expert, 32-row group): 32 row groups x 8 K-split lanes. Each thread decodes
+// its weight row once per 32-element sub-block and reuses the decoded int8
+// words across the 4 tokens of an expert's match tile; activations are
+// pre-quantized by ags_moe_quant_i8. Raw GGUF Q4_K/Q5_K/Q6_K/IQ4_XS blocks are
+// decoded straight into packed int8 words (no repack). When `has_pair != 0`
+// (gate/up) the same activation load feeds both weight matrices.
+ACE_KERNEL(ags_moe_expert_dp4a,
+unsigned int ags_moe_ld4(unsigned char* W, int off) {
+    return (unsigned int)((int)W[off] | ((int)W[off + 1] << 8) |
+                          ((int)W[off + 2] << 16) | ((int)W[off + 3] << 24));
+}
+unsigned int ags_moe_ld4a(unsigned char* W, int off) {
+    return ((const unsigned int*)W)[off >> 2];
+}
+unsigned int ags_moe_ld4u(unsigned char* W, int off) {
+    int rem = off & 3;
+    if (rem == 0) return ((const unsigned int*)W)[off >> 2];
+    if (rem == 2) {
+        int aoff = (off - 2) >> 2;
+        unsigned int a = ((const unsigned int*)W)[aoff];
+        unsigned int b = ((const unsigned int*)W)[aoff + 1];
+        return (a >> 16) | (b << 16);
+    }
+    return ags_moe_ld4(W, off);
+}
+unsigned int ags_moe_q4k_word(unsigned char* W, int base, int j, int w) {
+    unsigned int v = ags_moe_ld4a(W, base + 16 + 32 * (j >> 1) + w * 4);
+    if ((j & 1) != 0) return (v >> 4) & 0x0f0f0f0fu;
+    return v & 0x0f0f0f0fu;
+}
+unsigned int ags_moe_q5k_word(unsigned char* W, int base, int j, int w) {
+    unsigned int vl = ags_moe_ld4a(W, base + 48 + 32 * (j >> 1) + w * 4);
+    unsigned int vh = ags_moe_ld4a(W, base + 16 + w * 4);
+    unsigned int low = vl & 0x0f0f0f0fu;
+    if ((j & 1) != 0) low = (vl >> 4) & 0x0f0f0f0fu;
+    unsigned int hi = ((vh >> j) & 0x01010101u) << 4;
+    return low | hi;
+}
+unsigned int ags_moe_q6k_word(unsigned char* W, int base, int j, int h, int w) {
+    int nseg = j >> 2;
+    int seg = j & 3;
+    unsigned int vl = ags_moe_ld4u(
+        W, base + nseg * 64 + (seg & 1) * 32 + h * 16 + w * 4);
+    unsigned int vh = ags_moe_ld4u(W, base + 128 + nseg * 32 + h * 16 + w * 4);
+    unsigned int low = (vl >> ((seg >> 1) * 4)) & 0x0f0f0f0fu;
+    unsigned int hi = ((vh >> (seg * 2)) & 0x03030303u) << 4;
+    unsigned int q = low | hi;
+    return (q + 0x60606060u) ^ 0x80808080u;
+}
+unsigned int ags_moe_iq_word(unsigned char* W, int base, int j, int w, int hi,
+                             int* tab) {
+    unsigned int v = ags_moe_ld4a(W, base + 8 + j * 16 + w * 4);
+    if (hi != 0) v = (v >> 4) & 0x0f0f0f0fu;
+    else v = v & 0x0f0f0f0fu;
+    unsigned int b0 = v & 15u;
+    unsigned int b1 = (v >> 8) & 15u;
+    unsigned int b2 = (v >> 16) & 15u;
+    unsigned int b3 = (v >> 24) & 15u;
+    unsigned int r0 = ((unsigned int)tab[b0]) & 255u;
+    unsigned int r1 = ((unsigned int)tab[b1]) & 255u;
+    unsigned int r2 = ((unsigned int)tab[b2]) & 255u;
+    unsigned int r3 = ((unsigned int)tab[b3]) & 255u;
+    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+}
+void ags_moe_expert_dp4a(int M, int K, int N, int top_k, int fmt, int has_pair,
+                         unsigned char* Xq, float* Xs, float* Xsum,
+                         unsigned char* W0, unsigned char* W1, ACE_T* Out,
+                         int e_begin, int e_end, int e_shift, int* group_buf) {
+    ACE_SHARED(float, part, 4096);
+    ACE_SHARED(int, iqtab, 16);
+    int lid = LID;
+    if (lid == 0) {
+        iqtab[0] = -127; iqtab[1] = -104; iqtab[2] = -83; iqtab[3] = -65;
+        iqtab[4] = -49; iqtab[5] = -35; iqtab[6] = -22; iqtab[7] = -10;
+        iqtab[8] = 1; iqtab[9] = 13; iqtab[10] = 25; iqtab[11] = 38;
+        iqtab[12] = 53; iqtab[13] = 69; iqtab[14] = 89; iqtab[15] = 113;
+    }
+    BARRIER();
+    int bid = GID / BSIZE;
+    int ne = e_end - e_begin;
+    int ngrp = (N + 31) >> 5;
+    int g = bid / ngrp;
+    int ng = bid - g * ngrp;
+    if (g >= ne) return;
+    int e = e_begin + g;
+    int start = group_buf[g];
+    int end = group_buf[g + 1];
+    int rg = lid >> 3;
+    int ln = lid & 7;
+    int n = ng * 32 + rg;
+    int row = (e - e_shift) * N + n;
+    int nb = K >> 8;
+    int subn = K >> 5;
+    int kw4 = K >> 4;
+    int bsize = 210;
+    if (fmt == 2) bsize = 144;
+    else if (fmt == 3) bsize = 176;
+    else if (fmt == 6) bsize = 136;
+    int stride = N;
+    if (has_pair != 0) stride = 2 * N;
+    (void)M;
+    for (int base = start; base < end; base += 8) {
+        int cnt = end - base;
+        if (cnt > 8) cnt = 8;
+        float ag[8];
+        float au[8];
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) {
+            ag[t] = 0.0f;
+            au[t] = 0.0f;
+        }
+        if (n < N) {
+            for (int sb = ln; sb < subn; sb += 8) {
+                int blk = sb >> 3;
+                int j = sb & 7;
+                int wbase = (row * nb + blk) * bsize;
+                unsigned int gw[8];
+                unsigned int uw[8];
+                float s0a = 0.0f;
+                float s0b = 0.0f;
+                float m0 = 0.0f;
+                float s1a = 0.0f;
+                float s1b = 0.0f;
+                float m1 = 0.0f;
+                if (fmt == 2 || fmt == 3) {
+                    float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase] |
+                                            ((int)W0[wbase + 1] << 8)));
+                    float dm0 = k_f16_to_f32((unsigned short)((int)W0[wbase + 2] |
+                                             ((int)W0[wbase + 3] << 8)));
+                    int sc0 = 0;
+                    int mn0 = 0;
+                    if (j < 4) {
+                        sc0 = ((int)W0[wbase + 4 + j]) & 63;
+                        mn0 = ((int)W0[wbase + 8 + j]) & 63;
+                    } else {
+                        sc0 = (((int)W0[wbase + 8 + j]) & 15) |
+                              ((((int)W0[wbase + j]) >> 6) << 4);
+                        mn0 = (((int)W0[wbase + 8 + j]) >> 4) |
+                              ((((int)W0[wbase + 4 + j]) >> 6) << 4);
+                    }
+                    s0a = d0 * (float)sc0;
+                    s0b = s0a;
+                    m0 = dm0 * (float)mn0;
+                    if (has_pair != 0) {
+                        float d1 = k_f16_to_f32((unsigned short)((int)W1[wbase] |
+                                                ((int)W1[wbase + 1] << 8)));
+                        float dm1 = k_f16_to_f32((unsigned short)((int)W1[wbase + 2] |
+                                                 ((int)W1[wbase + 3] << 8)));
+                        int sc1 = 0;
+                        int mn1 = 0;
+                        if (j < 4) {
+                            sc1 = ((int)W1[wbase + 4 + j]) & 63;
+                            mn1 = ((int)W1[wbase + 8 + j]) & 63;
+                        } else {
+                            sc1 = (((int)W1[wbase + 8 + j]) & 15) |
+                                  ((((int)W1[wbase + j]) >> 6) << 4);
+                            mn1 = (((int)W1[wbase + 8 + j]) >> 4) |
+                                  ((((int)W1[wbase + 4 + j]) >> 6) << 4);
+                        }
+                        s1a = d1 * (float)sc1;
+                        s1b = s1a;
+                        m1 = dm1 * (float)mn1;
+                    }
+                    if (fmt == 2) {
+                        ACE_LOOP_UNROLL
+                        for (int w = 0; w < 8; ++w) {
+                            gw[w] = ags_moe_q4k_word(W0, wbase, j, w);
+                            if (has_pair != 0) uw[w] = ags_moe_q4k_word(W1, wbase, j, w);
+                        }
+                    } else {
+                        ACE_LOOP_UNROLL
+                        for (int w = 0; w < 8; ++w) {
+                            gw[w] = ags_moe_q5k_word(W0, wbase, j, w);
+                            if (has_pair != 0) uw[w] = ags_moe_q5k_word(W1, wbase, j, w);
+                        }
+                    }
+                } else if (fmt == 4) {
+                    int nseg = j >> 2;
+                    int seg = j & 3;
+                    float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase + 208] |
+                                            ((int)W0[wbase + 209] << 8)));
+                    int sc00 = (((int)W0[wbase + 192 + nseg * 8 + seg * 2]) ^ 128) - 128;
+                    int sc01 = (((int)W0[wbase + 192 + nseg * 8 + seg * 2 + 1]) ^ 128) - 128;
+                    s0a = d0 * (float)sc00;
+                    s0b = d0 * (float)sc01;
+                    if (has_pair != 0) {
+                        float d1 = k_f16_to_f32((unsigned short)((int)W1[wbase + 208] |
+                                                ((int)W1[wbase + 209] << 8)));
+                        int sc10 = (((int)W1[wbase + 192 + nseg * 8 + seg * 2]) ^ 128) - 128;
+                        int sc11 = (((int)W1[wbase + 192 + nseg * 8 + seg * 2 + 1]) ^ 128) - 128;
+                        s1a = d1 * (float)sc10;
+                        s1b = d1 * (float)sc11;
+                    }
+                    ACE_LOOP_UNROLL
+                    for (int w = 0; w < 4; ++w) {
+                        gw[w] = ags_moe_q6k_word(W0, wbase, j, 0, w);
+                        gw[4 + w] = ags_moe_q6k_word(W0, wbase, j, 1, w);
+                        if (has_pair != 0) {
+                            uw[w] = ags_moe_q6k_word(W1, wbase, j, 0, w);
+                            uw[4 + w] = ags_moe_q6k_word(W1, wbase, j, 1, w);
+                        }
+                    }
+                } else {
+                    float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase] |
+                                            ((int)W0[wbase + 1] << 8)));
+                    int sh0 = (int)W0[wbase + 2] | ((int)W0[wbase + 3] << 8);
+                    int sbyte0 = (int)W0[wbase + 4 + (j >> 1)];
+                    int sl0 = (sbyte0 >> ((j & 1) * 4)) & 15;
+                    int ls0 = sl0 | (((sh0 >> (2 * j)) & 3) << 4);
+                    float dl0 = d0 * (float)(ls0 - 32);
+                    s0a = dl0;
+                    s0b = dl0;
+                    if (has_pair != 0) {
+                        float d1 = k_f16_to_f32((unsigned short)((int)W1[wbase] |
+                                                ((int)W1[wbase + 1] << 8)));
+                        int sh1 = (int)W1[wbase + 2] | ((int)W1[wbase + 3] << 8);
+                        int sbyte1 = (int)W1[wbase + 4 + (j >> 1)];
+                        int sl1 = (sbyte1 >> ((j & 1) * 4)) & 15;
+                        int ls1 = sl1 | (((sh1 >> (2 * j)) & 3) << 4);
+                        float dl1 = d1 * (float)(ls1 - 32);
+                        s1a = dl1;
+                        s1b = dl1;
+                    }
+                    ACE_LOOP_UNROLL
+                    for (int w = 0; w < 4; ++w) {
+                        gw[w] = ags_moe_iq_word(W0, wbase, j, w, 0, iqtab);
+                        gw[4 + w] = ags_moe_iq_word(W0, wbase, j, w, 1, iqtab);
+                        if (has_pair != 0) {
+                            uw[w] = ags_moe_iq_word(W1, wbase, j, w, 0, iqtab);
+                            uw[4 + w] = ags_moe_iq_word(W1, wbase, j, w, 1, iqtab);
+                        }
+                    }
+                }
+                ACE_LOOP_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    if (t < cnt) {
+                        int p = group_buf[260 + base + t];
+                        int xrow = p;
+                        if (has_pair != 0) xrow = p / top_k;
+                        int xb = xrow * subn + sb;
+                        float sxv = Xs[xb];
+                        float xsumv = Xsum[xb];
+                        int vi = xrow * kw4 + sb * 2;
+                        unsigned int a0;
+                        unsigned int a1;
+                        unsigned int a2;
+                        unsigned int a3;
+                        unsigned int b0;
+                        unsigned int b1;
+                        unsigned int b2;
+                        unsigned int b3;
+                        k_vload4u(Xq, vi, a0, a1, a2, a3);
+                        k_vload4u(Xq, vi + 1, b0, b1, b2, b3);
+                        int d0a = k_vdot4_i8(a0, a1, a2, a3, gw[0], gw[1], gw[2], gw[3]);
+                        int d0b = k_vdot4_i8(b0, b1, b2, b3, gw[4], gw[5], gw[6], gw[7]);
+                        ag[t] += sxv * (s0a * (float)d0a + s0b * (float)d0b - m0 * xsumv);
+                        if (has_pair != 0) {
+                            int d1a = k_vdot4_i8(a0, a1, a2, a3, uw[0], uw[1], uw[2], uw[3]);
+                            int d1b = k_vdot4_i8(b0, b1, b2, b3, uw[4], uw[5], uw[6], uw[7]);
+                            au[t] += sxv * (s1a * (float)d1a + s1b * (float)d1b - m1 * xsumv);
+                        }
+                    }
+                }
+            }
+        }
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) {
+            if (t < cnt) {
+                int pi = (rg * 8 + t) * 2 * 8 + ln;
+                part[pi] = ag[t];
+                if (has_pair != 0) part[pi + 8] = au[t];
+            }
+        }
+        BARRIER();
+        if (ln == 0 && n < N) {
+            ACE_LOOP_UNROLL
+            for (int t = 0; t < 8; ++t) {
+                if (t < cnt) {
+                    int p = group_buf[260 + base + t];
+                    int pi = (rg * 8 + t) * 2 * 8;
+                    float sg = 0.0f;
+                    float su = 0.0f;
+                    ACE_LOOP_UNROLL
+                    for (int l = 0; l < 8; ++l) {
+                        sg += part[pi + l];
+                        su += part[pi + 8 + l];
+                    }
+                    Out[p * stride + n] = k_from_float(sg);
+                    if (has_pair != 0) Out[p * stride + N + n] = k_from_float(su);
+                }
+            }
+        }
+        BARRIER();
+    }
+}
+)
+
+// Shared-memory tiled grouped MoE expert GEMM for prefill. Each 256-thread
+// block owns one (expert, output-row) tile and processes the expert's routed
+// tokens in 32-token tiles. For each 128-value K chunk it decodes the
+// quantized weight rows once into shared int8 words and stages the routed
+// activation rows once into shared, then computes a 2-token register tile:
+//   has_pair != 0 (gate+up): 32 output rows x 2 matrices, 2 rows x 2 tokens
+//     per thread (8 outputs/thread);
+//   has_pair == 0 (down): 64 output rows, 4 rows x 2 tokens per thread
+//     (8 outputs/thread).
+// The previous ags_moe_expert_dp4a decodes each weight row once per 8-token
+// tile and re-reads activations per output row; this kernel amortizes both
+// over 32 tokens and shares them across the row tile.
+ACE_KERNEL(ags_moe_gu_q4k_pk,
+unsigned int ags_moe_gu_q4k_sm(unsigned int h1, unsigned int h2, unsigned int h3, int j) {
+    unsigned int sc = 0u;
+    unsigned int mn = 0u;
+    if (j < 4) {
+        sc = (h1 >> (j * 8)) & 63u;
+        mn = (h2 >> (j * 8)) & 63u;
+    } else {
+        int jj = j - 4;
+        unsigned int a = (h3 >> (jj * 8)) & 255u;
+        unsigned int b1 = (h1 >> (jj * 8)) & 255u;
+        unsigned int b2 = (h2 >> (jj * 8)) & 255u;
+        sc = (a & 15u) | ((b1 >> 6) << 4);
+        mn = (a >> 4) | ((b2 >> 6) << 4);
+    }
+    return sc | (mn << 8);
+}
+void ags_moe_gu_q4k_pk(int M, int K, int N, int top_k, int fmt, int has_pair,
+                        unsigned int* Xq, float* Xs, float* Xsum,
+                        unsigned int* W0, unsigned int* W1, ACE_T* Out,
+                        int e_begin, int e_end, int e_shift, int* group_buf) {
+    ACE_SHARED(unsigned int, Wsh, 2560);
+    ACE_SHARED(unsigned int, Xsh, 640);
+    ACE_SHARED(float, Wsa, 256);
+    ACE_SHARED(float, Wsm, 256);
+    ACE_SHARED(float, Asc, 64);
+    ACE_SHARED(float, Axs, 64);
+    ACE_SHARED(int, s_pair, 32);
+    ACE_SHARED(int, s_xrow, 32);
+
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ngrp = N >> 6;
+    int g = bid / ngrp;
+    int ng = bid - g * ngrp;
+    int ne = e_end - e_begin;
+    if (g >= ne) return;
+    int e = e_begin + g;
+    int start = group_buf[g];
+    int end = group_buf[g + 1];
+    if (start >= end) return;
+
+    int n0 = ng * 64;
+    int lane = lid & 31;
+    int g8 = lid >> 5;
+    int sr = lid >> 1;
+    int sj = lid & 1;
+    int subn = K >> 5;
+    int nb = K >> 8;
+    int nf = n0 + sr;
+    int use_up = 0;
+    if (sr >= 64) {
+        nf = n0 + (sr - 64);
+        use_up = 1;
+    }
+    int wrow_u4 = ((e - e_shift) * N + nf) * nb * 9;
+    int nk = K >> 6;
+
+    for (int base = start; base < end; base += 32) {
+        if (lid < 32) {
+            int pos = base + lid;
+            int p = -1;
+            int xr = 0;
+            if (pos < end) {
+                p = group_buf[260 + pos];
+                xr = p / top_k;
+            } else {
+                int p0 = group_buf[260 + start];
+                xr = p0 / top_k;
+            }
+            s_pair[lid] = p;
+            s_xrow[lid] = xr;
+        }
+        BARRIER();
+
+        float a0[4];
+        float a1[4];
+        float a2[4];
+        float a3[4];
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            a0[q] = 0.0f;
+            a1[q] = 0.0f;
+            a2[q] = 0.0f;
+            a3[q] = 0.0f;
+        }
+
+        for (int ki = 0; ki <= nk; ++ki) {
+            // Stage ki-th chunk (ki==0 prologue, ki>=1 after computing ki-1).
+            if (ki < nk) {
+                int kc = ki * 64;
+                int uoff = wrow_u4 + ((kc >> 8) * 9);
+                unsigned int h0;
+                unsigned int h1;
+                unsigned int h2;
+                unsigned int h3;
+                float d;
+                float dm;
+                if (use_up == 0) {
+                    k_vload4u_a(W0, uoff, h0, h1, h2, h3);
+                } else {
+                    k_vload4u_a(W1, uoff, h0, h1, h2, h3);
+                }
+                k_f16x2_to_f32(h0, d, dm);
+                unsigned int sm = ags_moe_gu_q4k_sm(h1, h2, h3, ((kc >> 5) & 6) + sj);
+                int cu4 = uoff + 1 + 2 * ((kc >> 6) & 3);
+                unsigned int c0;
+                unsigned int c1;
+                unsigned int c2;
+                unsigned int c3;
+                unsigned int c4;
+                unsigned int c5;
+                unsigned int c6;
+                unsigned int c7;
+                if (use_up == 0) {
+                    k_vload4u_a(W0, cu4, c0, c1, c2, c3);
+                    k_vload4u_a(W0, cu4 + 1, c4, c5, c6, c7);
+                } else {
+                    k_vload4u_a(W1, cu4, c0, c1, c2, c3);
+                    k_vload4u_a(W1, cu4 + 1, c4, c5, c6, c7);
+                }
+                unsigned int w0;
+                unsigned int w1;
+                unsigned int w2;
+                unsigned int w3;
+                unsigned int w4;
+                unsigned int w5;
+                unsigned int w6;
+                unsigned int w7;
+                if (sj != 0) {
+                    w0 = (c0 >> 4) & 0x0f0f0f0fu;
+                    w1 = (c1 >> 4) & 0x0f0f0f0fu;
+                    w2 = (c2 >> 4) & 0x0f0f0f0fu;
+                    w3 = (c3 >> 4) & 0x0f0f0f0fu;
+                    w4 = (c4 >> 4) & 0x0f0f0f0fu;
+                    w5 = (c5 >> 4) & 0x0f0f0f0fu;
+                    w6 = (c6 >> 4) & 0x0f0f0f0fu;
+                    w7 = (c7 >> 4) & 0x0f0f0f0fu;
+                } else {
+                    w0 = c0 & 0x0f0f0f0fu;
+                    w1 = c1 & 0x0f0f0f0fu;
+                    w2 = c2 & 0x0f0f0f0fu;
+                    w3 = c3 & 0x0f0f0f0fu;
+                    w4 = c4 & 0x0f0f0f0fu;
+                    w5 = c5 & 0x0f0f0f0fu;
+                    w6 = c6 & 0x0f0f0f0fu;
+                    w7 = c7 & 0x0f0f0f0fu;
+                }
+                k_vstore4u_a(Wsh, sr * 5 + sj * 2, w0, w1, w2, w3);
+                k_vstore4u_a(Wsh, sr * 5 + sj * 2 + 1, w4, w5, w6, w7);
+                int wi = sj * 128 + sr;
+                Wsa[wi] = d * (float)(sm & 255u);
+                Wsm[wi] = dm * (float)(sm >> 8);
+                if (lid < 64) {
+                    int t = lid >> 1;
+                    int xrow = s_xrow[t];
+                    int xb = xrow * subn + (kc >> 5) + sj;
+                    unsigned int x0;
+                    unsigned int x1;
+                    unsigned int x2;
+                    unsigned int x3;
+                    unsigned int x4;
+                    unsigned int x5;
+                    unsigned int x6;
+                    unsigned int x7;
+                    int xu4 = ((xrow * K + kc) >> 4) + sj * 2;
+                    k_vload4u_a(Xq, xu4, x0, x1, x2, x3);
+                    k_vload4u_a(Xq, xu4 + 1, x4, x5, x6, x7);
+                    k_vstore4u_a(Xsh, t * 5 + sj * 2, x0, x1, x2, x3);
+                    k_vstore4u_a(Xsh, t * 5 + sj * 2 + 1, x4, x5, x6, x7);
+                    Asc[sj * 32 + t] = Xs[xb];
+                    Axs[sj * 32 + t] = Xsum[xb];
+                }
+                BARRIER();
+            }
+
+            if (ki < nk) {
+                ACE_LOOP_UNROLL_N(1)
+                for (int sjc = 0; sjc < 2; ++sjc) {
+                    int t0 = g8 * 4;
+                    unsigned int x0[8];
+                    unsigned int x1[8];
+                    unsigned int x2[8];
+                    unsigned int x3[8];
+                    k_vload4u_a(Xsh, t0 * 5 + sjc * 2, x0[0], x0[1], x0[2], x0[3]);
+                    k_vload4u_a(Xsh, t0 * 5 + sjc * 2 + 1, x0[4], x0[5], x0[6], x0[7]);
+                    k_vload4u_a(Xsh, (t0 + 1) * 5 + sjc * 2, x1[0], x1[1], x1[2], x1[3]);
+                    k_vload4u_a(Xsh, (t0 + 1) * 5 + sjc * 2 + 1, x1[4], x1[5], x1[6], x1[7]);
+                    k_vload4u_a(Xsh, (t0 + 2) * 5 + sjc * 2, x2[0], x2[1], x2[2], x2[3]);
+                    k_vload4u_a(Xsh, (t0 + 2) * 5 + sjc * 2 + 1, x2[4], x2[5], x2[6], x2[7]);
+                    k_vload4u_a(Xsh, (t0 + 3) * 5 + sjc * 2, x3[0], x3[1], x3[2], x3[3]);
+                    k_vload4u_a(Xsh, (t0 + 3) * 5 + sjc * 2 + 1, x3[4], x3[5], x3[6], x3[7]);
+                    float sx0 = Asc[sjc * 32 + t0];
+                    float sx1 = Asc[sjc * 32 + t0 + 1];
+                    float sx2 = Asc[sjc * 32 + t0 + 2];
+                    float sx3 = Asc[sjc * 32 + t0 + 3];
+                    float xs0 = Axs[sjc * 32 + t0];
+                    float xs1 = Axs[sjc * 32 + t0 + 1];
+                    float xs2 = Axs[sjc * 32 + t0 + 2];
+                    float xs3 = Axs[sjc * 32 + t0 + 3];
+
+                    int r0 = lane;
+                    int r1 = lane + 32;
+                    int r2 = lane + 64;
+                    int r3 = lane + 96;
+                    unsigned int w0[8];
+                    unsigned int w1[8];
+                    unsigned int w2[8];
+                    unsigned int w3[8];
+                    k_vload4u_a(Wsh, r0 * 5 + sjc * 2, w0[0], w0[1], w0[2], w0[3]);
+                    k_vload4u_a(Wsh, r0 * 5 + sjc * 2 + 1, w0[4], w0[5], w0[6], w0[7]);
+                    k_vload4u_a(Wsh, r1 * 5 + sjc * 2, w1[0], w1[1], w1[2], w1[3]);
+                    k_vload4u_a(Wsh, r1 * 5 + sjc * 2 + 1, w1[4], w1[5], w1[6], w1[7]);
+                    k_vload4u_a(Wsh, r2 * 5 + sjc * 2, w2[0], w2[1], w2[2], w2[3]);
+                    k_vload4u_a(Wsh, r2 * 5 + sjc * 2 + 1, w2[4], w2[5], w2[6], w2[7]);
+                    k_vload4u_a(Wsh, r3 * 5 + sjc * 2, w3[0], w3[1], w3[2], w3[3]);
+                    k_vload4u_a(Wsh, r3 * 5 + sjc * 2 + 1, w3[4], w3[5], w3[6], w3[7]);
+
+                    float wa0 = Wsa[sjc * 128 + r0];
+                    float wm0 = Wsm[sjc * 128 + r0];
+                    float wa1 = Wsa[sjc * 128 + r1];
+                    float wm1 = Wsm[sjc * 128 + r1];
+                    float wa2 = Wsa[sjc * 128 + r2];
+                    float wm2 = Wsm[sjc * 128 + r2];
+                    float wa3 = Wsa[sjc * 128 + r3];
+                    float wm3 = Wsm[sjc * 128 + r3];
+
+                    int sa0 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w0[4], w0[5], w0[6], w0[7]);
+                    int sb0 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w0[4], w0[5], w0[6], w0[7]);
+                    int sc0 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w0[4], w0[5], w0[6], w0[7]);
+                    int sd0 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w0[4], w0[5], w0[6], w0[7]);
+                    a0[0] = k_fma(sx0, wa0 * (float)sa0 - wm0 * xs0, a0[0]);
+                    a0[1] = k_fma(sx1, wa0 * (float)sb0 - wm0 * xs1, a0[1]);
+                    a0[2] = k_fma(sx2, wa0 * (float)sc0 - wm0 * xs2, a0[2]);
+                    a0[3] = k_fma(sx3, wa0 * (float)sd0 - wm0 * xs3, a0[3]);
+
+                    int sa1 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w1[4], w1[5], w1[6], w1[7]);
+                    int sb1 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w1[4], w1[5], w1[6], w1[7]);
+                    int sc1 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w1[4], w1[5], w1[6], w1[7]);
+                    int sd1 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w1[4], w1[5], w1[6], w1[7]);
+                    a1[0] = k_fma(sx0, wa1 * (float)sa1 - wm1 * xs0, a1[0]);
+                    a1[1] = k_fma(sx1, wa1 * (float)sb1 - wm1 * xs1, a1[1]);
+                    a1[2] = k_fma(sx2, wa1 * (float)sc1 - wm1 * xs2, a1[2]);
+                    a1[3] = k_fma(sx3, wa1 * (float)sd1 - wm1 * xs3, a1[3]);
+
+                    int sa2 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w2[4], w2[5], w2[6], w2[7]);
+                    int sb2 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w2[4], w2[5], w2[6], w2[7]);
+                    int sc2 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w2[4], w2[5], w2[6], w2[7]);
+                    int sd2 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w2[4], w2[5], w2[6], w2[7]);
+                    a2[0] = k_fma(sx0, wa2 * (float)sa2 - wm2 * xs0, a2[0]);
+                    a2[1] = k_fma(sx1, wa2 * (float)sb2 - wm2 * xs1, a2[1]);
+                    a2[2] = k_fma(sx2, wa2 * (float)sc2 - wm2 * xs2, a2[2]);
+                    a2[3] = k_fma(sx3, wa2 * (float)sd2 - wm2 * xs3, a2[3]);
+
+                    int sa3 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w3[4], w3[5], w3[6], w3[7]);
+                    int sb3 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w3[4], w3[5], w3[6], w3[7]);
+                    int sc3 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w3[4], w3[5], w3[6], w3[7]);
+                    int sd3 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w3[4], w3[5], w3[6], w3[7]);
+                    a3[0] = k_fma(sx0, wa3 * (float)sa3 - wm3 * xs0, a3[0]);
+                    a3[1] = k_fma(sx1, wa3 * (float)sb3 - wm3 * xs1, a3[1]);
+                    a3[2] = k_fma(sx2, wa3 * (float)sc3 - wm3 * xs2, a3[2]);
+                    a3[3] = k_fma(sx3, wa3 * (float)sd3 - wm3 * xs3, a3[3]);
+                }
+            }
+            if (ki < nk) BARRIER();
+        }
+
+        int stride = 2 * N;
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            int t = g8 * 4 + q;
+            int p = s_pair[t];
+            if (p >= 0) {
+                int fa = n0 + lane;
+                int fb = fa + 32;
+                int o = p * stride;
+                Out[o + fa] = k_from_float(a0[q]);
+                Out[o + N + fa] = k_from_float(a2[q]);
+                Out[o + fb] = k_from_float(a1[q]);
+                Out[o + N + fb] = k_from_float(a3[q]);
+            }
+        }
+        BARRIER();
+    }
+}
+)
+
+ACE_KERNEL(ags_moe_dn_q5k_pk,
+unsigned int ags_moe_dn_q5k_sm(unsigned int h1, unsigned int h2, unsigned int h3, int j) {
+    unsigned int sc = 0u;
+    unsigned int mn = 0u;
+    if (j < 4) {
+        sc = (h1 >> (j * 8)) & 63u;
+        mn = (h2 >> (j * 8)) & 63u;
+    } else {
+        int jj = j - 4;
+        unsigned int a = (h3 >> (jj * 8)) & 255u;
+        unsigned int b1 = (h1 >> (jj * 8)) & 255u;
+        unsigned int b2 = (h2 >> (jj * 8)) & 255u;
+        sc = (a & 15u) | ((b1 >> 6) << 4);
+        mn = (a >> 4) | ((b2 >> 6) << 4);
+    }
+    return sc | (mn << 8);
+}
+void ags_moe_dn_q5k_pk(int M, int K, int N, int top_k, int fmt, int has_pair,
+                        unsigned int* Xq, float* Xs, float* Xsum,
+                        unsigned int* W0, unsigned int* W1, ACE_T* Out,
+                        int e_begin, int e_end, int e_shift, int* group_buf) {
+    ACE_SHARED(unsigned int, Wsh, 2560);
+    ACE_SHARED(unsigned int, Xsh, 640);
+    ACE_SHARED(float, Wsa, 256);
+    ACE_SHARED(float, Wsm, 256);
+    ACE_SHARED(float, Asc, 64);
+    ACE_SHARED(float, Axs, 64);
+    ACE_SHARED(int, s_pair, 32);
+    ACE_SHARED(int, s_xrow, 32);
+
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ngrp = N >> 7;
+    int g = bid / ngrp;
+    int ng = bid - g * ngrp;
+    int ne = e_end - e_begin;
+    if (g >= ne) return;
+    int e = e_begin + g;
+    int start = group_buf[g];
+    int end = group_buf[g + 1];
+    if (start >= end) return;
+
+    int n0 = ng * 128;
+    int lane = lid & 31;
+    int g8 = lid >> 5;
+    int sr = lid >> 1;
+    int sj = lid & 1;
+    int subn = K >> 5;
+    int nb = K >> 8;
+    int nf = n0 + sr;
+    int wrow_u4 = ((e - e_shift) * N + nf) * nb * 11;
+    int nk = K >> 6;
+
+    for (int base = start; base < end; base += 32) {
+        if (lid < 32) {
+            int pos = base + lid;
+            int p = -1;
+            int xr = 0;
+            if (pos < end) {
+                p = group_buf[260 + pos];
+                xr = p;
+            } else {
+                xr = 0;
+            }
+            s_pair[lid] = p;
+            s_xrow[lid] = xr;
+        }
+        BARRIER();
+
+        float a0[4];
+        float a1[4];
+        float a2[4];
+        float a3[4];
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            a0[q] = 0.0f;
+            a1[q] = 0.0f;
+            a2[q] = 0.0f;
+            a3[q] = 0.0f;
+        }
+
+        for (int ki = 0; ki <= nk; ++ki) {
+            // Stage ki-th chunk (ki==0 prologue, ki>=1 after computing ki-1).
+            if (ki < nk) {
+                int kc = ki * 64;
+                int uoff = wrow_u4 + ((kc >> 8) * 11);
+                unsigned int h0;
+                unsigned int h1;
+                unsigned int h2;
+                unsigned int h3;
+                float d;
+                float dm;
+                k_vload4u_a(W0, uoff, h0, h1, h2, h3);
+                k_f16x2_to_f32(h0, d, dm);
+                int jfull = ((kc >> 5) & 6) + sj;
+                unsigned int sm = ags_moe_dn_q5k_sm(h1, h2, h3, jfull);
+                unsigned int u0;
+                unsigned int u1;
+                unsigned int u2;
+                unsigned int u3;
+                unsigned int u4;
+                unsigned int u5;
+                unsigned int u6;
+                unsigned int u7;
+                k_vload4u_a(W0, uoff + 1, u0, u1, u2, u3);
+                k_vload4u_a(W0, uoff + 2, u4, u5, u6, u7);
+                int cu4 = uoff + 3 + 2 * ((kc >> 6) & 3);
+                unsigned int v0;
+                unsigned int v1;
+                unsigned int v2;
+                unsigned int v3;
+                unsigned int v4;
+                unsigned int v5;
+                unsigned int v6;
+                unsigned int v7;
+                k_vload4u_a(W0, cu4, v0, v1, v2, v3);
+                k_vload4u_a(W0, cu4 + 1, v4, v5, v6, v7);
+                unsigned int vh[8];
+                unsigned int vl[8];
+                vh[0] = u0; vh[1] = u1; vh[2] = u2; vh[3] = u3;
+                vh[4] = u4; vh[5] = u5; vh[6] = u6; vh[7] = u7;
+                vl[0] = v0; vl[1] = v1; vl[2] = v2; vl[3] = v3;
+                vl[4] = v4; vl[5] = v5; vl[6] = v6; vl[7] = v7;
+                int sh = sj * 4;
+                unsigned int w0;
+                unsigned int w1;
+                unsigned int w2;
+                unsigned int w3;
+                unsigned int w4;
+                unsigned int w5;
+                unsigned int w6;
+                unsigned int w7;
+                w0 = ((vl[0] >> sh) & 0x0f0f0f0fu) | (((vh[0] >> jfull) & 0x01010101u) << 4);
+                w1 = ((vl[1] >> sh) & 0x0f0f0f0fu) | (((vh[1] >> jfull) & 0x01010101u) << 4);
+                w2 = ((vl[2] >> sh) & 0x0f0f0f0fu) | (((vh[2] >> jfull) & 0x01010101u) << 4);
+                w3 = ((vl[3] >> sh) & 0x0f0f0f0fu) | (((vh[3] >> jfull) & 0x01010101u) << 4);
+                w4 = ((vl[4] >> sh) & 0x0f0f0f0fu) | (((vh[4] >> jfull) & 0x01010101u) << 4);
+                w5 = ((vl[5] >> sh) & 0x0f0f0f0fu) | (((vh[5] >> jfull) & 0x01010101u) << 4);
+                w6 = ((vl[6] >> sh) & 0x0f0f0f0fu) | (((vh[6] >> jfull) & 0x01010101u) << 4);
+                w7 = ((vl[7] >> sh) & 0x0f0f0f0fu) | (((vh[7] >> jfull) & 0x01010101u) << 4);
+                k_vstore4u_a(Wsh, sr * 5 + sj * 2, w0, w1, w2, w3);
+                k_vstore4u_a(Wsh, sr * 5 + sj * 2 + 1, w4, w5, w6, w7);
+                int wi = sj * 128 + sr;
+                Wsa[wi] = d * (float)(sm & 255u);
+                Wsm[wi] = dm * (float)(sm >> 8);
+                if (lid < 64) {
+                    int t = lid >> 1;
+                    int xrow = s_xrow[t];
+                    int xb = xrow * subn + (kc >> 5) + sj;
+                    unsigned int x0;
+                    unsigned int x1;
+                    unsigned int x2;
+                    unsigned int x3;
+                    unsigned int x4;
+                    unsigned int x5;
+                    unsigned int x6;
+                    unsigned int x7;
+                    int xu4 = ((xrow * K + kc) >> 4) + sj * 2;
+                    k_vload4u_a(Xq, xu4, x0, x1, x2, x3);
+                    k_vload4u_a(Xq, xu4 + 1, x4, x5, x6, x7);
+                    k_vstore4u_a(Xsh, t * 5 + sj * 2, x0, x1, x2, x3);
+                    k_vstore4u_a(Xsh, t * 5 + sj * 2 + 1, x4, x5, x6, x7);
+                    Asc[sj * 32 + t] = Xs[xb];
+                    Axs[sj * 32 + t] = Xsum[xb];
+                }
+                BARRIER();
+            }
+
+            if (ki < nk) {
+                ACE_LOOP_UNROLL_N(1)
+                for (int sjc = 0; sjc < 2; ++sjc) {
+                    int t0 = g8 * 4;
+                    unsigned int x0[8];
+                    unsigned int x1[8];
+                    unsigned int x2[8];
+                    unsigned int x3[8];
+                    k_vload4u_a(Xsh, t0 * 5 + sjc * 2, x0[0], x0[1], x0[2], x0[3]);
+                    k_vload4u_a(Xsh, t0 * 5 + sjc * 2 + 1, x0[4], x0[5], x0[6], x0[7]);
+                    k_vload4u_a(Xsh, (t0 + 1) * 5 + sjc * 2, x1[0], x1[1], x1[2], x1[3]);
+                    k_vload4u_a(Xsh, (t0 + 1) * 5 + sjc * 2 + 1, x1[4], x1[5], x1[6], x1[7]);
+                    k_vload4u_a(Xsh, (t0 + 2) * 5 + sjc * 2, x2[0], x2[1], x2[2], x2[3]);
+                    k_vload4u_a(Xsh, (t0 + 2) * 5 + sjc * 2 + 1, x2[4], x2[5], x2[6], x2[7]);
+                    k_vload4u_a(Xsh, (t0 + 3) * 5 + sjc * 2, x3[0], x3[1], x3[2], x3[3]);
+                    k_vload4u_a(Xsh, (t0 + 3) * 5 + sjc * 2 + 1, x3[4], x3[5], x3[6], x3[7]);
+                    float sx0 = Asc[sjc * 32 + t0];
+                    float sx1 = Asc[sjc * 32 + t0 + 1];
+                    float sx2 = Asc[sjc * 32 + t0 + 2];
+                    float sx3 = Asc[sjc * 32 + t0 + 3];
+                    float xs0 = Axs[sjc * 32 + t0];
+                    float xs1 = Axs[sjc * 32 + t0 + 1];
+                    float xs2 = Axs[sjc * 32 + t0 + 2];
+                    float xs3 = Axs[sjc * 32 + t0 + 3];
+
+                    int r0 = lane;
+                    int r1 = lane + 32;
+                    int r2 = lane + 64;
+                    int r3 = lane + 96;
+                    unsigned int w0[8];
+                    unsigned int w1[8];
+                    unsigned int w2[8];
+                    unsigned int w3[8];
+                    k_vload4u_a(Wsh, r0 * 5 + sjc * 2, w0[0], w0[1], w0[2], w0[3]);
+                    k_vload4u_a(Wsh, r0 * 5 + sjc * 2 + 1, w0[4], w0[5], w0[6], w0[7]);
+                    k_vload4u_a(Wsh, r1 * 5 + sjc * 2, w1[0], w1[1], w1[2], w1[3]);
+                    k_vload4u_a(Wsh, r1 * 5 + sjc * 2 + 1, w1[4], w1[5], w1[6], w1[7]);
+                    k_vload4u_a(Wsh, r2 * 5 + sjc * 2, w2[0], w2[1], w2[2], w2[3]);
+                    k_vload4u_a(Wsh, r2 * 5 + sjc * 2 + 1, w2[4], w2[5], w2[6], w2[7]);
+                    k_vload4u_a(Wsh, r3 * 5 + sjc * 2, w3[0], w3[1], w3[2], w3[3]);
+                    k_vload4u_a(Wsh, r3 * 5 + sjc * 2 + 1, w3[4], w3[5], w3[6], w3[7]);
+
+                    float wa0 = Wsa[sjc * 128 + r0];
+                    float wm0 = Wsm[sjc * 128 + r0];
+                    float wa1 = Wsa[sjc * 128 + r1];
+                    float wm1 = Wsm[sjc * 128 + r1];
+                    float wa2 = Wsa[sjc * 128 + r2];
+                    float wm2 = Wsm[sjc * 128 + r2];
+                    float wa3 = Wsa[sjc * 128 + r3];
+                    float wm3 = Wsm[sjc * 128 + r3];
+
+                    int sa0 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w0[4], w0[5], w0[6], w0[7]);
+                    int sb0 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w0[4], w0[5], w0[6], w0[7]);
+                    int sc0 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w0[4], w0[5], w0[6], w0[7]);
+                    int sd0 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w0[0], w0[1], w0[2], w0[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w0[4], w0[5], w0[6], w0[7]);
+                    a0[0] = k_fma(sx0, wa0 * (float)sa0 - wm0 * xs0, a0[0]);
+                    a0[1] = k_fma(sx1, wa0 * (float)sb0 - wm0 * xs1, a0[1]);
+                    a0[2] = k_fma(sx2, wa0 * (float)sc0 - wm0 * xs2, a0[2]);
+                    a0[3] = k_fma(sx3, wa0 * (float)sd0 - wm0 * xs3, a0[3]);
+
+                    int sa1 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w1[4], w1[5], w1[6], w1[7]);
+                    int sb1 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w1[4], w1[5], w1[6], w1[7]);
+                    int sc1 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w1[4], w1[5], w1[6], w1[7]);
+                    int sd1 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w1[0], w1[1], w1[2], w1[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w1[4], w1[5], w1[6], w1[7]);
+                    a1[0] = k_fma(sx0, wa1 * (float)sa1 - wm1 * xs0, a1[0]);
+                    a1[1] = k_fma(sx1, wa1 * (float)sb1 - wm1 * xs1, a1[1]);
+                    a1[2] = k_fma(sx2, wa1 * (float)sc1 - wm1 * xs2, a1[2]);
+                    a1[3] = k_fma(sx3, wa1 * (float)sd1 - wm1 * xs3, a1[3]);
+
+                    int sa2 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w2[4], w2[5], w2[6], w2[7]);
+                    int sb2 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w2[4], w2[5], w2[6], w2[7]);
+                    int sc2 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w2[4], w2[5], w2[6], w2[7]);
+                    int sd2 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w2[0], w2[1], w2[2], w2[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w2[4], w2[5], w2[6], w2[7]);
+                    a2[0] = k_fma(sx0, wa2 * (float)sa2 - wm2 * xs0, a2[0]);
+                    a2[1] = k_fma(sx1, wa2 * (float)sb2 - wm2 * xs1, a2[1]);
+                    a2[2] = k_fma(sx2, wa2 * (float)sc2 - wm2 * xs2, a2[2]);
+                    a2[3] = k_fma(sx3, wa2 * (float)sd2 - wm2 * xs3, a2[3]);
+
+                    int sa3 = k_vdot4_i8(x0[0], x0[1], x0[2], x0[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x0[4], x0[5], x0[6], x0[7], w3[4], w3[5], w3[6], w3[7]);
+                    int sb3 = k_vdot4_i8(x1[0], x1[1], x1[2], x1[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x1[4], x1[5], x1[6], x1[7], w3[4], w3[5], w3[6], w3[7]);
+                    int sc3 = k_vdot4_i8(x2[0], x2[1], x2[2], x2[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x2[4], x2[5], x2[6], x2[7], w3[4], w3[5], w3[6], w3[7]);
+                    int sd3 = k_vdot4_i8(x3[0], x3[1], x3[2], x3[3], w3[0], w3[1], w3[2], w3[3]) + k_vdot4_i8(x3[4], x3[5], x3[6], x3[7], w3[4], w3[5], w3[6], w3[7]);
+                    a3[0] = k_fma(sx0, wa3 * (float)sa3 - wm3 * xs0, a3[0]);
+                    a3[1] = k_fma(sx1, wa3 * (float)sb3 - wm3 * xs1, a3[1]);
+                    a3[2] = k_fma(sx2, wa3 * (float)sc3 - wm3 * xs2, a3[2]);
+                    a3[3] = k_fma(sx3, wa3 * (float)sd3 - wm3 * xs3, a3[3]);
+                }
+            }
+            if (ki < nk) BARRIER();
+        }
+
+        int stride = N;
+        ACE_LOOP_UNROLL
+        for (int q = 0; q < 4; ++q) {
+            int t = g8 * 4 + q;
+            int p = s_pair[t];
+            if (p >= 0) {
+                int o = p * N;
+                Out[o + n0 + lane] = k_from_float(a0[q]);
+                Out[o + n0 + lane + 32] = k_from_float(a1[q]);
+                Out[o + n0 + lane + 64] = k_from_float(a2[q]);
+                Out[o + n0 + lane + 96] = k_from_float(a3[q]);
+            }
+        }
+        BARRIER();
+    }
+}
+)
+
+ACE_KERNEL(ags_moe_expert_dp4a_tiled,
+unsigned int ags_moe_t_ld4(unsigned char* W, int off) {
+    return (unsigned int)((int)W[off] | ((int)W[off + 1] << 8) |
+                          ((int)W[off + 2] << 16) | ((int)W[off + 3] << 24));
+}
+unsigned int ags_moe_t_ld4a(unsigned char* W, int off) {
+    return ((const unsigned int*)W)[off >> 2];
+}
+unsigned int ags_moe_t_ld4u(unsigned char* W, int off) {
+    int rem = off & 3;
+    if (rem == 0) return ((const unsigned int*)W)[off >> 2];
+    if (rem == 2) {
+        int aoff = (off - 2) >> 2;
+        unsigned int a = ((const unsigned int*)W)[aoff];
+        unsigned int b = ((const unsigned int*)W)[aoff + 1];
+        return (a >> 16) | (b << 16);
+    }
+    return ags_moe_t_ld4(W, off);
+}
+unsigned int ags_moe_t_q4k_word(unsigned char* W, int base, int j, int w) {
+    unsigned int v = ags_moe_t_ld4a(W, base + 16 + 32 * (j >> 1) + w * 4);
+    if ((j & 1) != 0) return (v >> 4) & 0x0f0f0f0fu;
+    return v & 0x0f0f0f0fu;
+}
+unsigned int ags_moe_t_q5k_word(unsigned char* W, int base, int j, int w) {
+    unsigned int vl = ags_moe_t_ld4a(W, base + 48 + 32 * (j >> 1) + w * 4);
+    unsigned int vh = ags_moe_t_ld4a(W, base + 16 + w * 4);
+    unsigned int low = vl & 0x0f0f0f0fu;
+    if ((j & 1) != 0) low = (vl >> 4) & 0x0f0f0f0fu;
+    unsigned int hi = ((vh >> j) & 0x01010101u) << 4;
+    return low | hi;
+}
+unsigned int ags_moe_t_q6k_word(unsigned char* W, int base, int j, int h, int w) {
+    int nseg = j >> 2;
+    int seg = j & 3;
+    unsigned int vl = ags_moe_t_ld4u(
+        W, base + nseg * 64 + (seg & 1) * 32 + h * 16 + w * 4);
+    unsigned int vh = ags_moe_t_ld4u(W, base + 128 + nseg * 32 + h * 16 + w * 4);
+    unsigned int low = (vl >> ((seg >> 1) * 4)) & 0x0f0f0f0fu;
+    unsigned int hi = ((vh >> (seg * 2)) & 0x03030303u) << 4;
+    unsigned int q = low | hi;
+    return (q + 0x60606060u) ^ 0x80808080u;
+}
+unsigned int ags_moe_t_iq_word(unsigned char* W, int base, int j, int w, int hi,
+                               int* tab) {
+    unsigned int v = ags_moe_t_ld4a(W, base + 8 + j * 16 + w * 4);
+    if (hi != 0) v = (v >> 4) & 0x0f0f0f0fu;
+    else v = v & 0x0f0f0f0fu;
+    unsigned int b0 = v & 15u;
+    unsigned int b1 = (v >> 8) & 15u;
+    unsigned int b2 = (v >> 16) & 15u;
+    unsigned int b3 = (v >> 24) & 15u;
+    unsigned int r0 = ((unsigned int)tab[b0]) & 255u;
+    unsigned int r1 = ((unsigned int)tab[b1]) & 255u;
+    unsigned int r2 = ((unsigned int)tab[b2]) & 255u;
+    unsigned int r3 = ((unsigned int)tab[b3]) & 255u;
+    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+}
+void ags_moe_expert_dp4a_tiled(int M, int K, int N, int top_k, int fmt, int has_pair,
+                               unsigned char* Xq, float* Xs, float* Xsum,
+                               unsigned char* W0, unsigned char* W1, ACE_T* Out,
+                               int e_begin, int e_end, int e_shift, int* group_buf) {
+    // Unified shared storage:
+    //   Wsh: gate[0..255] + up[256..511] vector slots for has_pair, or
+    //        down[0..511] (64 rows) for has_pair == 0 (2048 words = 8 KiB).
+    //   WA/WB/WM: 256 (row, sub-block) scales per kind (1 KiB each).
+    ACE_SHARED(int, Wsh, 2048);
+    ACE_SHARED(float, WA, 256);
+    ACE_SHARED(float, WB, 256);
+    ACE_SHARED(float, WM, 256);
+    ACE_SHARED(int, Xsh, 1024);
+    ACE_SHARED(float, Xsc, 128);
+    ACE_SHARED(float, Xsumc, 128);
+    ACE_SHARED(int, iqtab, 16);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int ne = e_end - e_begin;
+    int rowtile = 32;
+    if (has_pair == 0) rowtile = 64;
+    int ngrp = (N + rowtile - 1) / rowtile;
+    int g = bid / ngrp;
+    int ng = bid - g * ngrp;
+    if (g >= ne) return;
+    int e = e_begin + g;
+    int start = group_buf[g];
+    int end = group_buf[g + 1];
+    if (start >= end) return;
+    if (lid == 0) {
+        iqtab[0] = -127; iqtab[1] = -104; iqtab[2] = -83; iqtab[3] = -65;
+        iqtab[4] = -49; iqtab[5] = -35; iqtab[6] = -22; iqtab[7] = -10;
+        iqtab[8] = 1; iqtab[9] = 13; iqtab[10] = 25; iqtab[11] = 38;
+        iqtab[12] = 53; iqtab[13] = 69; iqtab[14] = 89; iqtab[15] = 113;
+    }
+    BARRIER();
+    int n0 = ng * rowtile;
+    int nb = K >> 8;
+    int subn = K >> 5;
+    int bsize = 210;
+    if (fmt == 2) bsize = 144;
+    else if (fmt == 3) bsize = 176;
+    else if (fmt == 6) bsize = 136;
+    int stride = N;
+    if (has_pair != 0) stride = 2 * N;
+    int rg = lid >> 4;
+    int tg = lid & 15;
+    for (int base = start; base < end; base += 32) {
+        int cnt = end - base;
+        if (cnt > 32) cnt = 32;
+        float g00 = 0.0f;
+        float g01 = 0.0f;
+        float g10 = 0.0f;
+        float g11 = 0.0f;
+        float u00 = 0.0f;
+        float u01 = 0.0f;
+        float u10 = 0.0f;
+        float u11 = 0.0f;
+        float d20 = 0.0f;
+        float d21 = 0.0f;
+        float d30 = 0.0f;
+        float d31 = 0.0f;
+        for (int kc = 0; kc < K; kc += 128) {
+            int ksb0 = kc >> 5;
+            int task = lid & 127;
+            int wr = task >> 2;
+            int sbw = task & 3;
+            int sbg = ksb0 + sbw;
+            int blk = sbg >> 3;
+            int j = sbg & 7;
+            if (lid < 128) {
+                int wn0 = n0 + wr;
+                float wa = 0.0f;
+                float wb = 0.0f;
+                float wm = 0.0f;
+                unsigned int w0 = 0;
+                unsigned int w1 = 0;
+                unsigned int w2 = 0;
+                unsigned int w3 = 0;
+                unsigned int w4 = 0;
+                unsigned int w5 = 0;
+                unsigned int w6 = 0;
+                unsigned int w7 = 0;
+                if (wn0 < N) {
+                    int wgr = (e - e_shift) * N + wn0;
+                    int wbase = (wgr * nb + blk) * bsize;
+                    if (fmt == 2 || fmt == 3) {
+                        float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase] |
+                                                ((int)W0[wbase + 1] << 8)));
+                        float dm = k_f16_to_f32((unsigned short)((int)W0[wbase + 2] |
+                                                ((int)W0[wbase + 3] << 8)));
+                        int sc = 0;
+                        int mn = 0;
+                        if (j < 4) {
+                            sc = ((int)W0[wbase + 4 + j]) & 63;
+                            mn = ((int)W0[wbase + 8 + j]) & 63;
+                        } else {
+                            sc = (((int)W0[wbase + 8 + j]) & 15) |
+                                 ((((int)W0[wbase + j]) >> 6) << 4);
+                            mn = (((int)W0[wbase + 8 + j]) >> 4) |
+                                 ((((int)W0[wbase + 4 + j]) >> 6) << 4);
+                        }
+                        wa = d0 * (float)sc;
+                        wb = wa;
+                        wm = dm * (float)mn;
+                        if (fmt == 2) {
+                            w0 = ags_moe_t_q4k_word(W0, wbase, j, 0);
+                            w1 = ags_moe_t_q4k_word(W0, wbase, j, 1);
+                            w2 = ags_moe_t_q4k_word(W0, wbase, j, 2);
+                            w3 = ags_moe_t_q4k_word(W0, wbase, j, 3);
+                            w4 = ags_moe_t_q4k_word(W0, wbase, j, 4);
+                            w5 = ags_moe_t_q4k_word(W0, wbase, j, 5);
+                            w6 = ags_moe_t_q4k_word(W0, wbase, j, 6);
+                            w7 = ags_moe_t_q4k_word(W0, wbase, j, 7);
+                        } else {
+                            w0 = ags_moe_t_q5k_word(W0, wbase, j, 0);
+                            w1 = ags_moe_t_q5k_word(W0, wbase, j, 1);
+                            w2 = ags_moe_t_q5k_word(W0, wbase, j, 2);
+                            w3 = ags_moe_t_q5k_word(W0, wbase, j, 3);
+                            w4 = ags_moe_t_q5k_word(W0, wbase, j, 4);
+                            w5 = ags_moe_t_q5k_word(W0, wbase, j, 5);
+                            w6 = ags_moe_t_q5k_word(W0, wbase, j, 6);
+                            w7 = ags_moe_t_q5k_word(W0, wbase, j, 7);
+                        }
+                    } else if (fmt == 4) {
+                        int nseg = j >> 2;
+                        int seg = j & 3;
+                        float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase + 208] |
+                                                ((int)W0[wbase + 209] << 8)));
+                        int sc0 = (((int)W0[wbase + 192 + nseg * 8 + seg * 2]) ^ 128) - 128;
+                        int sc1 = (((int)W0[wbase + 192 + nseg * 8 + seg * 2 + 1]) ^ 128) - 128;
+                        wa = d0 * (float)sc0;
+                        wb = d0 * (float)sc1;
+                        wm = 0.0f;
+                        w0 = ags_moe_t_q6k_word(W0, wbase, j, 0, 0);
+                        w1 = ags_moe_t_q6k_word(W0, wbase, j, 0, 1);
+                        w2 = ags_moe_t_q6k_word(W0, wbase, j, 0, 2);
+                        w3 = ags_moe_t_q6k_word(W0, wbase, j, 0, 3);
+                        w4 = ags_moe_t_q6k_word(W0, wbase, j, 1, 0);
+                        w5 = ags_moe_t_q6k_word(W0, wbase, j, 1, 1);
+                        w6 = ags_moe_t_q6k_word(W0, wbase, j, 1, 2);
+                        w7 = ags_moe_t_q6k_word(W0, wbase, j, 1, 3);
+                    } else {
+                        float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase] |
+                                                ((int)W0[wbase + 1] << 8)));
+                        int sh0 = (int)W0[wbase + 2] | ((int)W0[wbase + 3] << 8);
+                        int sbyte0 = (int)W0[wbase + 4 + (j >> 1)];
+                        int sl0 = (sbyte0 >> ((j & 1) * 4)) & 15;
+                        int ls0 = sl0 | (((sh0 >> (2 * j)) & 3) << 4);
+                        float dl0 = d0 * (float)(ls0 - 32);
+                        wa = dl0;
+                        wb = dl0;
+                        wm = 0.0f;
+                        w0 = ags_moe_t_iq_word(W0, wbase, j, 0, 0, iqtab);
+                        w1 = ags_moe_t_iq_word(W0, wbase, j, 1, 0, iqtab);
+                        w2 = ags_moe_t_iq_word(W0, wbase, j, 2, 0, iqtab);
+                        w3 = ags_moe_t_iq_word(W0, wbase, j, 3, 0, iqtab);
+                        w4 = ags_moe_t_iq_word(W0, wbase, j, 0, 1, iqtab);
+                        w5 = ags_moe_t_iq_word(W0, wbase, j, 1, 1, iqtab);
+                        w6 = ags_moe_t_iq_word(W0, wbase, j, 2, 1, iqtab);
+                        w7 = ags_moe_t_iq_word(W0, wbase, j, 3, 1, iqtab);
+                    }
+                }
+                if (has_pair != 0) {
+                    int sidx = sbw * 32 + wr;
+                    WA[sidx] = wa;
+                    WB[sidx] = wb;
+                    WM[sidx] = wm;
+                    k_vstore4u_a(Wsh, sbw * 64 + wr, w0, w1, w2, w3);
+                    k_vstore4u_a(Wsh, sbw * 64 + 32 + wr, w4, w5, w6, w7);
+                } else {
+                    // Down path: lid 0..127 covers rows 0..31, and the
+                    // lid>=128 branch below covers rows 32..63.
+                    int sidx = sbw * 64 + wr;
+                    WA[sidx] = wa;
+                    WB[sidx] = wb;
+                    WM[sidx] = wm;
+                    k_vstore4u_a(Wsh, sbw * 128 + wr, w0, w1, w2, w3);
+                    k_vstore4u_a(Wsh, sbw * 128 + 64 + wr, w4, w5, w6, w7);
+                }
+            } else {
+                if (has_pair != 0) {
+                    int wn0 = n0 + wr;
+                    float wa = 0.0f;
+                    float wb = 0.0f;
+                    float wm = 0.0f;
+                    unsigned int w0 = 0;
+                    unsigned int w1 = 0;
+                    unsigned int w2 = 0;
+                    unsigned int w3 = 0;
+                    unsigned int w4 = 0;
+                    unsigned int w5 = 0;
+                    unsigned int w6 = 0;
+                    unsigned int w7 = 0;
+                    if (wn0 < N) {
+                        int wgr = (e - e_shift) * N + wn0;
+                        int wbase = (wgr * nb + blk) * bsize;
+                        if (fmt == 2 || fmt == 3) {
+                            float d0 = k_f16_to_f32((unsigned short)((int)W1[wbase] |
+                                                    ((int)W1[wbase + 1] << 8)));
+                            float dm = k_f16_to_f32((unsigned short)((int)W1[wbase + 2] |
+                                                    ((int)W1[wbase + 3] << 8)));
+                            int sc = 0;
+                            int mn = 0;
+                            if (j < 4) {
+                                sc = ((int)W1[wbase + 4 + j]) & 63;
+                                mn = ((int)W1[wbase + 8 + j]) & 63;
+                            } else {
+                                sc = (((int)W1[wbase + 8 + j]) & 15) |
+                                     ((((int)W1[wbase + j]) >> 6) << 4);
+                                mn = (((int)W1[wbase + 8 + j]) >> 4) |
+                                     ((((int)W1[wbase + 4 + j]) >> 6) << 4);
+                            }
+                            wa = d0 * (float)sc;
+                            wb = wa;
+                            wm = dm * (float)mn;
+                            if (fmt == 2) {
+                                w0 = ags_moe_t_q4k_word(W1, wbase, j, 0);
+                                w1 = ags_moe_t_q4k_word(W1, wbase, j, 1);
+                                w2 = ags_moe_t_q4k_word(W1, wbase, j, 2);
+                                w3 = ags_moe_t_q4k_word(W1, wbase, j, 3);
+                                w4 = ags_moe_t_q4k_word(W1, wbase, j, 4);
+                                w5 = ags_moe_t_q4k_word(W1, wbase, j, 5);
+                                w6 = ags_moe_t_q4k_word(W1, wbase, j, 6);
+                                w7 = ags_moe_t_q4k_word(W1, wbase, j, 7);
+                            } else {
+                                w0 = ags_moe_t_q5k_word(W1, wbase, j, 0);
+                                w1 = ags_moe_t_q5k_word(W1, wbase, j, 1);
+                                w2 = ags_moe_t_q5k_word(W1, wbase, j, 2);
+                                w3 = ags_moe_t_q5k_word(W1, wbase, j, 3);
+                                w4 = ags_moe_t_q5k_word(W1, wbase, j, 4);
+                                w5 = ags_moe_t_q5k_word(W1, wbase, j, 5);
+                                w6 = ags_moe_t_q5k_word(W1, wbase, j, 6);
+                                w7 = ags_moe_t_q5k_word(W1, wbase, j, 7);
+                            }
+                        } else if (fmt == 4) {
+                            int nseg = j >> 2;
+                            int seg = j & 3;
+                            float d0 = k_f16_to_f32((unsigned short)((int)W1[wbase + 208] |
+                                                    ((int)W1[wbase + 209] << 8)));
+                            int sc0 = (((int)W1[wbase + 192 + nseg * 8 + seg * 2]) ^ 128) - 128;
+                            int sc1 = (((int)W1[wbase + 192 + nseg * 8 + seg * 2 + 1]) ^ 128) - 128;
+                            wa = d0 * (float)sc0;
+                            wb = d0 * (float)sc1;
+                            wm = 0.0f;
+                            w0 = ags_moe_t_q6k_word(W1, wbase, j, 0, 0);
+                            w1 = ags_moe_t_q6k_word(W1, wbase, j, 0, 1);
+                            w2 = ags_moe_t_q6k_word(W1, wbase, j, 0, 2);
+                            w3 = ags_moe_t_q6k_word(W1, wbase, j, 0, 3);
+                            w4 = ags_moe_t_q6k_word(W1, wbase, j, 1, 0);
+                            w5 = ags_moe_t_q6k_word(W1, wbase, j, 1, 1);
+                            w6 = ags_moe_t_q6k_word(W1, wbase, j, 1, 2);
+                            w7 = ags_moe_t_q6k_word(W1, wbase, j, 1, 3);
+                        } else {
+                            float d0 = k_f16_to_f32((unsigned short)((int)W1[wbase] |
+                                                    ((int)W1[wbase + 1] << 8)));
+                            int sh0 = (int)W1[wbase + 2] | ((int)W1[wbase + 3] << 8);
+                            int sbyte0 = (int)W1[wbase + 4 + (j >> 1)];
+                            int sl0 = (sbyte0 >> ((j & 1) * 4)) & 15;
+                            int ls0 = sl0 | (((sh0 >> (2 * j)) & 3) << 4);
+                            float dl0 = d0 * (float)(ls0 - 32);
+                            wa = dl0;
+                            wb = dl0;
+                            wm = 0.0f;
+                            w0 = ags_moe_t_iq_word(W1, wbase, j, 0, 0, iqtab);
+                            w1 = ags_moe_t_iq_word(W1, wbase, j, 1, 0, iqtab);
+                            w2 = ags_moe_t_iq_word(W1, wbase, j, 2, 0, iqtab);
+                            w3 = ags_moe_t_iq_word(W1, wbase, j, 3, 0, iqtab);
+                            w4 = ags_moe_t_iq_word(W1, wbase, j, 0, 1, iqtab);
+                            w5 = ags_moe_t_iq_word(W1, wbase, j, 1, 1, iqtab);
+                            w6 = ags_moe_t_iq_word(W1, wbase, j, 2, 1, iqtab);
+                            w7 = ags_moe_t_iq_word(W1, wbase, j, 3, 1, iqtab);
+                        }
+                    }
+                    int sidx = 128 + sbw * 32 + wr;
+                    WA[sidx] = wa;
+                    WB[sidx] = wb;
+                    WM[sidx] = wm;
+                    k_vstore4u_a(Wsh, 256 + sbw * 64 + wr, w0, w1, w2, w3);
+                    k_vstore4u_a(Wsh, 256 + sbw * 64 + 32 + wr, w4, w5, w6, w7);
+                } else {
+                    int wr2 = wr + 32;
+                    int wn0 = n0 + wr2;
+                    float wa = 0.0f;
+                    float wb = 0.0f;
+                    float wm = 0.0f;
+                    unsigned int w0 = 0;
+                    unsigned int w1 = 0;
+                    unsigned int w2 = 0;
+                    unsigned int w3 = 0;
+                    unsigned int w4 = 0;
+                    unsigned int w5 = 0;
+                    unsigned int w6 = 0;
+                    unsigned int w7 = 0;
+                    if (wn0 < N) {
+                        int wgr = (e - e_shift) * N + wn0;
+                        int wbase = (wgr * nb + blk) * bsize;
+                        if (fmt == 2 || fmt == 3) {
+                            float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase] |
+                                                    ((int)W0[wbase + 1] << 8)));
+                            float dm = k_f16_to_f32((unsigned short)((int)W0[wbase + 2] |
+                                                    ((int)W0[wbase + 3] << 8)));
+                            int sc = 0;
+                            int mn = 0;
+                            if (j < 4) {
+                                sc = ((int)W0[wbase + 4 + j]) & 63;
+                                mn = ((int)W0[wbase + 8 + j]) & 63;
+                            } else {
+                                sc = (((int)W0[wbase + 8 + j]) & 15) |
+                                     ((((int)W0[wbase + j]) >> 6) << 4);
+                                mn = (((int)W0[wbase + 8 + j]) >> 4) |
+                                     ((((int)W0[wbase + 4 + j]) >> 6) << 4);
+                            }
+                            wa = d0 * (float)sc;
+                            wb = wa;
+                            wm = dm * (float)mn;
+                            if (fmt == 2) {
+                                w0 = ags_moe_t_q4k_word(W0, wbase, j, 0);
+                                w1 = ags_moe_t_q4k_word(W0, wbase, j, 1);
+                                w2 = ags_moe_t_q4k_word(W0, wbase, j, 2);
+                                w3 = ags_moe_t_q4k_word(W0, wbase, j, 3);
+                                w4 = ags_moe_t_q4k_word(W0, wbase, j, 4);
+                                w5 = ags_moe_t_q4k_word(W0, wbase, j, 5);
+                                w6 = ags_moe_t_q4k_word(W0, wbase, j, 6);
+                                w7 = ags_moe_t_q4k_word(W0, wbase, j, 7);
+                            } else {
+                                w0 = ags_moe_t_q5k_word(W0, wbase, j, 0);
+                                w1 = ags_moe_t_q5k_word(W0, wbase, j, 1);
+                                w2 = ags_moe_t_q5k_word(W0, wbase, j, 2);
+                                w3 = ags_moe_t_q5k_word(W0, wbase, j, 3);
+                                w4 = ags_moe_t_q5k_word(W0, wbase, j, 4);
+                                w5 = ags_moe_t_q5k_word(W0, wbase, j, 5);
+                                w6 = ags_moe_t_q5k_word(W0, wbase, j, 6);
+                                w7 = ags_moe_t_q5k_word(W0, wbase, j, 7);
+                            }
+                        } else if (fmt == 4) {
+                            int nseg = j >> 2;
+                            int seg = j & 3;
+                            float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase + 208] |
+                                                    ((int)W0[wbase + 209] << 8)));
+                            int sc0 = (((int)W0[wbase + 192 + nseg * 8 + seg * 2]) ^ 128) - 128;
+                            int sc1 = (((int)W0[wbase + 192 + nseg * 8 + seg * 2 + 1]) ^ 128) - 128;
+                            wa = d0 * (float)sc0;
+                            wb = d0 * (float)sc1;
+                            wm = 0.0f;
+                            w0 = ags_moe_t_q6k_word(W0, wbase, j, 0, 0);
+                            w1 = ags_moe_t_q6k_word(W0, wbase, j, 0, 1);
+                            w2 = ags_moe_t_q6k_word(W0, wbase, j, 0, 2);
+                            w3 = ags_moe_t_q6k_word(W0, wbase, j, 0, 3);
+                            w4 = ags_moe_t_q6k_word(W0, wbase, j, 1, 0);
+                            w5 = ags_moe_t_q6k_word(W0, wbase, j, 1, 1);
+                            w6 = ags_moe_t_q6k_word(W0, wbase, j, 1, 2);
+                            w7 = ags_moe_t_q6k_word(W0, wbase, j, 1, 3);
+                        } else {
+                            float d0 = k_f16_to_f32((unsigned short)((int)W0[wbase] |
+                                                    ((int)W0[wbase + 1] << 8)));
+                            int sh0 = (int)W0[wbase + 2] | ((int)W0[wbase + 3] << 8);
+                            int sbyte0 = (int)W0[wbase + 4 + (j >> 1)];
+                            int sl0 = (sbyte0 >> ((j & 1) * 4)) & 15;
+                            int ls0 = sl0 | (((sh0 >> (2 * j)) & 3) << 4);
+                            float dl0 = d0 * (float)(ls0 - 32);
+                            wa = dl0;
+                            wb = dl0;
+                            wm = 0.0f;
+                            w0 = ags_moe_t_iq_word(W0, wbase, j, 0, 0, iqtab);
+                            w1 = ags_moe_t_iq_word(W0, wbase, j, 1, 0, iqtab);
+                            w2 = ags_moe_t_iq_word(W0, wbase, j, 2, 0, iqtab);
+                            w3 = ags_moe_t_iq_word(W0, wbase, j, 3, 0, iqtab);
+                            w4 = ags_moe_t_iq_word(W0, wbase, j, 0, 1, iqtab);
+                            w5 = ags_moe_t_iq_word(W0, wbase, j, 1, 1, iqtab);
+                            w6 = ags_moe_t_iq_word(W0, wbase, j, 2, 1, iqtab);
+                            w7 = ags_moe_t_iq_word(W0, wbase, j, 3, 1, iqtab);
+                        }
+                    }
+                    int sidx = sbw * 64 + wr2;
+                    WA[sidx] = wa;
+                    WB[sidx] = wb;
+                    WM[sidx] = wm;
+                    k_vstore4u_a(Wsh, sbw * 128 + wr2, w0, w1, w2, w3);
+                    k_vstore4u_a(Wsh, sbw * 128 + 64 + wr2, w4, w5, w6, w7);
+                }
+            }
+            // Stage one 16-byte half of one (token, sub-block) activation:
+            // 32 tokens x 4 sub-blocks x 2 halves = 256 threads.
+            int atok = lid >> 3;
+            int asb = (lid >> 1) & 3;
+            int ahalf = lid & 1;
+            unsigned int x0 = 0;
+            unsigned int x1 = 0;
+            unsigned int x2 = 0;
+            unsigned int x3 = 0;
+            if (atok < cnt) {
+                int p = group_buf[260 + base + atok];
+                int xrow = p;
+                if (has_pair != 0) xrow = p / top_k;
+                int vi = xrow * (K >> 4) + (kc >> 4) + asb * 2 + ahalf;
+                k_vload4u_a(Xq, vi, x0, x1, x2, x3);
+                if (ahalf == 0) {
+                    int sidx = xrow * subn + ksb0 + asb;
+                    Xsc[asb * 32 + atok] = Xs[sidx];
+                    Xsumc[asb * 32 + atok] = Xsum[sidx];
+                }
+            } else if (ahalf == 0) {
+                Xsc[asb * 32 + atok] = 0.0f;
+                Xsumc[asb * 32 + atok] = 0.0f;
+            }
+            k_vstore4u_a(Xsh, asb * 64 + ahalf * 32 + atok, x0, x1, x2, x3);
+            BARRIER();
+            if (has_pair != 0) {
+                int row0 = rg * 2;
+                int row1 = row0 + 1;
+                ACE_LOOP_UNROLL_N(1)
+                for (int sb = 0; sb < 4; ++sb) {
+                    int sidx0 = sb * 32 + row0;
+                    int sidx1 = sb * 32 + row1;
+                    float gsa0 = WA[sidx0];
+                    float gsb0 = WB[sidx0];
+                    float gm0 = WM[sidx0];
+                    float gsa1 = WA[sidx1];
+                    float gsb1 = WB[sidx1];
+                    float gm1 = WM[sidx1];
+                    float usa0 = WA[128 + sidx0];
+                    float usb0 = WB[128 + sidx0];
+                    float um0 = WM[128 + sidx0];
+                    float usa1 = WA[128 + sidx1];
+                    float usb1 = WB[128 + sidx1];
+                    float um1 = WM[128 + sidx1];
+                    unsigned int wg00;
+                    unsigned int wg01;
+                    unsigned int wg02;
+                    unsigned int wg03;
+                    unsigned int wg04;
+                    unsigned int wg05;
+                    unsigned int wg06;
+                    unsigned int wg07;
+                    unsigned int wg10;
+                    unsigned int wg11;
+                    unsigned int wg12;
+                    unsigned int wg13;
+                    unsigned int wg14;
+                    unsigned int wg15;
+                    unsigned int wg16;
+                    unsigned int wg17;
+                    unsigned int wu00;
+                    unsigned int wu01;
+                    unsigned int wu02;
+                    unsigned int wu03;
+                    unsigned int wu04;
+                    unsigned int wu05;
+                    unsigned int wu06;
+                    unsigned int wu07;
+                    unsigned int wu10;
+                    unsigned int wu11;
+                    unsigned int wu12;
+                    unsigned int wu13;
+                    unsigned int wu14;
+                    unsigned int wu15;
+                    unsigned int wu16;
+                    unsigned int wu17;
+                    k_vload4u_a(Wsh, sb * 64 + row0, wg00, wg01, wg02, wg03);
+                    k_vload4u_a(Wsh, sb * 64 + 32 + row0, wg04, wg05, wg06, wg07);
+                    k_vload4u_a(Wsh, sb * 64 + row1, wg10, wg11, wg12, wg13);
+                    k_vload4u_a(Wsh, sb * 64 + 32 + row1, wg14, wg15, wg16, wg17);
+                    k_vload4u_a(Wsh, 256 + sb * 64 + row0, wu00, wu01, wu02, wu03);
+                    k_vload4u_a(Wsh, 256 + sb * 64 + 32 + row0, wu04, wu05, wu06, wu07);
+                    k_vload4u_a(Wsh, 256 + sb * 64 + row1, wu10, wu11, wu12, wu13);
+                    k_vload4u_a(Wsh, 256 + sb * 64 + 32 + row1, wu14, wu15, wu16, wu17);
+                    if (tg < cnt) {
+                        int xi = sb * 64 + tg;
+                        unsigned int x0;
+                        unsigned int x1;
+                        unsigned int x2;
+                        unsigned int x3;
+                        unsigned int x4;
+                        unsigned int x5;
+                        unsigned int x6;
+                        unsigned int x7;
+                        k_vload4u_a(Xsh, xi, x0, x1, x2, x3);
+                        k_vload4u_a(Xsh, xi + 32, x4, x5, x6, x7);
+                        float xs = Xsc[sb * 32 + tg];
+                        float xsum = Xsumc[sb * 32 + tg];
+                        int d0 = k_vdot4_i8(x0, x1, x2, x3, wg00, wg01, wg02, wg03);
+                        int d1 = k_vdot4_i8(x4, x5, x6, x7, wg04, wg05, wg06, wg07);
+                        g00 += xs * (gsa0 * (float)d0 + gsb0 * (float)d1 - gm0 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, wg10, wg11, wg12, wg13);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, wg14, wg15, wg16, wg17);
+                        g10 += xs * (gsa1 * (float)d0 + gsb1 * (float)d1 - gm1 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, wu00, wu01, wu02, wu03);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, wu04, wu05, wu06, wu07);
+                        u00 += xs * (usa0 * (float)d0 + usb0 * (float)d1 - um0 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, wu10, wu11, wu12, wu13);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, wu14, wu15, wu16, wu17);
+                        u10 += xs * (usa1 * (float)d0 + usb1 * (float)d1 - um1 * xsum);
+                    }
+                    if (tg + 16 < cnt) {
+                        int xi = sb * 64 + tg + 16;
+                        unsigned int x0;
+                        unsigned int x1;
+                        unsigned int x2;
+                        unsigned int x3;
+                        unsigned int x4;
+                        unsigned int x5;
+                        unsigned int x6;
+                        unsigned int x7;
+                        k_vload4u_a(Xsh, xi, x0, x1, x2, x3);
+                        k_vload4u_a(Xsh, xi + 32, x4, x5, x6, x7);
+                        float xs = Xsc[sb * 32 + tg + 16];
+                        float xsum = Xsumc[sb * 32 + tg + 16];
+                        int d0 = k_vdot4_i8(x0, x1, x2, x3, wg00, wg01, wg02, wg03);
+                        int d1 = k_vdot4_i8(x4, x5, x6, x7, wg04, wg05, wg06, wg07);
+                        g01 += xs * (gsa0 * (float)d0 + gsb0 * (float)d1 - gm0 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, wg10, wg11, wg12, wg13);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, wg14, wg15, wg16, wg17);
+                        g11 += xs * (gsa1 * (float)d0 + gsb1 * (float)d1 - gm1 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, wu00, wu01, wu02, wu03);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, wu04, wu05, wu06, wu07);
+                        u01 += xs * (usa0 * (float)d0 + usb0 * (float)d1 - um0 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, wu10, wu11, wu12, wu13);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, wu14, wu15, wu16, wu17);
+                        u11 += xs * (usa1 * (float)d0 + usb1 * (float)d1 - um1 * xsum);
+                    }
+                }
+            } else {
+                int row0 = rg * 4;
+                int row1 = row0 + 1;
+                int row2 = row0 + 2;
+                int row3 = row0 + 3;
+                ACE_LOOP_UNROLL_N(1)
+                for (int sb = 0; sb < 4; ++sb) {
+                    int sidx0 = sb * 64 + row0;
+                    int sidx1 = sb * 64 + row1;
+                    int sidx2 = sb * 64 + row2;
+                    int sidx3 = sb * 64 + row3;
+                    float sa0 = WA[sidx0];
+                    float sb0 = WB[sidx0];
+                    float sm0 = WM[sidx0];
+                    float sa1 = WA[sidx1];
+                    float sb1 = WB[sidx1];
+                    float sm1 = WM[sidx1];
+                    float sa2 = WA[sidx2];
+                    float sb2 = WB[sidx2];
+                    float sm2 = WM[sidx2];
+                    float sa3 = WA[sidx3];
+                    float sb3 = WB[sidx3];
+                    float sm3 = WM[sidx3];
+                    unsigned int w00;
+                    unsigned int w01;
+                    unsigned int w02;
+                    unsigned int w03;
+                    unsigned int w04;
+                    unsigned int w05;
+                    unsigned int w06;
+                    unsigned int w07;
+                    unsigned int w10;
+                    unsigned int w11;
+                    unsigned int w12;
+                    unsigned int w13;
+                    unsigned int w14;
+                    unsigned int w15;
+                    unsigned int w16;
+                    unsigned int w17;
+                    unsigned int w20;
+                    unsigned int w21;
+                    unsigned int w22;
+                    unsigned int w23;
+                    unsigned int w24;
+                    unsigned int w25;
+                    unsigned int w26;
+                    unsigned int w27;
+                    unsigned int w30;
+                    unsigned int w31;
+                    unsigned int w32;
+                    unsigned int w33;
+                    unsigned int w34;
+                    unsigned int w35;
+                    unsigned int w36;
+                    unsigned int w37;
+                    k_vload4u_a(Wsh, sb * 128 + row0, w00, w01, w02, w03);
+                    k_vload4u_a(Wsh, sb * 128 + 64 + row0, w04, w05, w06, w07);
+                    k_vload4u_a(Wsh, sb * 128 + row1, w10, w11, w12, w13);
+                    k_vload4u_a(Wsh, sb * 128 + 64 + row1, w14, w15, w16, w17);
+                    k_vload4u_a(Wsh, sb * 128 + row2, w20, w21, w22, w23);
+                    k_vload4u_a(Wsh, sb * 128 + 64 + row2, w24, w25, w26, w27);
+                    k_vload4u_a(Wsh, sb * 128 + row3, w30, w31, w32, w33);
+                    k_vload4u_a(Wsh, sb * 128 + 64 + row3, w34, w35, w36, w37);
+                    if (tg < cnt) {
+                        int xi = sb * 64 + tg;
+                        unsigned int x0;
+                        unsigned int x1;
+                        unsigned int x2;
+                        unsigned int x3;
+                        unsigned int x4;
+                        unsigned int x5;
+                        unsigned int x6;
+                        unsigned int x7;
+                        k_vload4u_a(Xsh, xi, x0, x1, x2, x3);
+                        k_vload4u_a(Xsh, xi + 32, x4, x5, x6, x7);
+                        float xs = Xsc[sb * 32 + tg];
+                        float xsum = Xsumc[sb * 32 + tg];
+                        int d0 = k_vdot4_i8(x0, x1, x2, x3, w00, w01, w02, w03);
+                        int d1 = k_vdot4_i8(x4, x5, x6, x7, w04, w05, w06, w07);
+                        g00 += xs * (sa0 * (float)d0 + sb0 * (float)d1 - sm0 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, w10, w11, w12, w13);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, w14, w15, w16, w17);
+                        g10 += xs * (sa1 * (float)d0 + sb1 * (float)d1 - sm1 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, w20, w21, w22, w23);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, w24, w25, w26, w27);
+                        g01 += xs * (sa2 * (float)d0 + sb2 * (float)d1 - sm2 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, w30, w31, w32, w33);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, w34, w35, w36, w37);
+                        g11 += xs * (sa3 * (float)d0 + sb3 * (float)d1 - sm3 * xsum);
+                    }
+                    if (tg + 16 < cnt) {
+                        int xi = sb * 64 + tg + 16;
+                        unsigned int x0;
+                        unsigned int x1;
+                        unsigned int x2;
+                        unsigned int x3;
+                        unsigned int x4;
+                        unsigned int x5;
+                        unsigned int x6;
+                        unsigned int x7;
+                        k_vload4u_a(Xsh, xi, x0, x1, x2, x3);
+                        k_vload4u_a(Xsh, xi + 32, x4, x5, x6, x7);
+                        float xs = Xsc[sb * 32 + tg + 16];
+                        float xsum = Xsumc[sb * 32 + tg + 16];
+                        int d0 = k_vdot4_i8(x0, x1, x2, x3, w00, w01, w02, w03);
+                        int d1 = k_vdot4_i8(x4, x5, x6, x7, w04, w05, w06, w07);
+                        d20 += xs * (sa0 * (float)d0 + sb0 * (float)d1 - sm0 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, w10, w11, w12, w13);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, w14, w15, w16, w17);
+                        d30 += xs * (sa1 * (float)d0 + sb1 * (float)d1 - sm1 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, w20, w21, w22, w23);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, w24, w25, w26, w27);
+                        d21 += xs * (sa2 * (float)d0 + sb2 * (float)d1 - sm2 * xsum);
+                        d0 = k_vdot4_i8(x0, x1, x2, x3, w30, w31, w32, w33);
+                        d1 = k_vdot4_i8(x4, x5, x6, x7, w34, w35, w36, w37);
+                        d31 += xs * (sa3 * (float)d0 + sb3 * (float)d1 - sm3 * xsum);
+                    }
+                }
+            }
+            BARRIER();
+        }
+        if (has_pair != 0) {
+            int row0 = rg * 2;
+            int row1 = row0 + 1;
+            int nrow0 = n0 + row0;
+            int nrow1 = n0 + row1;
+            if (tg < cnt) {
+                int p = group_buf[260 + base + tg];
+                if (nrow0 < N) {
+                    Out[p * stride + nrow0] = k_from_float(g00);
+                    Out[p * stride + N + nrow0] = k_from_float(u00);
+                }
+                if (nrow1 < N) {
+                    Out[p * stride + nrow1] = k_from_float(g10);
+                    Out[p * stride + N + nrow1] = k_from_float(u10);
+                }
+            }
+            if (tg + 16 < cnt) {
+                int p = group_buf[260 + base + tg + 16];
+                if (nrow0 < N) {
+                    Out[p * stride + nrow0] = k_from_float(g01);
+                    Out[p * stride + N + nrow0] = k_from_float(u01);
+                }
+                if (nrow1 < N) {
+                    Out[p * stride + nrow1] = k_from_float(g11);
+                    Out[p * stride + N + nrow1] = k_from_float(u11);
+                }
+            }
+        } else {
+            int row0 = rg * 4;
+            int row1 = row0 + 1;
+            int row2 = row0 + 2;
+            int row3 = row0 + 3;
+            int nrow0 = n0 + row0;
+            int nrow1 = n0 + row1;
+            int nrow2 = n0 + row2;
+            int nrow3 = n0 + row3;
+            if (tg < cnt) {
+                int p = group_buf[260 + base + tg];
+                if (nrow0 < N) Out[p * stride + nrow0] = k_from_float(g00);
+                if (nrow1 < N) Out[p * stride + nrow1] = k_from_float(g10);
+                if (nrow2 < N) Out[p * stride + nrow2] = k_from_float(g01);
+                if (nrow3 < N) Out[p * stride + nrow3] = k_from_float(g11);
+            }
+            if (tg + 16 < cnt) {
+                int p = group_buf[260 + base + tg + 16];
+                if (nrow0 < N) Out[p * stride + nrow0] = k_from_float(d20);
+                if (nrow1 < N) Out[p * stride + nrow1] = k_from_float(d30);
+                if (nrow2 < N) Out[p * stride + nrow2] = k_from_float(d21);
+                if (nrow3 < N) Out[p * stride + nrow3] = k_from_float(d31);
+            }
+        }
+    }
+}
+)
+
+#ifndef AGSERVE_KERNELS_ONLY
 
 namespace {
 
@@ -76,6 +3023,10 @@ public:
         int e_shift = static_cast<int>(a->expert_shift);
         int slot_count = static_cast<int>(a->expert_count);
         if (a->kind == 0) {
+            if (e > 512 || topk > 64) {
+                return Status::Error(StatusCode::kInvalidArgument,
+                                     "mixture_of_experts: router expects E <= 512, top_k <= 64");
+            }
             // perm (expert id -> physical slot remap) is optional. The Vulkan
             // backend rejects null buffer handles and turns buffer params into
             // always-live SSBOs, so alias perm to idx (same element type) when
@@ -89,14 +3040,129 @@ public:
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0,
                            sizeof(int)};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_router(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m), 64, args, sizes, 10);
+                                    static_cast<size_t>(m) * 256, 256, args, sizes, 10);
         } else if (a->kind == 1) {
+            // Build the expert-grouped token list and run the grouped prefill
+            // path for M > 1 when the full expert set is resident on this
+            // device (single-device or an expert-range slice).
+            auto launch_group = [&]() -> ace_error_t {
+                void* gargs[] = {&m, &topk, &e_begin, &e_end, AceBuffer(a->idx),
+                                 AceBuffer(a->moe_scratch)};
+                int gsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0};
+                int ne_loc = e_end - e_begin;
+                ace_error_t ge = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_group(),
+                                                   ACE_DTYPE_FLOAT32,
+                                                   static_cast<size_t>(ne_loc) * 256, 256,
+                                                   gargs, gsizes, 6);
+                if (ge != ACE_OK) return ge;
+                return LaunchKernelAsync(dev, stream, _ace_get_ags_moe_group_scat(),
+                                         ACE_DTYPE_FLOAT32,
+                                         static_cast<size_t>(ne_loc) * 256, 256,
+                                         gargs, gsizes, 6);
+            };
+            bool can_group = (m > 1 && e <= 256 && e_begin >= 0 && e_end > e_begin &&
+                              m * topk < 130000 &&
+                              slot_count == 0 && a->moe_scratch != nullptr &&
+                              (fmt_gu == 2 || fmt_gu == 3 || fmt_gu == 4 || fmt_gu == 6) &&
+                              (d % 256) == 0 && (inter % 32) == 0);
+            if (can_group) {
+                bool dp4a = (m >= 16) && (a->xq && a->xs && a->xsum) && (d <= 8192) &&
+                            (fmt_gu == 2 || fmt_gu == 3 || fmt_gu == 4 || fmt_gu == 6);
+                auto qtime0 = std::chrono::steady_clock::now();
+                if (dp4a) {
+                    void* qargs[] = {&m, &d, AceBuffer(a->x), AceBuffer(a->xq),
+                                     AceBuffer(a->xs), AceBuffer(a->xsum)};
+                    int qsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_quant_i8(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(m) * (d >> 5), 256,
+                                            qargs, qsizes, 6);
+                    if (err != ACE_OK) return CheckAce(err, "moe quant act");
+                }
+                if (std::getenv("Q4_MOE_TIMING")) {
+                    double qms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - qtime0).count();
+                    std::fprintf(stderr, "[moegu] quant %.3fms\n", qms);
+                }
+                auto qtime1 = std::chrono::steady_clock::now();
+                err = launch_group();
+                if (err != ACE_OK) return CheckAce(err, "moe group");
+                if (std::getenv("Q4_MOE_TIMING")) {
+                    double qms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - qtime1).count();
+                    std::fprintf(stderr, "[moegu] group %.3fms\n", qms);
+                }
+                int ne = e_end - e_begin;
+                if (dp4a) {
+                    int has_pair = 1;
+                    void* dargs[] = {&m, &d, &inter, &topk, &fmt_gu, &has_pair,
+                                     AceBuffer(a->xq), AceBuffer(a->xs), AceBuffer(a->xsum),
+                                     AceBuffer(a->w_gate_exps), AceBuffer(a->w_up_exps),
+                                     AceBuffer(a->gu), &e_begin, &e_end, &e_shift,
+                                     AceBuffer(a->moe_scratch)};
+                    int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0,
+                                    sizeof(int), sizeof(int), sizeof(int), 0};
+                    auto qtime2 = std::chrono::steady_clock::now();
+                    // Above the crossover batch size the shared-memory tiled
+                    // kernel (one expert x 32-row tile, 32-token tiles, weights
+                    // decoded once per token tile) beats the 8-token dp4a
+                    // kernel; below it the 8-token kernel avoids masked token
+                    // lanes when few tokens route to each expert.
+                    if (fmt_gu == 2 && (inter % 64) == 0 && m >= 32) {
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_moe_gu_q4k_pk(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * (inter >> 6) * 256,
+                                                256, dargs, dsizes, 16);
+                    } else if (m >= 384) {
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_moe_expert_dp4a_tiled(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * ((inter + 31) / 32) * 256,
+                                                256, dargs, dsizes, 16);
+                    } else {
+                        err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_dp4a(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * ((inter + 31) / 32) * 256,
+                                                256, dargs, dsizes, 16);
+                    }
+                    if (std::getenv("Q4_MOE_TIMING")) {
+                        double qms = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - qtime2).count();
+                        std::fprintf(stderr, "[moegu] expert %.3fms\n", qms);
+                    }
+                    return CheckAce(err, "moe expert gu dp4a");
+                }
+                int Rg = 32;
+                int lanes = 8;
+                int grouped = 1;
+                void* margs[] = {&m, &d, &inter, &topk, &fmt_gu, AceBuffer(a->x),
+                                 AceBuffer(a->idx), AceBuffer(a->w_gate_exps),
+                                 AceBuffer(a->w_up_exps), AceBuffer(a->gu),
+                                 &e_begin, &e_end, &e_shift, AceBuffer(a->idx),
+                                 &slot_count, &Rg, &lanes, &grouped,
+                                 AceBuffer(a->moe_scratch)};
+                int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
+                                sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu_merged(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(ne) * (inter / 32) * 256, 256,
+                                        margs, msizes, 19);
+                return CheckAce(err, "moe expert gu grouped");
+            }
             // Split-K on GPU devices only for large batches (long prefill);
             // decode (small m) is memory-bound and stays single-pass.
             int split = 1;
             if (a->moe_scratch && a->moe_split_threshold > 0 && !IsCpuDevice(dev)) {
                 split = MoeSplitFor(static_cast<int64_t>(m) * topk * inter,
                                     a->moe_split_threshold, kMoeSplitMaxGu);
+                // Keep the fixed-size split scratch in bounds (gu writes
+                // m*topk*2*inter*split partials).
+                int64_t total_out = static_cast<int64_t>(m) * topk * 2 * inter;
+                while (split > 1 && total_out * split > agserve::core::kMoeScratchFloats) split >>= 1;
+                if (split < 2) split = 1;
             }
             // expert_slots / moe_scratch may be null (no slot list; split==1
             // disables the scratch path). Vulkan rejects null buffer handles,
@@ -121,19 +3187,21 @@ public:
             if (m == 1 && split == 1 && (d % 32) == 0 &&
                 (fmt_gu == 2 || fmt_gu == 3 || fmt_gu == 4 || fmt_gu == 6)) {
                 int lanes = 256 / R;
+                int grouped = 0;
                 void* margs[] = {&m, &d, &inter, &topk, &fmt_gu, AceBuffer(a->x),
                                  AceBuffer(a->idx), AceBuffer(a->w_gate_exps),
                                  AceBuffer(a->w_up_exps), AceBuffer(a->gu),
                                  &e_begin, &e_end, &e_shift,
                                  a->expert_slots ? AceBuffer(a->expert_slots) : AceBuffer(a->idx),
-                                 &slot_count, &R, &lanes};
+                                 &slot_count, &R, &lanes, &grouped,
+                                 a->moe_scratch ? AceBuffer(a->moe_scratch) : AceBuffer(a->idx)};
                 int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                 0, 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
-                                sizeof(int), sizeof(int), sizeof(int)};
+                                sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0};
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu_merged(),
                                         ACE_DTYPE_FLOAT32,
                                         static_cast<size_t>(m) * topk * (inter / R) * 256, 256,
-                                        margs, msizes, 17);
+                                        margs, msizes, 19);
             } else {
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_gu(), ACE_DTYPE_FLOAT32,
                                         static_cast<size_t>(m) * topk * inter * split, 128,
@@ -156,12 +3224,99 @@ public:
             // ags_moe_expert_down has 16 parameters: M, D, inter, top_k, fmt,
             // act, idx, w_down, ye, e_begin, e_end, e_shift, slot_list,
             // slot_count, split, scratch. Split-K mirrors the gu path.
+            auto launch_group = [&]() -> ace_error_t {
+                void* gargs[] = {&m, &topk, &e_begin, &e_end, AceBuffer(a->idx),
+                                 AceBuffer(a->moe_scratch)};
+                int gsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0, 0};
+                int ne_loc = e_end - e_begin;
+                ace_error_t ge = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_group(),
+                                                   ACE_DTYPE_FLOAT32,
+                                                   static_cast<size_t>(ne_loc) * 256, 256,
+                                                   gargs, gsizes, 6);
+                if (ge != ACE_OK) return ge;
+                return LaunchKernelAsync(dev, stream, _ace_get_ags_moe_group_scat(),
+                                         ACE_DTYPE_FLOAT32,
+                                         static_cast<size_t>(ne_loc) * 256, 256,
+                                         gargs, gsizes, 6);
+            };
+            bool can_group = (m > 1 && e <= 256 && e_begin >= 0 && e_end > e_begin &&
+                              m * topk < 130000 &&
+                              slot_count == 0 && a->moe_scratch != nullptr &&
+                              (fmt_down == 3 || fmt_down == 4) &&
+                              (inter % 256) == 0 && (d % 32) == 0);
+            if (can_group) {
+                bool dp4a = (m >= 16) && (a->xq && a->xs && a->xsum) &&
+                            (fmt_down == 3 || fmt_down == 4) && (inter <= 8192);
+                int pairs = m * topk;
+                if (dp4a) {
+                    void* qargs[] = {&pairs, &inter, AceBuffer(a->act), AceBuffer(a->xq),
+                                     AceBuffer(a->xs), AceBuffer(a->xsum)};
+                    int qsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_quant_i8(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(pairs) * (inter >> 5), 256,
+                                            qargs, qsizes, 6);
+                    if (err != ACE_OK) return CheckAce(err, "moe quant act down");
+                }
+                err = launch_group();
+                if (err != ACE_OK) return CheckAce(err, "moe group");
+                int ne = e_end - e_begin;
+                if (dp4a) {
+                    int has_pair = 0;
+                    void* dargs[] = {&m, &inter, &d, &topk, &fmt_down, &has_pair,
+                                     AceBuffer(a->xq), AceBuffer(a->xs), AceBuffer(a->xsum),
+                                     AceBuffer(a->w_down_exps), AceBuffer(a->w_down_exps),
+                                     AceBuffer(a->ye), &e_begin, &e_end, &e_shift,
+                                     AceBuffer(a->moe_scratch)};
+                    int dsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0,
+                                    sizeof(int), sizeof(int), sizeof(int), 0};
+                    if (fmt_down == 3 && (d % 128) == 0 && m >= 32) {
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_moe_dn_q5k_pk(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * (d >> 7) * 256,
+                                                256, dargs, dsizes, 16);
+                    } else if (m >= 384) {
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_moe_expert_dp4a_tiled(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * ((d + 63) / 64) * 256,
+                                                256, dargs, dsizes, 16);
+                    } else {
+                        err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_dp4a(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(ne) * ((d + 31) / 32) * 256,
+                                                256, dargs, dsizes, 16);
+                    }
+                    return CheckAce(err, "moe expert down dp4a");
+                }
+                int Rg = 32;
+                int lanes = 8;
+                int grouped = 1;
+                void* margs[] = {&m, &d, &inter, &topk, &fmt_down, AceBuffer(a->act),
+                                 AceBuffer(a->idx), AceBuffer(a->w_down_exps), AceBuffer(a->ye),
+                                 &e_begin, &e_end, &e_shift, AceBuffer(a->idx),
+                                 &slot_count, &Rg, &lanes, &grouped,
+                                 AceBuffer(a->moe_scratch)};
+                int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
+                                sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down_merged(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(ne) * (d / 32) * 256, 256,
+                                        margs, msizes, 18);
+                return CheckAce(err, "moe expert down grouped");
+            }
             // Split-K on GPU devices only for large batches (long prefill);
             // decode (small m) is memory-bound and stays single-pass.
             int split = 1;
             if (a->moe_scratch && a->moe_split_threshold > 0 && !IsCpuDevice(dev)) {
                 split = MoeSplitFor(static_cast<int64_t>(m) * topk * d,
                                     a->moe_split_threshold, kMoeSplitMaxDown);
+                int64_t total_out = static_cast<int64_t>(m) * topk * d;
+                while (split > 1 && total_out * split > agserve::core::kMoeScratchFloats) split >>= 1;
+                if (split < 2) split = 1;
             }
             // Same null-handle aliasing as the gu path above.
             void* args[] = {&m, &d, &inter, &topk, &fmt_down, AceBuffer(a->act),
@@ -177,18 +3332,20 @@ public:
             if (m == 1 && split == 1 && (d % Rd) == 0 &&
                 (fmt_down == 3 || fmt_down == 4)) {
                 int lanes = 256 / Rd;
+                int grouped = 0;
                 void* margs[] = {&m, &d, &inter, &topk, &fmt_down, AceBuffer(a->act),
                                  AceBuffer(a->idx), AceBuffer(a->w_down_exps), AceBuffer(a->ye),
                                  &e_begin, &e_end, &e_shift,
                                  a->expert_slots ? AceBuffer(a->expert_slots) : AceBuffer(a->idx),
-                                 &slot_count, &Rd, &lanes};
+                                 &slot_count, &Rd, &lanes, &grouped,
+                                 a->moe_scratch ? AceBuffer(a->moe_scratch) : AceBuffer(a->idx)};
                 int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
-                                sizeof(int), sizeof(int), sizeof(int)};
+                                sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0};
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down_merged(),
                                         ACE_DTYPE_FLOAT32,
                                         static_cast<size_t>(m) * topk * (d / Rd) * 256, 256,
-                                        margs, msizes, 16);
+                                        margs, msizes, 18);
             } else {
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down(), ACE_DTYPE_FLOAT32,
                                         static_cast<size_t>(m) * topk * d * split, 128,
@@ -223,3 +3380,5 @@ public:
 }  // namespace
 
 AGSERVE_REGISTER_MODULE(MixtureOfExpertsModule)
+
+#endif  // AGSERVE_KERNELS_ONLY

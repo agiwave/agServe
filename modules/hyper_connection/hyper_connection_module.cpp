@@ -22,19 +22,23 @@ ACE_KERNEL(ags_hc_repeat,
 
 ACE_KERNEL(ags_hc_norm,
     void ags_hc_norm(int M, int D, int hc, float eps, ACE_T* h, ACE_T* w, ACE_T* hn) {
-        int gid = GID;
-        if (gid >= M * hc) return;
-        int c = gid % hc;
-        int m = gid / hc;
-        int base = (m * hc + c) * D;
+        // One block per (token, stream) row. The previous one-thread-per-row
+        // mapping left only m*hc=4 active threads at decode and serialised
+        // two 8192-element passes on a single lane (~0.7 ms per call).
+        ACE_SHARED(float, work, 256);
+        int bid = GID / BSIZE;
+        if (bid >= M * hc) return;
+        int c = bid % hc;
+        int base = bid * D;
         int wb = c * D;
         float ss = 0.0f;
-        for (int d = 0; d < D; ++d) {
+        for (int d = LID; d < D; d += BSIZE) {
             float v = k_to_float(h[base + d]);
             ss += v * v;
         }
-        float scale = krsqrt(ss / (float)D + eps);
-        for (int d = 0; d < D; ++d) {
+        k_reduce_sum(ss, work);
+        float scale = krsqrt(work[0] / (float)D + eps);
+        for (int d = LID; d < D; d += BSIZE) {
             hn[base + d] = k_from_float(k_to_float(h[base + d]) * scale *
                                        k_to_float(w[wb + d]));
         }
@@ -62,6 +66,29 @@ ACE_KERNEL(ags_hc_mix,
             s += (1.0f / (1.0f + kexp(-k_to_float(u[at])))) * k_to_float(hn[at]);
         }
         x[gid] = k_from_float(s / (float)hc);
+    }
+)
+
+ACE_KERNEL(ags_hc_inject_fast,
+    void ags_hc_inject_fast(int M, int D, int hc, ACE_T* h, ACE_T* y, ACE_T* raw) {
+        ACE_SHARED(float, wsh, 16);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int m = (int)((bid * BSIZE) / D);
+        if (m >= M) return;
+        if (lid < hc) {
+            float v = k_to_float(raw[m * hc + lid]) / (float)hc;
+            wsh[lid] = 2.0f / (1.0f + kexp(-v));
+        }
+        BARRIER();
+        int gid = GID;
+        if (gid >= M * D) return;
+        int d = gid - m * D;
+        float yv = k_to_float(y[gid]);
+        for (int c = 0; c < hc; ++c) {
+            int at = (m * hc + c) * D + d;
+            h[at] = k_from_float(k_to_float(h[at]) + yv * wsh[c]);
+        }
     }
 )
 
@@ -134,7 +161,7 @@ public:
             void* args[] = {&m, &d, &hc, &eps, AceBuffer(a->a), AceBuffer(a->b), AceBuffer(a->out)};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(float), 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_hc_norm(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(total), 128, args, sizes, 7);
+                                    static_cast<size_t>(total) * 256, 256, args, sizes, 7);
         } else if (a->kind == 2) {  // down_act
             if (!a->out) {
                 return Status::Error(StatusCode::kInvalidArgument, "hyper_connection: down_act null");
@@ -160,8 +187,13 @@ public:
             int total = m * d;
             void* args[] = {&m, &d, &hc, AceBuffer(a->a), AceBuffer(a->b), AceBuffer(a->c)};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-            err = LaunchKernelAsync(dev, stream, _ace_get_ags_hc_inject(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(total), 256, args, sizes, 6);
+            if ((d % 256) == 0 && hc <= 16) {
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_hc_inject_fast(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(total), 256, args, sizes, 6);
+            } else {
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_hc_inject(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(total), 256, args, sizes, 6);
+            }
         } else {
             return Status::Error(StatusCode::kInvalidArgument, "hyper_connection: unknown kind");
         }

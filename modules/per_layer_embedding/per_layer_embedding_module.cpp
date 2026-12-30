@@ -9,19 +9,22 @@
 
 ACE_KERNEL(ags_ple_norm,
     void ags_ple_norm(int M, int hc, int D, float eps, ACE_T* x, ACE_T* gamma, ACE_T* y) {
-        int gid = GID;
-        if (gid >= M * hc) return;
-        int c = gid % hc;
-        int m = gid / hc;
-        int base = gid * D;
+        // One block per (token, stream) row so decode (m=1) uses 256 threads
+        // per row instead of a single serial lane over D elements.
+        ACE_SHARED(float, work, 256);
+        int bid = GID / BSIZE;
+        if (bid >= M * hc) return;
+        int c = bid % hc;
+        int base = bid * D;
         int gbase = c * D;
         float ss = 0.0f;
-        for (int d = 0; d < D; ++d) {
+        for (int d = LID; d < D; d += BSIZE) {
             float v = k_to_float(x[base + d]);
             ss += v * v;
         }
-        float scale = krsqrt(ss / (float)D + eps);
-        for (int d = 0; d < D; ++d) {
+        k_reduce_sum(ss, work);
+        float scale = krsqrt(work[0] / (float)D + eps);
+        for (int d = LID; d < D; d += BSIZE) {
             y[base + d] = k_from_float(k_to_float(x[base + d]) * scale * k_to_float(gamma[gbase + d]));
         }
     }
@@ -30,23 +33,26 @@ ACE_KERNEL(ags_ple_norm,
 ACE_KERNEL(ags_ple_gate,
     void ags_ple_gate(int M, int hc, int D, ACE_T* ple_kn, ACE_T* ple_qn,
                       ACE_T* ple_val, ACE_T* gv) {
-        int gid = GID;
-        if (gid >= M * hc) return;
-        int c = gid % hc;
-        int m = gid / hc;
-        int base = gid * D;
+        // One block per (token, stream) row: block reduction for the dot
+        // product, then all lanes write the gated value vector.
+        ACE_SHARED(float, work, 256);
+        int bid = GID / BSIZE;
+        if (bid >= M * hc) return;
+        int m = bid / hc;
+        int base = bid * D;
         float acc = 0.0f;
-        for (int d = 0; d < D; ++d) {
+        for (int d = LID; d < D; d += BSIZE) {
             acc += k_to_float(ple_kn[base + d]) * k_to_float(ple_qn[base + d]);
         }
-        float s = acc / ksqrt((float)D);
+        k_reduce_sum(acc, work);
+        float s = work[0] / ksqrt((float)D);
         float mag = ksqrt(kmax(kabs(s), 1.0e-6f));
         float sign;
         if (s > 0.0f) sign = 1.0f;
         else if (s < 0.0f) sign = -1.0f;
         else sign = 0.0f;
         float sg = 1.0f / (1.0f + kexp(-sign * mag));
-        for (int d = 0; d < D; ++d) {
+        for (int d = LID; d < D; d += BSIZE) {
             gv[base + d] = k_from_float(sg * k_to_float(ple_val[m * D + d]));
         }
     }
@@ -152,26 +158,26 @@ public:
                           AceBuffer(a->norm_key), AceBuffer(a->gv)};
             int s1[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(float), 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_ple_norm(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(total), 128, a1, s1, 7);
+                                    static_cast<size_t>(total) * 256, 256, a1, s1, 7);
             if (err != ACE_OK) return CheckAce(err, "ple_norm_key");
             // ple_qn = RMSNorm_D(h, norm_query) -> reuse gvn as temp
             void* a2[] = {&m, &hc, &d, &eps, AceBuffer(a->h),
                           AceBuffer(a->norm_query), AceBuffer(a->gvn)};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_ple_norm(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(total), 128, a2, s1, 7);
+                                    static_cast<size_t>(total) * 256, 256, a2, s1, 7);
             if (err != ACE_OK) return CheckAce(err, "ple_norm_query");
             // gv = gate * ple_val
             void* a3[] = {&m, &hc, &d, AceBuffer(a->gv), AceBuffer(a->gvn),
                           AceBuffer(a->ple_val), AceBuffer(a->gv)};
             int s3[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_ple_gate(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(total), 64, a3, s3, 7);
+                                    static_cast<size_t>(total) * 256, 256, a3, s3, 7);
             if (err != ACE_OK) return CheckAce(err, "ple_gate");
             // gvn = RMSNorm_D(gv, norm_conv)
             void* a4[] = {&m, &hc, &d, &eps, AceBuffer(a->gv),
                           AceBuffer(a->norm_conv), AceBuffer(a->gvn)};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_ple_norm(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(total), 128, a4, s1, 7);
+                                    static_cast<size_t>(total) * 256, 256, a4, s1, 7);
         } else if (a->kind == 1) {  // conv_add
             int tap = 4;
             int dil = 3;

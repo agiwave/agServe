@@ -65,6 +65,14 @@ struct GemmArgs {
     BufferHandle weight2 = nullptr; // `format` [n2, k]
     BufferHandle y2 = nullptr;      // F32 [m, n2]
     int64_t n2 = 0;                 // 0 disables the fused pair path
+    // Optional activation-quantization scratch for int8 dp4a prefill paths.
+    // xq: I8 [m, k] per-32-element symmetric activation codes;
+    // xs: F32 [m, k/32] per-block scales;
+    // xsum: F32 [m, k/32] per-block code sums (for formats with a min term).
+    // When null (or too small), the module falls back to the FP32 kernels.
+    BufferHandle xq = nullptr;
+    BufferHandle xs = nullptr;
+    BufferHandle xsum = nullptr;
 };
 
 // RMSNorm over the last dimension: y[r, j] = x[r, j] * weight[j] / rms(x[r]).
@@ -377,6 +385,12 @@ struct MixtureOfExpertsArgs {
     // reduce kernel folds them into gu/ye. null/0 disables the path.
     BufferHandle moe_scratch = nullptr;
     int32_t moe_split_threshold = 0; // split when items >= this (0 = off)
+    // Optional activation-quantization scratch for the int8 dp4a grouped
+    // prefill path (same layout as GemmArgs::xq/xs/xsum). Used sequentially:
+    // kind 1 quantizes x [M,D], kind 3 quantizes act [M*top_k, inter].
+    BufferHandle xq = nullptr;
+    BufferHandle xs = nullptr;
+    BufferHandle xsum = nullptr;
 };
 
 // Split-K tuning constants shared by the Qwen4 executor (buffer sizing) and
