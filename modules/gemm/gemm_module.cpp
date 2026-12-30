@@ -1842,34 +1842,91 @@ void ags_linear_q8_0_dp4a_tiled4(int M, int N, int K, unsigned int* Xq, float* X
             unsigned int w5 = 0;
             unsigned int w6 = 0;
             unsigned int w7 = 0;
+            float wsc = 0.0f;
             if (grow < N) {
-                int off = (grow * nb + gblk) * 34;
-                Wsc[stage_sb * 32 + stage_r] =
-                    k_f16_to_f32((unsigned short)(int(Wq[off]) | (int(Wq[off + 1]) << 8)));
-                int o = off + 2;
-                w0 = (unsigned int)(int(Wq[o]) | (int(Wq[o + 1]) << 8) |
-                                    (int(Wq[o + 2]) << 16) | (int(Wq[o + 3]) << 24));
-                w1 = (unsigned int)(int(Wq[o + 4]) | (int(Wq[o + 5]) << 8) |
-                                    (int(Wq[o + 6]) << 16) | (int(Wq[o + 7]) << 24));
-                w2 = (unsigned int)(int(Wq[o + 8]) | (int(Wq[o + 9]) << 8) |
-                                    (int(Wq[o + 10]) << 16) | (int(Wq[o + 11]) << 24));
-                w3 = (unsigned int)(int(Wq[o + 12]) | (int(Wq[o + 13]) << 8) |
-                                    (int(Wq[o + 14]) << 16) | (int(Wq[o + 15]) << 24));
-                w4 = (unsigned int)(int(Wq[o + 16]) | (int(Wq[o + 17]) << 8) |
-                                    (int(Wq[o + 18]) << 16) | (int(Wq[o + 19]) << 24));
-                w5 = (unsigned int)(int(Wq[o + 20]) | (int(Wq[o + 21]) << 8) |
-                                    (int(Wq[o + 22]) << 16) | (int(Wq[o + 23]) << 24));
-                w6 = (unsigned int)(int(Wq[o + 24]) | (int(Wq[o + 25]) << 8) |
-                                    (int(Wq[o + 26]) << 16) | (int(Wq[o + 27]) << 24));
-                w7 = (unsigned int)(int(Wq[o + 28]) | (int(Wq[o + 29]) << 8) |
-                                    (int(Wq[o + 30]) << 16) | (int(Wq[o + 31]) << 24));
-            } else {
-                Wsc[stage_sb * 32 + stage_r] = 0.0f;
+                int bo = (grow * nb + gblk) * 34;
+                int al = bo & ~15;
+                int total_bytes = N * nb * 34;
+                if (al + 48 <= total_bytes) {
+                    int sh = bo - al;
+                    int hb = sh & 3;
+                    int q = sh >> 2;
+                    unsigned int u0; unsigned int u1; unsigned int u2; unsigned int u3;
+                    unsigned int u4; unsigned int u5; unsigned int u6; unsigned int u7;
+                    unsigned int u8; unsigned int u9; unsigned int u10; unsigned int u11;
+                    k_vload4u_a(Wq, al >> 4, u0, u1, u2, u3);
+                    k_vload4u_a(Wq, (al >> 4) + 1, u4, u5, u6, u7);
+                    k_vload4u_a(Wq, (al >> 4) + 2, u8, u9, u10, u11);
+                    unsigned int t0; unsigned int t1; unsigned int t2; unsigned int t3;
+                    unsigned int t4; unsigned int t5; unsigned int t6; unsigned int t7;
+                    unsigned int t8; unsigned int t9; unsigned int t10;
+                    if (q == 0) { t0=u0; t1=u1; t2=u2; t3=u3; t4=u4; t5=u5; t6=u6; t7=u7; t8=u8; t9=u9; t10=u10; }
+                    else if (q == 1) { t0=u1; t1=u2; t2=u3; t3=u4; t4=u5; t5=u6; t6=u7; t7=u8; t8=u9; t9=u10; t10=u11; }
+                    else if (q == 2) { t0=u2; t1=u3; t2=u4; t3=u5; t4=u6; t5=u7; t6=u8; t7=u9; t8=u10; t9=u11; t10=u11; }
+                    else { t0=u3; t1=u4; t2=u5; t3=u6; t4=u7; t5=u8; t6=u9; t7=u10; t8=u11; t9=u11; t10=u11; }
+                    unsigned int h0 = (t0 & 65535u);
+                    if (hb != 0) h0 = (t0 >> 16);
+                    unsigned int h1 = (t0 >> 16);
+                    if (hb != 0) h1 = (t1 & 65535u);
+                    unsigned int h2 = (t1 & 65535u);
+                    if (hb != 0) h2 = (t1 >> 16);
+                    unsigned int h3 = (t1 >> 16);
+                    if (hb != 0) h3 = (t2 & 65535u);
+                    unsigned int h4 = (t2 & 65535u);
+                    if (hb != 0) h4 = (t2 >> 16);
+                    unsigned int h5 = (t2 >> 16);
+                    if (hb != 0) h5 = (t3 & 65535u);
+                    unsigned int h6 = (t3 & 65535u);
+                    if (hb != 0) h6 = (t3 >> 16);
+                    unsigned int h7 = (t3 >> 16);
+                    if (hb != 0) h7 = (t4 & 65535u);
+                    unsigned int h8 = (t4 & 65535u);
+                    if (hb != 0) h8 = (t4 >> 16);
+                    unsigned int h9 = (t4 >> 16);
+                    if (hb != 0) h9 = (t5 & 65535u);
+                    unsigned int h10 = (t5 & 65535u);
+                    if (hb != 0) h10 = (t5 >> 16);
+                    unsigned int h11 = (t5 >> 16);
+                    if (hb != 0) h11 = (t6 & 65535u);
+                    unsigned int h12 = (t6 & 65535u);
+                    if (hb != 0) h12 = (t6 >> 16);
+                    unsigned int h13 = (t6 >> 16);
+                    if (hb != 0) h13 = (t7 & 65535u);
+                    unsigned int h14 = (t7 & 65535u);
+                    if (hb != 0) h14 = (t7 >> 16);
+                    unsigned int h15 = (t7 >> 16);
+                    if (hb != 0) h15 = (t8 & 65535u);
+                    unsigned int h16 = (t8 & 65535u);
+                    if (hb != 0) h16 = (t8 >> 16);
+                    wsc = k_f16_to_f32((unsigned short)h0);
+                    w0 = h1 | (h2 << 16);
+                    w1 = h3 | (h4 << 16);
+                    w2 = h5 | (h6 << 16);
+                    w3 = h7 | (h8 << 16);
+                    w4 = h9 | (h10 << 16);
+                    w5 = h11 | (h12 << 16);
+                    w6 = h13 | (h14 << 16);
+                    w7 = h15 | (h16 << 16);
+                } else {
+                    int off = bo;
+                    wsc = k_f16_to_f32((unsigned short)(int(Wq[off]) | (int(Wq[off + 1]) << 8)));
+                    int o = off + 2;
+                    w0 = (unsigned int)(int(Wq[o + 0]) | (int(Wq[o + 1]) << 8) | (int(Wq[o + 2]) << 16) | (int(Wq[o + 3]) << 24));
+                    w1 = (unsigned int)(int(Wq[o + 4]) | (int(Wq[o + 5]) << 8) | (int(Wq[o + 6]) << 16) | (int(Wq[o + 7]) << 24));
+                    w2 = (unsigned int)(int(Wq[o + 8]) | (int(Wq[o + 9]) << 8) | (int(Wq[o + 10]) << 16) | (int(Wq[o + 11]) << 24));
+                    w3 = (unsigned int)(int(Wq[o + 12]) | (int(Wq[o + 13]) << 8) | (int(Wq[o + 14]) << 16) | (int(Wq[o + 15]) << 24));
+                    w4 = (unsigned int)(int(Wq[o + 16]) | (int(Wq[o + 17]) << 8) | (int(Wq[o + 18]) << 16) | (int(Wq[o + 19]) << 24));
+                    w5 = (unsigned int)(int(Wq[o + 20]) | (int(Wq[o + 21]) << 8) | (int(Wq[o + 22]) << 16) | (int(Wq[o + 23]) << 24));
+                    w6 = (unsigned int)(int(Wq[o + 24]) | (int(Wq[o + 25]) << 8) | (int(Wq[o + 26]) << 16) | (int(Wq[o + 27]) << 24));
+                    w7 = (unsigned int)(int(Wq[o + 28]) | (int(Wq[o + 29]) << 8) | (int(Wq[o + 30]) << 16) | (int(Wq[o + 31]) << 24));
+                }
             }
+            Wsc[stage_sb * 32 + stage_r] = wsc;
             int base = (stage_sb * 2) * 32 + stage_r;
             k_vstore4u_a(Wsh, base, w0, w1, w2, w3);
             k_vstore4u_a(Wsh, base + 32, w4, w5, w6, w7);
         }
+
         {
             int grow_t = m0 + stage_r;
             int gblk = kblk + stage_sb;
