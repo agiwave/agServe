@@ -687,8 +687,22 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
                 int sz[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                             0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int),
                             sizeof(int), 0};
-                Launch(_ace_get_ags_moe_expert_down(), (size_t)mc * topk * d * split_dn, 128,
-                       a, sz, 16, "moe_down");
+                int Rd = ags_moe_down_merged_r(fd, d);
+                if (const char* e = std::getenv("Q4_MODDOWNR")) Rd = std::atoi(e);
+                if (!std::getenv("Q4_MODNODOWNMERGED") && M == 1 && (d % Rd) == 0 &&
+                    (fd == 3 || fd == 4)) {
+                    int lanes = 256 / Rd;
+                    void* ad[] = {&mc2, &d, &inter, &topk, &fd, acth_c, idxh_c, wdnh, yeh_c,
+                                  &e_begin, &e_end, &e_shift, slh, &slot_count, &Rd, &lanes};
+                    int szd[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                 0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
+                                 sizeof(int), sizeof(int), sizeof(int)};
+                    Launch(_ace_get_ags_moe_expert_down_merged(),
+                           (size_t)mc * topk * (d / Rd) * 256, 256, ad, szd, 16, "moe_down");
+                } else {
+                    Launch(_ace_get_ags_moe_expert_down(), (size_t)mc * topk * d * split_dn, 128,
+                           a, sz, 16, "moe_down");
+                }
             });
         }
         timed(3, [&]() {

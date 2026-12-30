@@ -173,9 +173,27 @@ public:
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                            0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int),
                            sizeof(int), 0};
-            err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * topk * d * split, 128,
-                                    args, sizes, 16);
+            int Rd = ags_moe_down_merged_r(fmt_down, d);
+            if (m == 1 && split == 1 && (d % Rd) == 0 &&
+                (fmt_down == 3 || fmt_down == 4)) {
+                int lanes = 256 / Rd;
+                void* margs[] = {&m, &d, &inter, &topk, &fmt_down, AceBuffer(a->act),
+                                 AceBuffer(a->idx), AceBuffer(a->w_down_exps), AceBuffer(a->ye),
+                                 &e_begin, &e_end, &e_shift,
+                                 a->expert_slots ? AceBuffer(a->expert_slots) : AceBuffer(a->idx),
+                                 &slot_count, &Rd, &lanes};
+                int msizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
+                                sizeof(int), sizeof(int), sizeof(int)};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down_merged(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(m) * topk * (d / Rd) * 256, 256,
+                                        margs, msizes, 16);
+            } else {
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_expert_down(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(m) * topk * d * split, 128,
+                                        args, sizes, 16);
+            }
             if (err == ACE_OK && split > 1) {
                 int total_out = m * topk * d;
                 void* rargs[] = {&total_out, &split, AceBuffer(a->moe_scratch), AceBuffer(a->ye)};

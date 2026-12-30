@@ -533,7 +533,8 @@ ACE_KERNEL(ags_moe_expert_gu_merged,
                 sq += xv * (float)q;
                 sx += xv;
             }
-            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int doff = (fmt == 4) ? 208 : 0;
+            int hb = (int)Wq[base + doff] | ((int)Wq[base + doff + 1] << 8);
             float d = k_f16_to_f32((unsigned short)hb);
             if (fmt == 3) {
                 int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
@@ -820,6 +821,127 @@ ACE_KERNEL(ags_moe_expert_down,
     }
 )
 
+// Coalesced, K-parallel decode (M=1) variant of ags_moe_expert_down. Same
+// structure as ags_moe_expert_gu_merged: one 256-thread block cooperates on R
+// output rows of the same (t,k), shares one activation LDS load, and
+// `lanes = 256/R` lanes split K=inter on 32-element quantization sub-blocks.
+// Geometry (R, lanes) is chosen purely from the shape by the host.
+ACE_KERNEL(ags_moe_expert_down_merged,
+    float ags_moe_down_dot32(int fmt, unsigned char* Wq, int row, int nb, int K, int k0,
+                             ACE_T* x) {
+        float total = 0.0f;
+        for (int cc = 0; cc < 32; cc += 8) {
+            int kk = k0 + cc;
+            int j = (kk & 255) >> 5;
+            int l0 = kk & 31;
+            int bsize = (fmt == 3) ? 176 : 210;
+            int base = (row * nb + (kk >> 8)) * bsize;
+            float sq = 0.0f;
+            float sx = 0.0f;
+            for (int u = 0; u < 8; ++u) {
+                float xv = k_to_float(x[kk + u]);
+                int q;
+                if (fmt == 3) {
+                    int g = j >> 1;
+                    int nib = j & 1;
+                    int qlbase = base + 48 + 32 * g + l0;
+                    int qhbase = base + 16 + l0;
+                    q = ((((int)Wq[qlbase + u]) >> (nib * 4)) & 15) +
+                        ((((int)Wq[qhbase + u] >> j) & 1) * 16);
+                } else {
+                    int nseg = j >> 2;
+                    int seg = j & 3;
+                    int qlbase = base + nseg * 64 + (seg & 1) * 32 + l0;
+                    int qhbase = base + 128 + nseg * 32 + l0;
+                    int shift = seg * 2;
+                    int hi_nib = seg >> 1;
+                    q = ((((int)Wq[qlbase + u]) >> (hi_nib * 4)) & 15) |
+                        ((((int)Wq[qhbase + u] >> shift) & 3) << 4);
+                }
+                sq += xv * (float)q;
+                sx += xv;
+            }
+            int doff = (fmt == 4) ? 208 : 0;
+            int hb = (int)Wq[base + doff] | ((int)Wq[base + doff + 1] << 8);
+            float d = k_f16_to_f32((unsigned short)hb);
+            if (fmt == 3) {
+                int mb = (int)Wq[base + 2] | ((int)Wq[base + 3] << 8);
+                float dmin = k_f16_to_f32((unsigned short)mb);
+                int sc;
+                int mn;
+                if (j < 4) {
+                    sc = ((int)Wq[base + 4 + j]) & 63;
+                    mn = ((int)Wq[base + 8 + j]) & 63;
+                } else {
+                    sc = (((int)Wq[base + 8 + j]) & 15) | ((((int)Wq[base + j]) >> 6) << 4);
+                    mn = (((int)Wq[base + 8 + j]) >> 4) | ((((int)Wq[base + 4 + j]) >> 6) << 4);
+                }
+                total += d * (float)sc * sq - dmin * (float)mn * sx;
+            } else {
+                int nseg = j >> 2;
+                int seg = j & 3;
+                int si = nseg * 8 + seg * 2 + ((l0 >> 4) & 1);
+                int sc = (((int)Wq[base + 192 + si]) ^ 128) - 128;
+                total += d * (float)sc * (sq - 32.0f * sx);
+            }
+        }
+        return total;
+    }
+    void ags_moe_expert_down_merged(int M, int D, int inter, int top_k, int fmt,
+                                    ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye,
+                                    int e_begin, int e_end, int e_shift,
+                                    int* slot_list, int slot_count,
+                                    int R, int lanes) {
+        ACE_SHARED(ACE_T, acache, 512);
+        ACE_SHARED(float, part, 256);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int dgrp = D / R;
+        int tk = bid / dgrp;
+        int dg = bid - tk * dgrp;
+        int rg = lid / lanes;
+        int ln = lid - rg * lanes;
+        int t = tk / top_k;
+        int k = tk - t * top_k;
+        int tsafe = (t < M) ? t : 0;
+        int tksafe = tsafe * top_k + k;
+        for (int i = lid; i < inter; i += BSIZE) {
+            acache[i] = act[tksafe * inter + i];
+        }
+        BARRIER();
+        int d = dg * R + rg;
+        int out_idx = tk * D + d;
+        float acc = 0.0f;
+        if (t < M && d < D) {
+            int e = idx[t * top_k + k];
+            bool resident = true;
+            if (slot_count > 0) {
+                resident = false;
+                for (int i = 0; i < slot_count; ++i) {
+                    if (slot_list[i] == e) { resident = true; break; }
+                }
+            } else if (e < e_begin || e >= e_end) {
+                resident = false;
+            }
+            if (resident) {
+                int row = (e - e_shift) * D + d;
+                int nb = (fmt == 3 || fmt == 4) ? ((inter + 255) >> 8) : ((inter + 31) >> 5);
+                int subn = (inter + 31) >> 5;
+                for (int sb = ln; sb < subn; sb += lanes) {
+                    acc += ags_moe_down_dot32(fmt, w_down, row, nb, inter, sb << 5, acache);
+                }
+            }
+        }
+        part[rg * lanes + ln] = acc;
+        BARRIER();
+        if (ln == 0 && t < M && d < D) {
+            float sum = 0.0f;
+            for (int i = 0; i < lanes; ++i) sum += part[rg * lanes + i];
+            ye[out_idx] = k_from_float(sum);
+        }
+    }
+)
+
 // Folds split-K partial sums: out[gid] = sum_s scratch[gid*split + s]. Shared
 // by the gu and down split paths (the output buffer is passed in).
 ACE_KERNEL(ags_moe_reduce,
@@ -866,5 +988,15 @@ ACE_KERNEL(ags_moe_merge,
 inline int ags_moe_gu_merged_r(int fmt, int inter) {
     int R = (fmt == 6) ? 64 : 32;
     while (R > 8 && (inter % R) != 0) R >>= 1;
+    return R;
+}
+
+// Host-side launch geometry for ags_moe_expert_down_merged. Shape/format
+// driven only (never device-specific). R is rows per 256-thread block and
+// must divide D; lanes = 256/R split the K=inter reduction.
+inline int ags_moe_down_merged_r(int fmt, int D) {
+    (void)fmt;
+    int R = 32;
+    while (R > 8 && (D % R) != 0) R >>= 1;
     return R;
 }
