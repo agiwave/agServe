@@ -1033,7 +1033,7 @@ ACE_KERNEL(ags_moe_merge,
 // backends run identical code. R is rows per 256-thread block (must divide
 // inter); lanes = 256/R split the K reduction on 32-element sub-blocks.
 inline int ags_moe_gu_merged_r(int fmt, int inter) {
-    int R = (fmt == 6) ? 64 : 32;
+    int R = (fmt == 3) ? 32 : 64;
     while (R > 8 && (inter % R) != 0) R >>= 1;
     return R;
 }
