@@ -485,6 +485,7 @@ BenchOut BenchDense(const DenseShape& s, int M, int iters, bool verify, bool use
             double got = full[r];
             double denom = std::fabs(ref) > 1e-6 ? std::fabs(ref) : 1.0;
             double e = std::fabs(got - ref) / denom;
+            if (!std::isfinite(e)) { out.relerr = 1e30; break; }
             if (e > out.relerr) out.relerr = e;
             if (std::getenv("Q4_MODDEBUG") && r < 3) {
                 std::printf("  [dbg] %s row %d: ref=%.6f got=%.6f\n", s.name, r, ref, got);
@@ -773,6 +774,7 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
         for (int dd = 0; dd < d; ++dd) {
             double denom = std::fabs(ref[dd]) > 1e-6 ? std::fabs(ref[dd]) : 1.0;
             double e = std::fabs(yh_full[dd] - ref[dd]) / denom;
+            if (!std::isfinite(e)) { maxe = 1e30; break; }
             if (e > maxe) maxe = e;
         }
         out.relerr = maxe;
@@ -836,12 +838,16 @@ void RunVerify() {
         for (int r = 0; r < 8; ++r) {
             double ref = RefRowDot(0, w1.data(), nb, r, x.data(), K);
             double denom = std::fabs(ref) > 1e-6 ? std::fabs(ref) : 1.0;
-            maxe = std::max(maxe, std::fabs(y1[r] - ref) / denom);
+            double e = std::fabs(y1[r] - ref) / denom;
+            if (!std::isfinite(e)) { maxe = 1e30; break; }
+            maxe = std::max(maxe, e);
         }
         for (int r = 0; r < N2; ++r) {
             double ref = RefRowDot(0, w2.data(), nb, r, x.data(), K);
             double denom = std::fabs(ref) > 1e-6 ? std::fabs(ref) : 1.0;
-            maxe = std::max(maxe, std::fabs(y2[r] - ref) / denom);
+            double e = std::fabs(y2[r] - ref) / denom;
+            if (!std::isfinite(e)) { maxe = 1e30; break; }
+            maxe = std::max(maxe, e);
         }
         std::printf("%-28s %10.3e %10s\n", "hc_pair(256+4,k=8192)", maxe,
                     maxe < 1e-3 ? "OK" : "FAIL");

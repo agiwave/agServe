@@ -486,13 +486,21 @@ ACE_KERNEL(ags_moe_expert_gu_merged,
             int sl = (sbyte >> ((sub & 1) * 4)) & 15;
             int ls = sl | (((sh >> (2 * sub)) & 3) << 4);
             float dl = d * (float)(ls - 32);
-            int qs = base + 8 + sub * 16;
+            const unsigned char* qs = Wq + base + 8 + sub * 16;
             float sq = 0.0f;
-            for (int u = 0; u < 32; ++u) {
-                int lo = u & 15;
-                int hi = u >> 4;
-                int idx = (hi != 0) ? (((int)Wq[qs + lo]) >> 4) : (((int)Wq[qs + lo]) & 15);
-                sq += k_to_float(x[k0 + u]) * ags_moe_iq4nl_value(idx, tab);
+            /* 16 bytes = 4 words; each byte holds two 4-bit indices (low
+             * nibble -> element j, high nibble -> element j+16). Assemble one
+             * 32-bit load per 4 bytes and look up the 16-entry LDS table. */
+            for (int w = 0; w < 4; ++w) {
+                int v = (int)qs[w * 4] | ((int)qs[w * 4 + 1] << 8) |
+                        ((int)qs[w * 4 + 2] << 16) | ((int)qs[w * 4 + 3] << 24);
+                int u = w * 4;
+                for (int j = 0; j < 4; ++j) {
+                    int idx0 = (v >> (8 * j)) & 15;
+                    int idx1 = (v >> (8 * j + 4)) & 15;
+                    sq += k_to_float(x[k0 + u + j]) * ags_moe_iq4nl_value(idx0, tab)
+                        + k_to_float(x[k0 + u + j + 16]) * ags_moe_iq4nl_value(idx1, tab);
+                }
             }
             return dl * sq;
         }
