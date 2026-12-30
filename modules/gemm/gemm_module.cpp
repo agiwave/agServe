@@ -998,73 +998,166 @@ ACE_KERNEL(ags_linear_f32_merged,
 ACE_KERNEL(ags_linear_f32_tiled,
     void ags_linear_f32_tiled(int M, int N, int K, int Mt, int R,
                               ACE_T* X, ACE_T* W, ACE_T* bias, ACE_T* Y) {
-        ACE_SHARED(ACE_T, xs, 1040);
-        ACE_SHARED(ACE_T, ws, 1040);
+        (void)Mt;
+        (void)R;
+
+        ACE_SHARED(float, xs, 2048);
+        ACE_SHARED(float, ws, 2048);
         int bid = GID / BSIZE;
         int lid = LID;
-        int nblk = (N + R - 1) / R;
+        int nblk = (N + 64 - 1) / 64;
         int mb = bid / nblk;
         int rb = bid - mb * nblk;
-        int tok = lid % Mt;
-        int rl = lid / Mt;
-        int row0 = rb * R;
-        int m0 = mb * Mt;
-        int row = row0 + rl;
-        int m = m0 + tok;
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        float acc2 = 0.0f;
-        float acc3 = 0.0f;
-        float acc4 = 0.0f;
-        float acc5 = 0.0f;
-        float acc6 = 0.0f;
-        float acc7 = 0.0f;
-        for (int k0 = 0; k0 < K; k0 += 64) {
-            for (int i = lid; i < 1024; i += BSIZE) {
-                int tk2 = i >> 6;
-                int kk = i & 63;
-                int gm = m0 + tk2;
-                int gk = k0 + kk;
-                ACE_T v = k_from_float(0.0f);
-                if (gm < M && gk < K) v = X[gm * K + gk];
-                xs[tk2 * 65 + kk] = v;
+        int m0 = mb * 64;
+        int row0 = rb * 64;
+        int tm = lid % 16;
+        int tr = lid / 16;
+        float a0_0 = 0.0f;
+        float a0_1 = 0.0f;
+        float a0_2 = 0.0f;
+        float a0_3 = 0.0f;
+        float a1_0 = 0.0f;
+        float a1_1 = 0.0f;
+        float a1_2 = 0.0f;
+        float a1_3 = 0.0f;
+        float a2_0 = 0.0f;
+        float a2_1 = 0.0f;
+        float a2_2 = 0.0f;
+        float a2_3 = 0.0f;
+        float a3_0 = 0.0f;
+        float a3_1 = 0.0f;
+        float a3_2 = 0.0f;
+        float a3_3 = 0.0f;
+
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            for (int idx = lid; idx < 512; idx += 256) {
+                int mr = idx / 8;
+                int kc = idx - mr * 8;
+                int gm = m0 + mr;
+                int gk = k0 + kc * 4;
+                float a0; float a1; float a2; float a3;
+                a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+                if (gm < M && gk + 3 < K) {
+                    k_vload4f_a(X, (gm * K + gk) >> 2, a0, a1, a2, a3);
+                } else if (gm < M) {
+                    if (gk < K) a0 = k_to_float(X[gm * K + gk]);
+                    if (gk + 1 < K) a1 = k_to_float(X[gm * K + gk + 1]);
+                    if (gk + 2 < K) a2 = k_to_float(X[gm * K + gk + 2]);
+                    if (gk + 3 < K) a3 = k_to_float(X[gm * K + gk + 3]);
+                }
+                int kb = kc * 4;
+                int sw = ((kb >> 2) & 7) << 2;
+                int mp = mr ^ sw;
+                xs[kb * 64 + mp] = a0;
+                xs[(kb + 1) * 64 + mp] = a1;
+                xs[(kb + 2) * 64 + mp] = a2;
+                xs[(kb + 3) * 64 + mp] = a3;
             }
-            for (int i = lid; i < 1024; i += BSIZE) {
-                int rk2 = i >> 6;
-                int kk = i & 63;
-                int gr = row0 + rk2;
-                int gk = k0 + kk;
-                ACE_T v = k_from_float(0.0f);
-                if (gr < N && gk < K) v = W[gr * K + gk];
-                ws[rk2 * 65 + kk] = v;
+            for (int idx = lid; idx < 512; idx += 256) {
+                int nr = idx / 8;
+                int kc = idx - nr * 8;
+                int gr = row0 + nr;
+                int gk = k0 + kc * 4;
+                float a0; float a1; float a2; float a3;
+                a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+                if (gr < N && gk + 3 < K) {
+                    k_vload4f_a(W, (gr * K + gk) >> 2, a0, a1, a2, a3);
+                } else if (gr < N) {
+                    if (gk < K) a0 = k_to_float(W[gr * K + gk]);
+                    if (gk + 1 < K) a1 = k_to_float(W[gr * K + gk + 1]);
+                    if (gk + 2 < K) a2 = k_to_float(W[gr * K + gk + 2]);
+                    if (gk + 3 < K) a3 = k_to_float(W[gr * K + gk + 3]);
+                }
+                int kb = kc * 4;
+                int sw = ((kb >> 2) & 7) << 2;
+                int np = nr ^ sw;
+                ws[kb * 64 + np] = a0;
+                ws[(kb + 1) * 64 + np] = a1;
+                ws[(kb + 2) * 64 + np] = a2;
+                ws[(kb + 3) * 64 + np] = a3;
             }
             BARRIER();
-            int xb = tok * 65;
-            int wb = rl * 65;
             ACE_LOOP_UNROLL
-            for (int kk = 0; kk < 64; kk += 8) {
-                float x0 = k_to_float(xs[xb + kk + 0]);
-                float x1 = k_to_float(xs[xb + kk + 1]);
-                float x2 = k_to_float(xs[xb + kk + 2]);
-                float x3 = k_to_float(xs[xb + kk + 3]);
-                float x4 = k_to_float(xs[xb + kk + 4]);
-                float x5 = k_to_float(xs[xb + kk + 5]);
-                float x6 = k_to_float(xs[xb + kk + 6]);
-                float x7 = k_to_float(xs[xb + kk + 7]);
-                acc0 += x0 * k_to_float(ws[wb + kk + 0]);
-                acc1 += x1 * k_to_float(ws[wb + kk + 1]);
-                acc2 += x2 * k_to_float(ws[wb + kk + 2]);
-                acc3 += x3 * k_to_float(ws[wb + kk + 3]);
-                acc4 += x4 * k_to_float(ws[wb + kk + 4]);
-                acc5 += x5 * k_to_float(ws[wb + kk + 5]);
-                acc6 += x6 * k_to_float(ws[wb + kk + 6]);
-                acc7 += x7 * k_to_float(ws[wb + kk + 7]);
+            for (int kk = 0; kk < 32; ++kk) {
+                int sw = ((kk >> 2) & 7) << 2;
+                float x0; float x1; float x2; float x3;
+                k_vload4f_a(xs, (kk * 64 + ((tm * 4) ^ sw)) >> 2, x0, x1, x2, x3);
+                float w0; float w1; float w2; float w3;
+                k_vload4f_a(ws, (kk * 64 + ((tr * 4) ^ sw)) >> 2, w0, w1, w2, w3);
+                a0_0 = k_fma(x0, w0, a0_0);
+                a0_1 = k_fma(x0, w1, a0_1);
+                a0_2 = k_fma(x0, w2, a0_2);
+                a0_3 = k_fma(x0, w3, a0_3);
+                a1_0 = k_fma(x1, w0, a1_0);
+                a1_1 = k_fma(x1, w1, a1_1);
+                a1_2 = k_fma(x1, w2, a1_2);
+                a1_3 = k_fma(x1, w3, a1_3);
+                a2_0 = k_fma(x2, w0, a2_0);
+                a2_1 = k_fma(x2, w1, a2_1);
+                a2_2 = k_fma(x2, w2, a2_2);
+                a2_3 = k_fma(x2, w3, a2_3);
+                a3_0 = k_fma(x3, w0, a3_0);
+                a3_1 = k_fma(x3, w1, a3_1);
+                a3_2 = k_fma(x3, w2, a3_2);
+                a3_3 = k_fma(x3, w3, a3_3);
             }
             BARRIER();
         }
-        if (row < N && m < M) {
-            float acc = ((acc0 + acc1) + (acc2 + acc3)) + ((acc4 + acc5) + (acc6 + acc7));
-            Y[m * N + row] = k_from_float(acc + k_to_float(bias[row]));
+        if (m0 + tm * 4 + 0 < M) {
+            if (row0 + tr * 4 + 0 < N) Y[(m0 + tm * 4 + 0) * N + row0 + tr * 4 + 0] = k_from_float(a0_0 + k_to_float(bias[row0 + tr * 4 + 0]));
+            if (row0 + tr * 4 + 1 < N) Y[(m0 + tm * 4 + 0) * N + row0 + tr * 4 + 1] = k_from_float(a0_1 + k_to_float(bias[row0 + tr * 4 + 1]));
+            if (row0 + tr * 4 + 2 < N) Y[(m0 + tm * 4 + 0) * N + row0 + tr * 4 + 2] = k_from_float(a0_2 + k_to_float(bias[row0 + tr * 4 + 2]));
+            if (row0 + tr * 4 + 3 < N) Y[(m0 + tm * 4 + 0) * N + row0 + tr * 4 + 3] = k_from_float(a0_3 + k_to_float(bias[row0 + tr * 4 + 3]));
+        }
+        if (m0 + tm * 4 + 1 < M) {
+            if (row0 + tr * 4 + 0 < N) Y[(m0 + tm * 4 + 1) * N + row0 + tr * 4 + 0] = k_from_float(a1_0 + k_to_float(bias[row0 + tr * 4 + 0]));
+            if (row0 + tr * 4 + 1 < N) Y[(m0 + tm * 4 + 1) * N + row0 + tr * 4 + 1] = k_from_float(a1_1 + k_to_float(bias[row0 + tr * 4 + 1]));
+            if (row0 + tr * 4 + 2 < N) Y[(m0 + tm * 4 + 1) * N + row0 + tr * 4 + 2] = k_from_float(a1_2 + k_to_float(bias[row0 + tr * 4 + 2]));
+            if (row0 + tr * 4 + 3 < N) Y[(m0 + tm * 4 + 1) * N + row0 + tr * 4 + 3] = k_from_float(a1_3 + k_to_float(bias[row0 + tr * 4 + 3]));
+        }
+        if (m0 + tm * 4 + 2 < M) {
+            if (row0 + tr * 4 + 0 < N) Y[(m0 + tm * 4 + 2) * N + row0 + tr * 4 + 0] = k_from_float(a2_0 + k_to_float(bias[row0 + tr * 4 + 0]));
+            if (row0 + tr * 4 + 1 < N) Y[(m0 + tm * 4 + 2) * N + row0 + tr * 4 + 1] = k_from_float(a2_1 + k_to_float(bias[row0 + tr * 4 + 1]));
+            if (row0 + tr * 4 + 2 < N) Y[(m0 + tm * 4 + 2) * N + row0 + tr * 4 + 2] = k_from_float(a2_2 + k_to_float(bias[row0 + tr * 4 + 2]));
+            if (row0 + tr * 4 + 3 < N) Y[(m0 + tm * 4 + 2) * N + row0 + tr * 4 + 3] = k_from_float(a2_3 + k_to_float(bias[row0 + tr * 4 + 3]));
+        }
+        if (m0 + tm * 4 + 3 < M) {
+            if (row0 + tr * 4 + 0 < N) Y[(m0 + tm * 4 + 3) * N + row0 + tr * 4 + 0] = k_from_float(a3_0 + k_to_float(bias[row0 + tr * 4 + 0]));
+            if (row0 + tr * 4 + 1 < N) Y[(m0 + tm * 4 + 3) * N + row0 + tr * 4 + 1] = k_from_float(a3_1 + k_to_float(bias[row0 + tr * 4 + 1]));
+            if (row0 + tr * 4 + 2 < N) Y[(m0 + tm * 4 + 3) * N + row0 + tr * 4 + 2] = k_from_float(a3_2 + k_to_float(bias[row0 + tr * 4 + 2]));
+            if (row0 + tr * 4 + 3 < N) Y[(m0 + tm * 4 + 3) * N + row0 + tr * 4 + 3] = k_from_float(a3_3 + k_to_float(bias[row0 + tr * 4 + 3]));
+        }
+        }
+)
+
+ACE_KERNEL(ags_linear_f32_narrow,
+    void ags_linear_f32_narrow(int M, int N, int K, ACE_T* X, ACE_T* W, ACE_T* bias, ACE_T* Y) {
+        ACE_SHARED(float, red, 128);
+        int bid = GID / BSIZE;
+        int lid = LID;
+        int m = bid / N;
+        int n = bid - m * N;
+        float acc = 0.0f;
+        if (m < M) {
+            for (int k = lid * 4; k + 3 < K; k += BSIZE * 4) {
+                float x0; float x1; float x2; float x3;
+                float w0; float w1; float w2; float w3;
+                k_vload4f_a(X + (size_t)m * K, k >> 2, x0, x1, x2, x3);
+                k_vload4f_a(W + (size_t)n * K, k >> 2, w0, w1, w2, w3);
+                acc += x0 * w0 + x1 * w1 + (x2 * w2 + x3 * w3);
+            }
+            for (int k = ((K / 4) * 4) + lid; k < K; k += BSIZE) {
+                acc += k_to_float(X[(size_t)m * K + k]) * k_to_float(W[(size_t)n * K + k]);
+            }
+        }
+        red[lid] = acc;
+        BARRIER();
+        if (lid == 0 && m < M) {
+            float sum = 0.0f;
+            for (int i = 0; i < BSIZE; ++i) {
+                sum += red[i];
+            }
+            Y[m * N + n] = k_from_float(sum + k_to_float(bias[n]));
         }
     }
 )
@@ -2113,9 +2206,18 @@ public:
                                         margs, msizes, 8);
                 return CheckAce(err, "f32 merged launch");
             }
-            if (M > 1 && (K % 8) == 0) {
-                int Mt = 16;
-                int R = 16;
+            if (M > 1 && N <= 4 && (K % 4) == 0) {
+                void* nargs[] = {&M, &N, &K, x, w, bias, y};
+                int nsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f32_narrow(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(M) * N * 128, 128,
+                                        nargs, nsizes, 7);
+                return CheckAce(err, "f32 narrow launch");
+            }
+            if (M > 1 && (K % 4) == 0) {
+                int Mt = 64;
+                int R = 64;
                 int nblk = (N + R - 1) / R;
                 int mblk = (M + Mt - 1) / Mt;
                 void* targs[] = {&M, &N, &K, &Mt, &R, x, w, bias, y};
