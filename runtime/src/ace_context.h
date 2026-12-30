@@ -69,6 +69,13 @@ public:
     // cross-device transport through agCompute's ace_buffer_copy).
     Status CopyFrom(DeviceBuffer& src, size_t n);
 
+    // Non-owning view of this buffer's data region [byte_offset, byte_offset+bytes).
+    // Used to run a kernel over a chunk of a larger buffer: the kernel still
+    // receives a valid ace_buffer_t whose data pointer starts at the chunk.
+    // The view shares this buffer's device and underlying memory; freeing the
+    // view only releases the view wrapper. Returns nullptr on failure.
+    std::unique_ptr<DeviceBuffer> View(size_t byte_offset, size_t bytes) const;
+
 private:
     const AceDeviceRef* dev_ = nullptr;
     ace_buffer_t buf_ = nullptr;

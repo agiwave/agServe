@@ -79,7 +79,7 @@ void DequantIq4NlRow(const uint8_t* src, float* dst, int n_heads, int head_dim) 
         for (int b = 0; b < blocks; ++b) {
             const uint8_t* p = row + b * 18;
             unsigned short bits = static_cast<unsigned short>(p[0] | (p[1] << 8));
-            float d = ace_cpu_f16_to_f32(bits);
+            float d = ace_detail_f16_to_f32(bits);
             for (int j = 0; j < 16; ++j) {
                 out[b * 32 + j] = d * Iq4NlCode(p[2 + j] & 15);
                 out[b * 32 + 16 + j] = d * Iq4NlCode(p[2 + j] >> 4);
@@ -353,15 +353,29 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * cfg.n_experts, &w.router_logits)).ok()) return st;
     if (!(st = F(M, &w.shared_logits)).ok()) return st;
     if (!(st = I(static_cast<size_t>(M) * cfg.top_k, &w.moe_idx)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * cfg.top_k, &w.moe_w)).ok()) return st;
-    if (!(st = F(M, &w.sg)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * cfg.top_k * 2 * cfg.inter, &w.gu)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * cfg.top_k * cfg.inter, &w.act)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * cfg.top_k * D, &w.ye)).ok()) return st;
     // Split-K partial-sum scratch for the GPU expert GEMVs. Fixed capacity
     // (core::kMoeScratchFloats) covers the worst case for m <= kMoeSplitCapM;
     // larger batches use the plain single-pass kernel and never touch it.
     if (!(st = F(core::kMoeScratchFloats, &w.moe_scratch)).ok()) return st;
+    // Chunked expert-GEMV buffers (see RunMoe): a long batch is processed in
+    // kMoeMaxChunkM-token chunks; chunk c writes its tokens at fixed row
+    // offset c*kMoeMaxChunkM (even for the short last chunk — kernels guard
+    // `t < M` so the tail rows are never written), so capacity must cover
+    // ceil(max_tokens/kMoeMaxChunkM)*kMoeMaxChunkM rows. RunMoe builds
+    // per-chunk views with ace_buffer_offset so each dispatch sees a buffer
+    // whose data pointer starts at the chunk.
+    // moe_chunk_buf[0..4] = {moe_w, sg, gu, act, ye}. The router (kind 0)
+    // writes moe_w/sg per chunk into buf[0]/buf[1], and the full-batch merge
+    // reads them back with the same c*kMoeMaxChunkM layout, so both are
+    // chunk-stride sized (not M).
+    const size_t kChunkRows =
+        (static_cast<size_t>(M) + core::kMoeMaxChunkM - 1) / core::kMoeMaxChunkM *
+        static_cast<size_t>(core::kMoeMaxChunkM);
+    if (!(st = F(kChunkRows * cfg.top_k, &w.moe_chunk_buf[0])).ok()) return st;
+    if (!(st = F(kChunkRows, &w.moe_chunk_buf[1])).ok()) return st;
+    if (!(st = F(kChunkRows * cfg.top_k * 2 * cfg.inter, &w.moe_chunk_buf[2])).ok()) return st;
+    if (!(st = F(kChunkRows * cfg.top_k * cfg.inter, &w.moe_chunk_buf[3])).ok()) return st;
+    if (!(st = F(kChunkRows * cfg.top_k * D, &w.moe_chunk_buf[4])).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_g)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_u)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_a)).ok()) return st;
@@ -747,104 +761,192 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_[0].y, ws_[0].shared_logits.get());
         if (!st.ok()) return st;
     }
-    core::MixtureOfExpertsArgs args;
-    args.x = ws_[0].y->handle();
-    args.router_logits = ws_[0].router_logits->handle();
-    args.shared_logits = ws_[0].shared_logits->handle();
-    args.idx = ws_[0].moe_idx->handle();
-    args.weights = ws_[0].moe_w->handle();
-    args.sg = ws_[0].sg->handle();
-    args.gu = ws_[0].gu->handle();
-    args.act = ws_[0].act->handle();
-    args.ye = ws_[0].ye->handle();
-    args.shared_y = ws_[0].sh_y->handle();
-    args.y = ws_[0].mixer_out->handle();
-    args.perm = hot_cold ? model_.expert_perm[static_cast<size_t>(l)]->handle() : nullptr;
-    args.m = m;
-    args.d = cfg.hidden;
-    args.inter = cfg.inter;
-    args.n_experts = cfg.n_experts;
-    args.top_k = cfg.top_k;
-    args.kind = 0;
+
+    // Expert GEMVs run on token chunks of at most kMoeMaxChunkM tokens: a
+    // single launch with a full long-prefill batch (e.g. m=8192 -> 33.5M
+    // work items for gu) exceeds the ~31M-thread limit where some Vulkan
+    // drivers lose the device (VK_ERROR_DEVICE_LOST, VkResult=-4). Chunked
+    // dispatches keep every launch small; they also stay under
+    // kMoeSplitThreshold so the module's split-K path (whose scratch is only
+    // sized for small batches) is never triggered on long prefill.
+    //
+    // Each chunk is processed through non-owning ace_buffer_offset views of
+    // the full-batch / chunk-stride buffers (the module indexes its buffers
+    // from 0 for the chunk-local m). The views are rebuilt per chunk and the
+    // chunk's devices are synced before they go out of scope, so they stay
+    // valid whether launch is synchronous (default) or on a fast stream.
+    const int kChunkM = core::kMoeMaxChunkM;
+    const size_t y_row_bytes = static_cast<size_t>(cfg.hidden) * sizeof(float);
+    const size_t idx_row_bytes = static_cast<size_t>(cfg.top_k) * sizeof(int32_t);
+    const size_t gu_row_bytes = static_cast<size_t>(cfg.top_k) * 2 * cfg.inter * sizeof(float);
+    const size_t act_row_bytes = static_cast<size_t>(cfg.top_k) * cfg.inter * sizeof(float);
+    const size_t ye_row_bytes = static_cast<size_t>(cfg.top_k) * cfg.hidden * sizeof(float);
+
+    // Router runs full-batch once (a tiny m x n_experts GEMM, far below any
+    // launch limit): it writes the chunk-stride moe_w/sg that the per-chunk
+    // expert dispatches and the full-batch merge both index with the same
+    // c*kMoeMaxChunkM layout.
     {
-        Status st = CallOp(0, OpCode::kMixtureOfExperts, &args);
+        core::MixtureOfExpertsArgs rargs;
+        rargs.x = ws_[0].y->handle();
+        rargs.router_logits = ws_[0].router_logits->handle();
+        rargs.shared_logits = ws_[0].shared_logits->handle();
+        rargs.idx = ws_[0].moe_idx->handle();
+        rargs.weights = ws_[0].moe_chunk_buf[0]->handle();
+        rargs.sg = ws_[0].moe_chunk_buf[1]->handle();
+        rargs.perm = hot_cold ? model_.expert_perm[static_cast<size_t>(l)]->handle() : nullptr;
+        rargs.m = m;
+        rargs.d = cfg.hidden;
+        rargs.inter = cfg.inter;
+        rargs.n_experts = cfg.n_experts;
+        rargs.top_k = cfg.top_k;
+        rargs.kind = 0;
+        Status st = CallOp(0, OpCode::kMixtureOfExperts, &rargs);
         if (!st.ok()) return st;
     }
 
-    // Run each expert slice on its owning device; out-of-range slots write zero
-    // so the peer results can be summed directly in the merge kernel.
+    // Copy the full-batch inputs / peer partial buffers to non-zero devices
+    // once (the expert slices read them per chunk). Done before the chunk
+    // loop so the per-chunk dispatches only build views.
     for (const Q4ExpertSlice& sl : lw.expert_slices) {
         int dev = sl.device;
+        if (dev == 0) continue;
         Workspace& wd = ws_[static_cast<size_t>(dev)];
-        if (dev != 0) {
+        PhaseClock c(&pt.moe_copy);
+        AGSERVE_RETURN_IF_ERROR(
+            wd.y->CopyFrom(*ws_[0].y, static_cast<size_t>(m) * cfg.hidden * sizeof(float)));
+        AGSERVE_RETURN_IF_ERROR(wd.moe_idx->CopyFrom(
+            *ws_[0].moe_idx, static_cast<size_t>(m) * cfg.top_k * sizeof(int32_t)));
+    }
+
+    for (int m0 = 0; m0 < m; m0 += kChunkM) {
+        const int rem = m - m0;
+        const int mc = rem < kChunkM ? rem : kChunkM;
+        const size_t chunk_off = static_cast<size_t>(m0 / kChunkM);
+        // Per-chunk views. The gu/act/ye/moe_w/sg views point into the
+        // owning device's chunk buffers at row offset chunk_off*kChunkM; the
+        // x/idx views point into that device's full-batch copy at row m0.
+        core::MixtureOfExpertsArgs args;
+        args.router_logits = ws_[0].router_logits->handle();
+        args.shared_logits = ws_[0].shared_logits->handle();
+        args.shared_y = ws_[0].sh_y->handle();
+        args.y = ws_[0].mixer_out->handle();
+        args.d = cfg.hidden;
+        args.inter = cfg.inter;
+        args.n_experts = cfg.n_experts;
+        args.top_k = cfg.top_k;
+        args.m = mc;
+
+        // Run each expert slice on its owning device; out-of-range slots
+        // write zero so the peer results can be summed directly in the
+        // merge kernel.
+        for (const Q4ExpertSlice& sl : lw.expert_slices) {
+            int dev = sl.device;
+            Workspace& wd = ws_[static_cast<size_t>(dev)];
+            auto x_view = dev == 0
+                              ? ws_[0].y->View(static_cast<size_t>(m0) * y_row_bytes,
+                                               static_cast<size_t>(mc) * y_row_bytes)
+                              : wd.y->View(static_cast<size_t>(m0) * y_row_bytes,
+                                           static_cast<size_t>(mc) * y_row_bytes);
+            auto idx_view = dev == 0
+                                ? ws_[0].moe_idx->View(static_cast<size_t>(m0) * idx_row_bytes,
+                                                       static_cast<size_t>(mc) * idx_row_bytes)
+                                : wd.moe_idx->View(static_cast<size_t>(m0) * idx_row_bytes,
+                                                   static_cast<size_t>(mc) * idx_row_bytes);
+            auto gu_view = wd.moe_chunk_buf[2]->View(
+                chunk_off * static_cast<size_t>(kChunkM) * gu_row_bytes,
+                static_cast<size_t>(mc) * gu_row_bytes);
+            auto act_view = wd.moe_chunk_buf[3]->View(
+                chunk_off * static_cast<size_t>(kChunkM) * act_row_bytes,
+                static_cast<size_t>(mc) * act_row_bytes);
+            auto ye_view = wd.moe_chunk_buf[4]->View(
+                chunk_off * static_cast<size_t>(kChunkM) * ye_row_bytes,
+                static_cast<size_t>(mc) * ye_row_bytes);
+            if (!x_view || !idx_view || !gu_view || !act_view || !ye_view) {
+                return Status::Error(StatusCode::kInternal, "RunMoe: chunk view alloc failed");
+            }
+            args.x = x_view->handle();
+            args.idx = idx_view->handle();
+            args.gu = gu_view->handle();
+            args.act = act_view->handle();
+            args.ye = ye_view->handle();
+            // Split-K scratch lives on the owning device's workspace. With
+            // chunked dispatch the module never sees items >= its threshold
+            // on long prefill, so this buffer stays untouched (its capacity
+            // is fixed at kMoeScratchFloats and cannot cover split=8 at
+            // m=8192); decode keeps the single-pass kernel regardless.
+            args.moe_scratch = wd.moe_scratch->handle();
+            args.moe_split_threshold = core::kMoeSplitThreshold;
+            args.expert_begin = sl.expert_begin;
+            args.expert_end = sl.expert_end;
+            args.expert_shift = sl.expert_shift;
+            // Host-resident or partially-resident slices restrict the router
+            // output to the expert ids actually available on this device.
+            if (!sl.slots.empty()) {
+                const DeviceBuffer* slots = nullptr;
+                AGSERVE_RETURN_IF_ERROR(StagedInt32(dev, sl.slots, &slots));
+                args.expert_slots = slots->handle();
+                args.expert_count = static_cast<int32_t>(sl.slots.size());
+            } else {
+                args.expert_slots = nullptr;
+                args.expert_count = 0;
+            }
+            args.fmt_gu = ToKernelFmt(sl.gate.format);
+            const DeviceBuffer* gate_w = nullptr;
+            const DeviceBuffer* up_w = nullptr;
+            AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.gate, &gate_w));
+            AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.up, &up_w));
+            args.w_gate_exps = gate_w->handle();
+            args.w_up_exps = up_w->handle();
+            // gu (kinds 1/2) and down (kind 3) are timed separately on GPU
+            // slices so the hot slice's gate/up vs down cost split is
+            // visible; CPU slices count toward the combined cpu total.
+            double* gu_acc = (dev != 0) ? &pt.moe_slice_gpu_gu : &pt.moe_slice_cpu;
+            double* down_acc = (dev != 0) ? &pt.moe_slice_gpu_down : &pt.moe_slice_cpu;
+            args.kind = 1;
+            {
+                PhaseClock c(gu_acc);
+                Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+                if (!st.ok()) return st;
+            }
+            args.kind = 2;
+            {
+                PhaseClock c(gu_acc);
+                Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+                if (!st.ok()) return st;
+            }
+            args.kind = 3;
+            args.fmt_down = ToKernelFmt(sl.down.format);
+            const DeviceBuffer* down_w = nullptr;
+            AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.down, &down_w));
+            args.w_down_exps = down_w->handle();
+            {
+                PhaseClock c(down_acc);
+                Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
+                if (!st.ok()) return st;
+            }
+        }
+        // The chunk's per-device views go out of scope at the end of this
+        // iteration. Sync the devices they reference so the enqueued kernels
+        // (synchronous by default, or on a fast stream under async launch)
+        // finish before the views are freed. No-op in synchronous mode.
+        for (const Q4ExpertSlice& sl : lw.expert_slices) {
+            modules::SyncFastStream(Dev(sl.device).handle);
+        }
+        modules::SyncFastStream(Dev(0).handle);
+    }
+
+    // hot_cold: gather the peer-device expert partials into the full-batch
+    // ye_other layout (token-major, m*top_k*D) that the merge kernel reads.
+    // Each non-zero device's chunk buffer holds the same c*kChunkM layout as
+    // ye_other, so one full-batch copy per device is enough.
+    if (hot_cold) {
+        for (const Q4ExpertSlice& sl : lw.expert_slices) {
+            int dev = sl.device;
+            if (dev == 0) continue;
             PhaseClock c(&pt.moe_copy);
-            AGSERVE_RETURN_IF_ERROR(wd.y->CopyFrom(*ws_[0].y,
-                static_cast<size_t>(m) * cfg.hidden * sizeof(float)));
-            AGSERVE_RETURN_IF_ERROR(wd.moe_idx->CopyFrom(*ws_[0].moe_idx,
-                static_cast<size_t>(m) * cfg.top_k * sizeof(int32_t)));
-        }
-        args.x = wd.y->handle();
-        args.idx = wd.moe_idx->handle();
-        args.gu = wd.gu->handle();
-        args.act = wd.act->handle();
-        args.ye = wd.ye->handle();
-        // Split-K scratch lives on the owning device's workspace. The module
-        // only uses it on non-CPU devices with a large batch (long prefill);
-        // CPU slices and decode-sized batches fall back to the single-pass
-        // kernel regardless of these fields.
-        args.moe_scratch = wd.moe_scratch->handle();
-        args.moe_split_threshold = core::kMoeSplitThreshold;
-        args.expert_begin = sl.expert_begin;
-        args.expert_end = sl.expert_end;
-        args.expert_shift = sl.expert_shift;
-        // Host-resident or partially-resident slices restrict the router output
-        // to the expert ids actually available on this device.
-        if (!sl.slots.empty()) {
-            const DeviceBuffer* slots = nullptr;
-            AGSERVE_RETURN_IF_ERROR(StagedInt32(dev, sl.slots, &slots));
-            args.expert_slots = slots->handle();
-            args.expert_count = static_cast<int32_t>(sl.slots.size());
-        } else {
-            args.expert_slots = nullptr;
-            args.expert_count = 0;
-        }
-        args.fmt_gu = ToKernelFmt(sl.gate.format);
-        const DeviceBuffer* gate_w = nullptr;
-        const DeviceBuffer* up_w = nullptr;
-        AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.gate, &gate_w));
-        AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.up, &up_w));
-        args.w_gate_exps = gate_w->handle();
-        args.w_up_exps = up_w->handle();
-        // gu (kinds 1/2) and down (kind 3) are timed separately on GPU slices
-        // so the hot slice's gate/up vs down cost split is visible; CPU slices
-        // count toward the combined cpu total.
-        double* gu_acc = (dev != 0) ? &pt.moe_slice_gpu_gu : &pt.moe_slice_cpu;
-        double* down_acc = (dev != 0) ? &pt.moe_slice_gpu_down : &pt.moe_slice_cpu;
-        args.kind = 1;
-        {
-            PhaseClock c(gu_acc);
-            Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
-            if (!st.ok()) return st;
-        }
-        args.kind = 2;
-        {
-            PhaseClock c(gu_acc);
-            Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
-            if (!st.ok()) return st;
-        }
-        args.kind = 3;
-        args.fmt_down = ToKernelFmt(sl.down.format);
-        const DeviceBuffer* down_w = nullptr;
-        AGSERVE_RETURN_IF_ERROR(WeightBuffer(dev, sl.down, &down_w));
-        args.w_down_exps = down_w->handle();
-        {
-            PhaseClock c(down_acc);
-            Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
-            if (!st.ok()) return st;
-        }
-        if (dev != 0) {
-            PhaseClock c(&pt.moe_copy);
-            AGSERVE_RETURN_IF_ERROR(ws_[0].ye_other->CopyFrom(*wd.ye,
+            AGSERVE_RETURN_IF_ERROR(ws_[0].ye_other->CopyFrom(
+                *ws_[static_cast<size_t>(dev)].moe_chunk_buf[4],
                 static_cast<size_t>(m) * cfg.top_k * cfg.hidden * sizeof(float)));
         }
     }
@@ -865,12 +967,27 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         st = RunGemm(m, cfg.hidden, cfg.inter, lw.ffn_down_shexp, *ws_[0].sh_a, ws_[0].sh_y.get());
         if (!st.ok()) return st;
 
+        // Merge runs full-batch (m x d, ~17M items at m=8192 — below the
+        // device-lost threshold) and reads the chunk-stride expert buffers:
+        // chunk c's tokens live at row offset c*kMoeMaxChunkM (fixed stride;
+        // the last chunk's tail rows are unwritten but never indexed). The
+        // router weights/sg use the same layout (moe_chunk_buf[0]/[1]).
+        core::MixtureOfExpertsArgs args;
         args.x = ws_[0].y->handle();
         args.idx = ws_[0].moe_idx->handle();
-        args.gu = ws_[0].gu->handle();
-        args.act = ws_[0].act->handle();
-        args.ye = ws_[0].ye->handle();
+        args.gu = ws_[0].moe_chunk_buf[2]->handle();
+        args.act = ws_[0].moe_chunk_buf[3]->handle();
+        args.ye = ws_[0].moe_chunk_buf[4]->handle();
+        args.weights = ws_[0].moe_chunk_buf[0]->handle();
+        args.sg = ws_[0].moe_chunk_buf[1]->handle();
+        args.shared_y = ws_[0].sh_y->handle();
+        args.y = ws_[0].mixer_out->handle();
         args.ye_other = hot_cold ? ws_[0].ye_other->handle() : nullptr;
+        args.m = m;
+        args.d = cfg.hidden;
+        args.inter = cfg.inter;
+        args.n_experts = cfg.n_experts;
+        args.top_k = cfg.top_k;
         args.kind = 4;
         st = CallOp(0, OpCode::kMixtureOfExperts, &args);
         if (!st.ok()) return st;

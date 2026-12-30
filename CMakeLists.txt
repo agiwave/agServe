@@ -36,18 +36,23 @@ target_link_libraries(agserve_ace_headers INTERFACE agserve_ace_core)
 
 # Make backend plugins visible to the ACE runtime in build/lib.
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
-file(GLOB _ace_backend_libs
-    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_cpu.so"
-    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_cuda.so"
-    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_hip.so"
-    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_opencl.so"
-    "${AGSERVE_AGCOMPUTE_LIBDIR}/libace_be_vulkan.so"
+set(_ace_backend_libs
+    libace_be_cpu.so
+    libace_be_cuda.so
+    libace_be_hip.so
+    libace_be_opencl.so
+    libace_be_vulkan.so
 )
-foreach(_lib IN LISTS _ace_backend_libs)
-    # agCompute's backend libraries are versioned symlinks; copy the real file
-    # under its unversioned name so dlopen() finds it next to agserve.
-    get_filename_component(_lib_real "${_lib}" REALPATH)
-    get_filename_component(_lib_name "${_lib}" NAME)
+foreach(_lib_name IN LISTS _ace_backend_libs)
+    # agCompute's backend libraries are versioned symlinks
+    # (libace_be_X.so -> libace_be_X.so.1 -> .so.1.0.0).
+    # get_filename_component(REALPATH) resolves the chain to the real
+    # file; copying the symlink itself would produce a dangling link and
+    # dlopen() would silently fall back to a stale copy next to agserve.
+    get_filename_component(_lib_real "${AGSERVE_AGCOMPUTE_LIBDIR}/${_lib_name}" REALPATH)
+    if(NOT EXISTS "${_lib_real}")
+        message(FATAL_ERROR "agCompute backend ${_lib_name} not found (build agCompute first)")
+    endif()
     file(COPY_FILE "${_lib_real}" "${CMAKE_BINARY_DIR}/lib/${_lib_name}" ONLY_IF_DIFFERENT)
 endforeach()
 
@@ -149,6 +154,17 @@ target_include_directories(q4_launchbench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
 )
 target_link_libraries(q4_launchbench PRIVATE agserve_runtime agserve_ace_headers)
+
+# Per-module kernel bench (Qwen4 decode/prefill shapes, synthetic weights).
+add_executable(q4_modbench tools/q4_modbench.cpp)
+target_include_directories(q4_modbench PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/modules/gemm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/modules/mixture_of_experts"
+)
+target_link_libraries(q4_modbench PRIVATE agserve_runtime agserve_ace_headers)
 
 # ---------------------------------------------------------------------------
 # Tests

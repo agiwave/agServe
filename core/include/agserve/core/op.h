@@ -381,13 +381,22 @@ struct MixtureOfExpertsArgs {
 // == 1) avoids re-reading block headers and activation vectors. Long prefill
 // (large m) has enough work items that the grid is not the bottleneck, but
 // each work item's serial K-reduction still limits occupancy, so splitting K
-// multiplies work items and shortens each chain. `kMoeScratchFloats` must
-// cover the worst case m*top_k*max(2*inter, D)*split at the threshold.
+// multiplies work items and shortens each chain.
+//
+// `kMoeMaxChunkM` bounds a single expert-GEMV launch: long prefill batches
+// are split into token chunks of at most this size (see Qwen4Executor's MoE
+// path) so every launch stays <= kMoeMaxChunkM*top_k*max(2*inter, D) items,
+// well below the ~31M-thread limit where Vulkan dispatches on some drivers
+// lose the device (VkResult=-4, VK_ERROR_DEVICE_LOST). Chunking also keeps
+// split-K off the prefill path entirely (chunked items stay below
+// kMoeSplitThreshold), so the fixed scratch capacity (kMoeScratchFloats)
+// is never exceeded.
 inline constexpr int kMoeSplitThreshold = 65536;     // items >= this -> split (large-m prefill)
 inline constexpr int kMoeSplitTarget = 32768;        // aim for this many work items after split
 inline constexpr int kMoeSplitMaxGu = 8;             // gate/up D-dim split cap
 inline constexpr int kMoeSplitMaxDown = 2;           // down inter-dim split cap
 inline constexpr int64_t kMoeScratchFloats = 262144; // per-device scratch capacity
+inline constexpr int kMoeMaxChunkM = 1024;           // max tokens per expert-GEMV launch
 
 // ---------------------------------------------------------------------------
 // Per-layer embedding (PLE) ops. kind selects:

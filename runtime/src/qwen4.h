@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -226,8 +227,16 @@ private:
         std::unique_ptr<DeviceBuffer> idx_q_raw, idx_k_raw, idx_q;
         std::unique_ptr<DeviceBuffer> idx_mean, idx_scores, ids, n_ids, attn_w;
         std::unique_ptr<DeviceBuffer> qsa_out;
-        std::unique_ptr<DeviceBuffer> router_logits, shared_logits, moe_idx, moe_w, sg;
-        std::unique_ptr<DeviceBuffer> gu, act, ye;
+        std::unique_ptr<DeviceBuffer> router_logits, shared_logits, moe_idx;
+        // Chunked expert-GEMV buffers (see Qwen4Executor::RunMoe): a long
+        // prefill batch is processed in kMoeMaxChunkM-token chunks so no
+        // single launch exceeds the ~31M-thread device-lost threshold.
+        // moe_chunk_buf[0..4] = {moe_w, sg, gu, act, ye}, sized for
+        // ceil(max_tokens/kMoeMaxChunkM)*kMoeMaxChunkM rows; chunk c lives at
+        // row offset c*kMoeMaxChunkM and RunMoe builds per-chunk views with
+        // ace_buffer_offset (the per-chunk MoE ops index buffers from 0).
+        static constexpr int kMoeChunkBufs = 5;
+        std::array<std::unique_ptr<DeviceBuffer>, kMoeChunkBufs> moe_chunk_buf;
         // Split-K partial-sum scratch for the quantized MoE expert GEMVs
         // (see core::kMoeScratchFloats). Shared by the gu and down split
         // kernels of one layer; stream order keeps them from overlapping.

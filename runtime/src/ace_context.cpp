@@ -241,4 +241,16 @@ Status DeviceBuffer::CopyFrom(DeviceBuffer& src, size_t n) {
     return Status::Ok();
 }
 
+std::unique_ptr<DeviceBuffer> DeviceBuffer::View(size_t byte_offset, size_t bytes) const {
+    if (!buf_) return nullptr;
+    ace_buffer_t view = nullptr;
+    ace_error_t err = ace_buffer_offset(buf_, byte_offset, bytes, &view);
+    if (err != ACE_OK || !view) return nullptr;
+    auto out = std::make_unique<DeviceBuffer>();
+    out->dev_ = dev_;
+    out->buf_ = view;
+    out->bytes_ = bytes;
+    return out;
+}
+
 }  // namespace agserve::runtime
