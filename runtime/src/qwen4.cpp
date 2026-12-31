@@ -766,6 +766,122 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
             std::cout << "[qwen4] loaded layer " << l << "/" << cfg.n_layers << "\n";
         }
     }
+    // MTP draft block (GGUF blk.<n_layers>.* + blk.<n_layers>.nextn.*). Only
+    // single-device placement is supported; hot/cold leaves MTP disabled.
+    if (!hot_cold && lay_begin == 0 && lay_count == cfg.n_layers) {
+        const std::string mp = "blk." + std::to_string(cfg.n_layers) + ".";
+        const GgufTensorRef* mtp_probe = coll.Tensor(mp + "attn_q.weight");
+        const GgufTensorRef* eh = coll.Tensor(mp + "nextn.eh_proj.weight");
+        if (mtp_probe && mtp_probe->info && eh && eh->info) {
+            model->layers.resize(static_cast<size_t>(cfg.n_layers) + 1);
+            Q4Layer& lw = model->layers[static_cast<size_t>(cfg.n_layers)];
+            lw.is_qsa = true;
+            auto L = [&](const std::string& suffix, Q4Tensor* t) -> Status {
+                Status s = UploadTensor(coll, mp + suffix, dev, 0, t);
+                if (s.ok()) {
+                    if (t->buf) loaded_bytes += t->buf->bytes();
+                    else host_bytes += t->host_bytes;
+                }
+                return s;
+            };
+            auto V = [&](const std::string& suffix, Q4Tensor* t) -> Status {
+                Status s = UploadF32Vector(coll, mp + suffix, dev, 0, t);
+                if (s.ok()) {
+                    if (t->buf) loaded_bytes += t->buf->bytes();
+                    else host_bytes += t->host_bytes;
+                }
+                return s;
+            };
+            auto R = [&](const std::string& suffix, int64_t begin, int64_t count,
+                         Q4Tensor* t) -> Status {
+                Status s = UploadTensorRows(coll, mp + suffix, begin, count, dev, 0, t);
+                if (s.ok()) {
+                    if (t->buf) loaded_bytes += t->buf->bytes();
+                    else host_bytes += t->host_bytes;
+                }
+                return s;
+            };
+            if (!(st = V("hc_attn_norm.weight", &lw.hc_attn_norm)).ok()) return st;
+            if (!(st = R("hc_attn_down_inject.weight", 0, cfg.hc_rank, &lw.hc_attn_down)).ok()) return st;
+            if (!(st = R("hc_attn_down_inject.weight", cfg.hc_rank, cfg.hc, &lw.hc_attn_inject)).ok()) return st;
+            if (!(st = L("hc_attn_up.weight", &lw.hc_attn_up)).ok()) return st;
+            if (!(st = V("hc_ffn_norm.weight", &lw.hc_ffn_norm)).ok()) return st;
+            if (!(st = R("hc_ffn_down_inject.weight", 0, cfg.hc_rank, &lw.hc_ffn_down)).ok()) return st;
+            if (!(st = R("hc_ffn_down_inject.weight", cfg.hc_rank, cfg.hc, &lw.hc_ffn_inject)).ok()) return st;
+            if (!(st = L("hc_ffn_up.weight", &lw.hc_ffn_up)).ok()) return st;
+            if (!(st = L("ffn_gate_inp.weight", &lw.router)).ok()) return st;
+            if (!(st = V("ffn_gate_inp_shexp.weight", &lw.shared_logit_vec)).ok()) return st;
+            {
+                Q4ExpertSlice all;
+                all.device = 0;
+                all.expert_begin = 0;
+                all.expert_end = cfg.n_experts;
+                all.expert_shift = 0;
+                if (!(st = L("ffn_gate_exps.weight", &all.gate)).ok()) return st;
+                if (!(st = L("ffn_up_exps.weight", &all.up)).ok()) return st;
+                if (!(st = L("ffn_down_exps.weight", &all.down)).ok()) return st;
+                lw.expert_slices.push_back(std::move(all));
+            }
+            if (!(st = L("ffn_gate_shexp.weight", &lw.ffn_gate_shexp)).ok()) return st;
+            if (!(st = L("ffn_up_shexp.weight", &lw.ffn_up_shexp)).ok()) return st;
+            if (!(st = L("ffn_down_shexp.weight", &lw.ffn_down_shexp)).ok()) return st;
+            if (!(st = L("attn_q.weight", &lw.attn_q)).ok()) return st;
+            if (!(st = L("attn_k.weight", &lw.attn_k)).ok()) return st;
+            if (!(st = L("attn_v.weight", &lw.attn_v)).ok()) return st;
+            if (!(st = L("attn_output.weight", &lw.attn_output)).ok()) return st;
+            if (!(st = V("attn_q_norm.weight", &lw.attn_q_norm)).ok()) return st;
+            if (!(st = V("attn_k_norm.weight", &lw.attn_k_norm)).ok()) return st;
+            if (!(st = L("indexer.q_proj.weight", &lw.idx_q_proj)).ok()) return st;
+            if (!(st = L("indexer.k_proj.weight", &lw.idx_k_proj)).ok()) return st;
+            if (!(st = V("indexer.q_norm.weight", &lw.idx_q_norm)).ok()) return st;
+            if (!(st = V("indexer.k_norm.weight", &lw.idx_k_norm)).ok()) return st;
+            if (!(st = V("nextn.enorm.weight", &model->mtp_enorm)).ok()) return st;
+            if (!(st = V("nextn.hnorm.weight", &model->mtp_hnorm)).ok()) return st;
+            if (!(st = V("nextn.hc_head_norm.weight", &model->mtp_hc_head_norm)).ok()) return st;
+            if (!(st = L("nextn.hc_head_down.weight", &model->mtp_hc_head_down)).ok()) return st;
+            if (!(st = L("nextn.hc_head_up.weight", &model->mtp_hc_head_up)).ok()) return st;
+            // Split nextn.eh_proj [K=2*hidden, N=hidden] into fc_embedding
+            // (first half of each row's blocks) and fc_hidden (second half).
+            core::QuantFormat eh_fmt;
+            if (!GgmlTypeToQuant(eh->info->type, &eh_fmt)) {
+                return Status::Error(StatusCode::kUnsupported, "Qwen4 unsupported eh_proj type");
+            }
+            size_t eh_row = 0;
+            if (!GgmlTypeRowBytes(eh->info->type, eh->info->dims[0], &eh_row) ||
+                (eh_row % 2) != 0) {
+                return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid eh_proj shape");
+            }
+            const int64_t eh_n = static_cast<int64_t>(eh->info->dims[1]);
+            const int64_t eh_k = static_cast<int64_t>(eh->info->dims[0]);
+            const size_t half = eh_row / 2;
+            const uint8_t* esrc = coll.Data(*eh);
+            std::vector<uint8_t> emb_host(static_cast<size_t>(eh_n) * half);
+            std::vector<uint8_t> hid_host(static_cast<size_t>(eh_n) * half);
+            for (int64_t r = 0; r < eh_n; ++r) {
+                std::memcpy(emb_host.data() + static_cast<size_t>(r) * half,
+                            esrc + static_cast<size_t>(r) * eh_row, half);
+                std::memcpy(hid_host.data() + static_cast<size_t>(r) * half,
+                            esrc + static_cast<size_t>(r) * eh_row + half, half);
+            }
+            auto upload_split = [&](const std::vector<uint8_t>& host, Q4Tensor* t) -> Status {
+                t->buf = DeviceBuffer::Allocate(dev, host.size(), &st);
+                if (!t->buf) return st;
+                st = t->buf->Upload(host.data(), host.size());
+                if (!st.ok()) return st;
+                t->format = eh_fmt;
+                t->ggml_type = eh->info->type;
+                t->rows = eh_n;
+                t->cols = eh_k / 2;
+                t->device = 0;
+                loaded_bytes += host.size();
+                return Status::Ok();
+            };
+            if (!(st = upload_split(emb_host, &model->mtp_fc_emb)).ok()) return st;
+            if (!(st = upload_split(hid_host, &model->mtp_fc_hid)).ok()) return st;
+            model->has_mtp = true;
+            if (verbose) std::cout << "[qwen4] MTP draft block loaded (blk." << cfg.n_layers << ")\n";
+        }
+    }
     if (verbose) {
         std::cout << "[qwen4] uploaded weights: " << (loaded_bytes >> 20) << " MiB, "
                   << "host-resident: " << (host_bytes >> 20) << " MiB"

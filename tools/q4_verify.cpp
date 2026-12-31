@@ -203,6 +203,62 @@ int main(int argc, char** argv) {
     std::printf("expected argmax = %d\n", expected);
     if (best != expected) return 2;
 
+    if (std::getenv("Q4_VERIFY_MTP")) {
+        if (!exec->has_mtp()) {
+            std::printf("[mtp] model has no MTP draft block; skipped\n");
+        } else {
+            auto argmax_of = [&](const std::vector<float>& lg) {
+                int bi = 0;
+                for (int i = 1; i < vocab; ++i) {
+                    if (lg[static_cast<size_t>(i)] > lg[static_cast<size_t>(bi)]) bi = i;
+                }
+                return bi;
+            };
+            std::vector<float> cur_logits = logits;
+            std::vector<float> mtp_logits;
+            std::vector<float> next_logits;
+            std::vector<int32_t> one_slot = {0};
+            std::vector<int32_t> one_row = {0};
+            int cur_pos = 3;
+            int cur_row = 3;
+            // Prefill the MTP layer KV for the prompt positions 0..2: R_p and
+            // the token at p+1 (the next prompt token).
+            for (int p = 0; p < 3; ++p) {
+                st = exec->MtpDraft(tokens[static_cast<size_t>(p + 1)], p, 0, bt, p, &mtp_logits);
+                if (!st.ok()) {
+                    std::fprintf(stderr, "[mtp] prefill step %d failed: %s\n", p, st.ToString().c_str());
+                    return 1;
+                }
+            }
+            int accepted = 0;
+            const int steps = 8;
+            for (int i = 0; i < steps; ++i) {
+                int t_next = argmax_of(cur_logits);
+                st = exec->MtpDraft(t_next, cur_pos, 0, bt, cur_row, &mtp_logits);
+                if (!st.ok()) {
+                    std::fprintf(stderr, "[mtp] draft step %d failed: %s\n", i, st.ToString().c_str());
+                    return 1;
+                }
+                int draft = argmax_of(mtp_logits);
+                ++cur_pos;
+                cur_row = 0;
+                st = exec->ForwardBatch({t_next}, {cur_pos}, {0}, one_row, one_slot,
+                                        bt, 1, slots, &next_logits);
+                if (!st.ok()) {
+                    std::fprintf(stderr, "[mtp] decode step %d failed: %s\n", i, st.ToString().c_str());
+                    return 1;
+                }
+                int target = argmax_of(next_logits);
+                bool ok = (draft == target);
+                if (ok) ++accepted;
+                std::printf("[mtp] step %d pos=%d token=%d draft=%d target=%d %s\n",
+                            i, cur_pos - 1, t_next, draft, target, ok ? "OK" : "MISS");
+                cur_logits.swap(next_logits);
+            }
+            std::printf("[mtp] draft acceptance %d/%d\n", accepted, steps);
+        }
+    }
+
     if (std::getenv("Q4_VERIFY_MULTI")) {
         auto run = [&](const std::vector<int32_t>& tk, const std::vector<int32_t>& pos,
                        const std::vector<int32_t>& sq, const std::vector<int32_t>& sr,

@@ -172,6 +172,18 @@ public:
     std::vector<std::vector<uint8_t>> host_expert_blobs;
     std::unique_ptr<DeviceBuffer> rope_cos;
     std::unique_ptr<DeviceBuffer> rope_sin;
+    // MTP draft block (GGUF blk.<n_layers>.* + blk.<n_layers>.nextn.*). When
+    // present it is appended to `layers` (index cfg.n_layers, is_qsa = true)
+    // so the QSA/MoE/HC executors can run it unchanged; cfg.n_layers stays the
+    // trunk layer count and the main wave never visits it.
+    bool has_mtp = false;
+    Q4Tensor mtp_enorm;        // F32 [hidden]  (pre_fc_norm_embedding)
+    Q4Tensor mtp_hnorm;        // F32 [hc_dim]  (pre_fc_norm_hidden)
+    Q4Tensor mtp_fc_emb;       // eh_proj column split [K=hidden, N=hidden]
+    Q4Tensor mtp_fc_hid;       // eh_proj column split [K=hidden, N=hidden]
+    Q4Tensor mtp_hc_head_norm; // F32 [hc_dim]
+    Q4Tensor mtp_hc_head_down; // [K=hc_dim, N=hc_rank]
+    Q4Tensor mtp_hc_head_up;   // [K=hc_rank, N=hc_dim]
 };
 
 // Uploads the original quantized GGUF weights and builds PLE/RoPE tables.
@@ -212,6 +224,21 @@ public:
         std::vector<float>* logits_out);
 
     int32_t max_positions() const { return model_.cfg.max_positions; }
+    bool has_mtp() const { return model_.has_mtp; }
+
+    // One MTP draft step: given the target's 4-stream residual R at position
+    // `pos` (row `row_in_h` of the last ForwardBatch hidden buffer) and the
+    // token at `pos + 1`, writes the MTP layer KV at `pos` and returns the
+    // draft logits for the token at `pos + 2`. `block_table_host` is the
+    // sequence block table used for the MTP layer's own KV cache.
+    core::Status MtpDraft(int32_t token, int32_t pos, int32_t state_slot,
+                          const std::vector<int32_t>& block_table_host,
+                          int row_in_h, std::vector<float>* logits_out);
+    // Same, but takes the residual from the MTP layer's own residual buffer
+    // left by the previous MtpDraft call (chained drafts).
+    core::Status MtpDraftChain(int32_t token, int32_t pos, int32_t state_slot,
+                               const std::vector<int32_t>& block_table_host,
+                               std::vector<float>* logits_out);
 
 private:
     Qwen4Executor(const Qwen4Model& model, const Qwen4Placement& place, const Qwen4KvCache& kv)
@@ -266,8 +293,13 @@ private:
         // Persistent per-slot recurrent state (slot * stride layout).
         std::vector<std::unique_ptr<DeviceBuffer>> gdn_state;  // 30 layers
         std::vector<std::unique_ptr<DeviceBuffer>> gdn_hist;   // 30 layers
-        std::vector<std::unique_ptr<DeviceBuffer>> idx_state;  // 10 QSA layers
+        std::vector<std::unique_ptr<DeviceBuffer>> idx_state;  // QSA layers (+MTP)
         std::unique_ptr<DeviceBuffer> ple_hist;
+        // MTP single-row scratch: residual copy, flat norm, embedding norm,
+        // embedding projection, and the layer's own residual (kept across
+        // chained draft steps).
+        std::unique_ptr<DeviceBuffer> mtp_r, mtp_hn, mtp_en, mtp_e2, mtp_h2;
+        std::unique_ptr<DeviceBuffer> mtp_out;
     };
 
     const Qwen4Model& model_;
@@ -329,6 +361,10 @@ private:
     core::Status RunQsa(int qsa_ord, int m, int n_batch_seqs);
     core::Status RunMoe(int m, const Q4Layer& lw);
     core::Status RunPle(int m, int n_batch_seqs, const Q4Layer& lw);
+    core::Status RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
+                            const std::vector<int32_t>& block_table_host,
+                            const DeviceBuffer* r_row, std::vector<float>* logits_out);
+    int mtp_qsa_ord_ = -1;
     core::Status RunWave(int m, const std::vector<int32_t>& tokens,
                          const std::vector<int32_t>& positions,
                          const std::vector<int32_t>& seq_ids_wave,

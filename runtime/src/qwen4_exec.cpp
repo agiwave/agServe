@@ -312,8 +312,8 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     exec->gdn_state_stride_ = cfg.gdn_hv * cfg.gdn_s * cfg.gdn_s;
     exec->gdn_hist_stride_ = cfg.gdn_conv_dim * 3;
     exec->ple_hist_stride_ = cfg.hc_dim * 9;
-    exec->qsa_ord_.assign(static_cast<size_t>(cfg.n_layers), -1);
-    exec->gdn_ord_.assign(static_cast<size_t>(cfg.n_layers), -1);
+    exec->qsa_ord_.assign(model.layers.size(), -1);
+    exec->gdn_ord_.assign(model.layers.size(), -1);
     for (int l = 0; l < cfg.n_layers; ++l) {
         if (model.layers[static_cast<size_t>(l)].is_qsa) {
             exec->qsa_ord_[static_cast<size_t>(l)] = static_cast<int>(exec->qsa_layers_.size());
@@ -322,6 +322,13 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
             exec->gdn_ord_[static_cast<size_t>(l)] = static_cast<int>(exec->gdn_layers_.size());
             exec->gdn_layers_.push_back(l);
         }
+    }
+    // MTP block (appended at index cfg.n_layers) is a QSA layer with its own
+    // KV cache layer and indexer state, addressed by ordinal mtp_qsa_ord_.
+    if (model.has_mtp && model.layers.size() > static_cast<size_t>(cfg.n_layers)) {
+        exec->mtp_qsa_ord_ = static_cast<int>(exec->qsa_layers_.size());
+        exec->qsa_ord_[static_cast<size_t>(cfg.n_layers)] = exec->mtp_qsa_ord_;
+        exec->qsa_layers_.push_back(cfg.n_layers);
     }
 
     int M = max_tokens;
@@ -423,6 +430,16 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * D, &w.ple_val)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gv)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gvn)).ok()) return st;
+
+    // MTP draft single-row scratch (one row: 4 streams x hidden, norms, proj).
+    if (model.has_mtp) {
+        if (!(st = F(static_cast<size_t>(HC), &w.mtp_r)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(HC), &w.mtp_hn)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(D), &w.mtp_en)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(D), &w.mtp_e2)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(D), &w.mtp_h2)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(HC), &w.mtp_out)).ok()) return st;
+    }
 
     // Split-K partials for dense GEMMs only need a few times the GEMM output
     // size; cap the buffer so large max_tokens settings stay bounded.
@@ -583,6 +600,135 @@ Status Qwen4Executor::RunPle(int m, int n_batch_seqs, const Q4Layer& lw) {
     if (!st.ok()) return st;
     args.kind = 2;
     return CallOp(0, OpCode::kPerLayerEmbedding, &args);
+}
+
+Status Qwen4Executor::RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
+                                 const std::vector<int32_t>& block_table_host,
+                                 const DeviceBuffer* r_row, std::vector<float>* logits_out) {
+    const Qwen4Config& cfg = model_.cfg;
+    if (!model_.has_mtp || mtp_qsa_ord_ < 0 ||
+        model_.layers.size() <= static_cast<size_t>(cfg.n_layers)) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP block not loaded");
+    }
+    if (r_row == nullptr || logits_out == nullptr) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP null argument");
+    }
+    const Q4Layer& lw = model_.layers[static_cast<size_t>(cfg.n_layers)];
+    Workspace& w = ws_[0];
+    const int D = cfg.hidden;
+    const int HC = cfg.hc_dim;
+
+    // en = RMSNorm(embed[token]; mtp_enorm)
+    int32_t tok = token;
+    AGSERVE_RETURN_IF_ERROR(w.tokens->Upload(&tok, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(RunEmbed(1, *w.tokens, w.x.get()));
+    const DeviceBuffer* en_w = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, model_.mtp_enorm, &en_w));
+    core::RMSNormArgs rn;
+    rn.x = w.x->handle();
+    rn.weight = en_w->handle();
+    rn.y = w.mtp_en->handle();
+    rn.rows = 1;
+    rn.dim = D;
+    rn.eps = cfg.eps;
+    AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kRMSNorm, &rn));
+
+    // hn = RMSNorm over the flat 4-stream residual (one group of hc_dim)
+    const DeviceBuffer* hn_w = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, model_.mtp_hnorm, &hn_w));
+    rn.x = r_row->handle();
+    rn.weight = hn_w->handle();
+    rn.y = w.mtp_hn->handle();
+    rn.dim = HC;
+    AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kRMSNorm, &rn));
+
+    // e2 = fc_embedding @ en
+    AGSERVE_RETURN_IF_ERROR(RunGemm(1, D, D, model_.mtp_fc_emb, *w.mtp_en, w.mtp_e2.get()));
+
+    // Rm_c = fc_hidden @ hn_c + e2  (four streams, stored in w.h row 0)
+    for (int c = 0; c < cfg.hc; ++c) {
+        auto hn_c = w.mtp_hn->View(static_cast<size_t>(c) * D * sizeof(float),
+                                   static_cast<size_t>(D) * sizeof(float));
+        auto rm_c = w.h->View(static_cast<size_t>(c) * D * sizeof(float),
+                              static_cast<size_t>(D) * sizeof(float));
+        if (!hn_c || !rm_c) {
+            return Status::Error(StatusCode::kInternal, "Qwen4 MTP stream view failed");
+        }
+        AGSERVE_RETURN_IF_ERROR(RunGemm(1, D, D, model_.mtp_fc_hid, *hn_c, w.mtp_h2.get()));
+        core::AddArgs ad;
+        ad.a = w.mtp_h2->handle();
+        ad.b = w.mtp_e2->handle();
+        ad.out = rm_c->handle();
+        ad.n = D;
+        AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kAdd, &ad));
+    }
+
+    // Upload the single-row batch metadata for the MTP QSA layer.
+    AGSERVE_RETURN_IF_ERROR(w.positions->Upload(&pos, sizeof(int32_t)));
+    int32_t zero = 0, one = 1;
+    AGSERVE_RETURN_IF_ERROR(w.seq_ids->Upload(&zero, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.token_state_slot->Upload(&state_slot, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.token_local->Upload(&zero, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.seq_state_slot->Upload(&state_slot, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.seq_tok_start->Upload(&zero, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.seq_tok_count->Upload(&one, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.block_table->Upload(
+        block_table_host.data(), block_table_host.size() * sizeof(int32_t)));
+
+    // Attention sub-layer + QSA + inject.
+    AGSERVE_RETURN_IF_ERROR(RunHcSub(1, lw.hc_attn_norm, lw.hc_attn_down,
+                                     lw.hc_attn_inject, lw.hc_attn_up, w.y.get()));
+    AGSERVE_RETURN_IF_ERROR(RunQsa(mtp_qsa_ord_, 1, 1));
+    AGSERVE_RETURN_IF_ERROR(RunHcInject(1, w.h.get(), *w.mixer_out));
+
+    // FFN sub-layer + MoE + inject.
+    AGSERVE_RETURN_IF_ERROR(RunHcSub(1, lw.hc_ffn_norm, lw.hc_ffn_down,
+                                     lw.hc_ffn_inject, lw.hc_ffn_up, w.y.get()));
+    AGSERVE_RETURN_IF_ERROR(RunMoe(1, lw));
+    AGSERVE_RETURN_IF_ERROR(RunHcInject(1, w.h.get(), *w.mixer_out));
+
+    // Keep the MTP residual for chained draft steps.
+    {
+        auto hrow = w.h->View(0, static_cast<size_t>(HC) * sizeof(float));
+        if (!hrow) return Status::Error(StatusCode::kInternal, "Qwen4 MTP residual view failed");
+        AGSERVE_RETURN_IF_ERROR(w.mtp_out->CopyFrom(*hrow, static_cast<size_t>(HC) * sizeof(float)));
+    }
+
+    // logits = lm_head(final hyper_connection_mixer(Rm))
+    Q4Tensor empty;
+    AGSERVE_RETURN_IF_ERROR(RunHcSub(1, model_.mtp_hc_head_norm, model_.mtp_hc_head_down,
+                                     empty, model_.mtp_hc_head_up, w.y.get()));
+    AGSERVE_RETURN_IF_ERROR(RunGemm(1, cfg.vocab, D, model_.output, *w.y, w.logits.get()));
+
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    logits_out->resize(static_cast<size_t>(cfg.vocab));
+    return w.logits->Download(logits_out->data(), static_cast<size_t>(cfg.vocab) * sizeof(float));
+}
+
+core::Status Qwen4Executor::MtpDraft(int32_t token, int32_t pos, int32_t state_slot,
+                                     const std::vector<int32_t>& block_table_host,
+                                     int row_in_h, std::vector<float>* logits_out) {
+    const int HC = model_.cfg.hc_dim;
+    if (row_in_h < 0 || row_in_h >= max_tokens_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP row out of range");
+    }
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    auto row = ws_[0].h->View(static_cast<size_t>(row_in_h) * HC * sizeof(float),
+                              static_cast<size_t>(HC) * sizeof(float));
+    if (!row) return Status::Error(StatusCode::kInternal, "Qwen4 MTP row view failed");
+    // Copy the target residual out before the MTP step overwrites ws_[0].h.
+    Status st = ws_[0].mtp_r->CopyFrom(*row, static_cast<size_t>(HC) * sizeof(float));
+    if (!st.ok()) return st;
+    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_r.get(), logits_out);
+}
+
+core::Status Qwen4Executor::MtpDraftChain(int32_t token, int32_t pos, int32_t state_slot,
+                                          const std::vector<int32_t>& block_table_host,
+                                          std::vector<float>* logits_out) {
+    if (!ws_[0].mtp_out) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP not allocated");
+    }
+    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_out.get(), logits_out);
 }
 
 Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down,
