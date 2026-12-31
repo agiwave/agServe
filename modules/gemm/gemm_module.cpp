@@ -1893,6 +1893,11 @@ void ags_linear_q8_0_dp4a_tiled(int M, int N, int K, unsigned char* Xq, float* X
 // split into four independent length-2 sdot4 chains to hide instruction
 // latency while keeping VGPR use low enough for four resident blocks per CU.
 ACE_KERNEL(ags_linear_q8_0_dp4a_tiled4,
+unsigned int ags_q8_cw_u32(unsigned int a, unsigned int b, int mis) {
+    unsigned int r = (a >> 16) | (b << 16);
+    if (mis != 0) r = b;
+    return r;
+}
 void ags_linear_q8_0_dp4a_tiled4(int M, int N, int K, unsigned int* Xq, float* Xs,
                                  unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
     ACE_SHARED(unsigned int, Wsh, 1024);
@@ -1942,64 +1947,86 @@ void ags_linear_q8_0_dp4a_tiled4(int M, int N, int K, unsigned int* Xq, float* X
                 int total_bytes = N * nb * 34;
                 if (al + 48 <= total_bytes) {
                     int sh = bo - al;
-                    int hb = sh & 3;
-                    int q = sh >> 2;
-                    unsigned int u0; unsigned int u1; unsigned int u2; unsigned int u3;
-                    unsigned int u4; unsigned int u5; unsigned int u6; unsigned int u7;
-                    unsigned int u8; unsigned int u9; unsigned int u10; unsigned int u11;
+                    int qw = sh >> 2;
+                    int mis = sh & 2;
+                    unsigned int u0;
+                    unsigned int u1;
+                    unsigned int u2;
+                    unsigned int u3;
+                    unsigned int u4;
+                    unsigned int u5;
+                    unsigned int u6;
+                    unsigned int u7;
+                    unsigned int u8;
+                    unsigned int u9;
+                    unsigned int u10;
+                    unsigned int u11;
+                    unsigned int t0;
+                    unsigned int t1;
+                    unsigned int t2;
+                    unsigned int t3;
+                    unsigned int t4;
+                    unsigned int t5;
+                    unsigned int t6;
+                    unsigned int t7;
+                    unsigned int t8;
                     k_vload4u_a(Wq, al >> 4, u0, u1, u2, u3);
                     k_vload4u_a(Wq, (al >> 4) + 1, u4, u5, u6, u7);
                     k_vload4u_a(Wq, (al >> 4) + 2, u8, u9, u10, u11);
-                    unsigned int t0; unsigned int t1; unsigned int t2; unsigned int t3;
-                    unsigned int t4; unsigned int t5; unsigned int t6; unsigned int t7;
-                    unsigned int t8; unsigned int t9; unsigned int t10;
-                    if (q == 0) { t0=u0; t1=u1; t2=u2; t3=u3; t4=u4; t5=u5; t6=u6; t7=u7; t8=u8; t9=u9; t10=u10; }
-                    else if (q == 1) { t0=u1; t1=u2; t2=u3; t3=u4; t4=u5; t5=u6; t6=u7; t7=u8; t8=u9; t9=u10; t10=u11; }
-                    else if (q == 2) { t0=u2; t1=u3; t2=u4; t3=u5; t4=u6; t5=u7; t6=u8; t7=u9; t8=u10; t9=u11; t10=u11; }
-                    else { t0=u3; t1=u4; t2=u5; t3=u6; t4=u7; t5=u8; t6=u9; t7=u10; t8=u11; t9=u11; t10=u11; }
-                    unsigned int h0 = (t0 & 65535u);
-                    if (hb != 0) h0 = (t0 >> 16);
-                    unsigned int h1 = (t0 >> 16);
-                    if (hb != 0) h1 = (t1 & 65535u);
-                    unsigned int h2 = (t1 & 65535u);
-                    if (hb != 0) h2 = (t1 >> 16);
-                    unsigned int h3 = (t1 >> 16);
-                    if (hb != 0) h3 = (t2 & 65535u);
-                    unsigned int h4 = (t2 & 65535u);
-                    if (hb != 0) h4 = (t2 >> 16);
-                    unsigned int h5 = (t2 >> 16);
-                    if (hb != 0) h5 = (t3 & 65535u);
-                    unsigned int h6 = (t3 & 65535u);
-                    if (hb != 0) h6 = (t3 >> 16);
-                    unsigned int h7 = (t3 >> 16);
-                    if (hb != 0) h7 = (t4 & 65535u);
-                    unsigned int h8 = (t4 & 65535u);
-                    if (hb != 0) h8 = (t4 >> 16);
-                    unsigned int h9 = (t4 >> 16);
-                    if (hb != 0) h9 = (t5 & 65535u);
-                    unsigned int h10 = (t5 & 65535u);
-                    if (hb != 0) h10 = (t5 >> 16);
-                    unsigned int h11 = (t5 >> 16);
-                    if (hb != 0) h11 = (t6 & 65535u);
-                    unsigned int h12 = (t6 & 65535u);
-                    if (hb != 0) h12 = (t6 >> 16);
-                    unsigned int h13 = (t6 >> 16);
-                    if (hb != 0) h13 = (t7 & 65535u);
-                    unsigned int h14 = (t7 & 65535u);
-                    if (hb != 0) h14 = (t7 >> 16);
-                    unsigned int h15 = (t7 >> 16);
-                    if (hb != 0) h15 = (t8 & 65535u);
-                    unsigned int h16 = (t8 & 65535u);
-                    if (hb != 0) h16 = (t8 >> 16);
-                    wsc = k_f16_to_f32((unsigned short)h0);
-                    w0 = h1 | (h2 << 16);
-                    w1 = h3 | (h4 << 16);
-                    w2 = h5 | (h6 << 16);
-                    w3 = h7 | (h8 << 16);
-                    w4 = h9 | (h10 << 16);
-                    w5 = h11 | (h12 << 16);
-                    w6 = h13 | (h14 << 16);
-                    w7 = h15 | (h16 << 16);
+                    t0 = u0;
+                    t1 = u1;
+                    t2 = u2;
+                    t3 = u3;
+                    t4 = u4;
+                    t5 = u5;
+                    t6 = u6;
+                    t7 = u7;
+                    t8 = u8;
+                    if (qw >= 1) {
+                        t0 = u1;
+                        t1 = u2;
+                        t2 = u3;
+                        t3 = u4;
+                        t4 = u5;
+                        t5 = u6;
+                        t6 = u7;
+                        t7 = u8;
+                        t8 = u9;
+                    }
+                    if (qw >= 2) {
+                        t0 = u2;
+                        t1 = u3;
+                        t2 = u4;
+                        t3 = u5;
+                        t4 = u6;
+                        t5 = u7;
+                        t6 = u8;
+                        t7 = u9;
+                        t8 = u10;
+                    }
+                    if (qw >= 3) {
+                        t0 = u3;
+                        t1 = u4;
+                        t2 = u5;
+                        t3 = u6;
+                        t4 = u7;
+                        t5 = u8;
+                        t6 = u9;
+                        t7 = u10;
+                        t8 = u11;
+                    }
+                    unsigned int hs;
+                    hs = t0 & 65535u;
+                    if (mis != 0) hs = t0 >> 16;
+                    wsc = k_f16_to_f32((unsigned short)hs);
+                    w0 = ags_q8_cw_u32(t0, t1, mis);
+                    w1 = ags_q8_cw_u32(t1, t2, mis);
+                    w2 = ags_q8_cw_u32(t2, t3, mis);
+                    w3 = ags_q8_cw_u32(t3, t4, mis);
+                    w4 = ags_q8_cw_u32(t4, t5, mis);
+                    w5 = ags_q8_cw_u32(t5, t6, mis);
+                    w6 = ags_q8_cw_u32(t6, t7, mis);
+                    w7 = ags_q8_cw_u32(t7, t8, mis);
                 } else {
                     int off = bo;
                     wsc = k_f16_to_f32((unsigned short)(int(Wq[off]) | (int(Wq[off + 1]) << 8)));
@@ -2086,23 +2113,23 @@ void ags_linear_q8_0_dp4a_tiled4(int M, int N, int K, unsigned int* Xq, float* X
                 k_vload4u_a(Xsh, xb + 64, x4, x5, x6, x7);
                 float xs = Xsc[sb * 64 + tok];
                 int a0 = k_dot4_i8((int)x0, (int)w00, 0);
-                int a1 = k_dot4_i8((int)x2, (int)w02, 0);
-                int a2 = k_dot4_i8((int)x4, (int)w04, 0);
-                int a3 = k_dot4_i8((int)x6, (int)w06, 0);
                 a0 = k_dot4_i8((int)x1, (int)w01, a0);
-                a1 = k_dot4_i8((int)x3, (int)w03, a1);
-                a2 = k_dot4_i8((int)x5, (int)w05, a2);
-                a3 = k_dot4_i8((int)x7, (int)w07, a3);
-                float d0 = (float)((a0 + a1) + (a2 + a3));
+                a0 = k_dot4_i8((int)x2, (int)w02, a0);
+                a0 = k_dot4_i8((int)x3, (int)w03, a0);
+                a0 = k_dot4_i8((int)x4, (int)w04, a0);
+                a0 = k_dot4_i8((int)x5, (int)w05, a0);
+                a0 = k_dot4_i8((int)x6, (int)w06, a0);
+                a0 = k_dot4_i8((int)x7, (int)w07, a0);
+                float d0 = (float)a0;
                 int b0 = k_dot4_i8((int)x0, (int)w10, 0);
-                int b1 = k_dot4_i8((int)x2, (int)w12, 0);
-                int b2 = k_dot4_i8((int)x4, (int)w14, 0);
-                int b3 = k_dot4_i8((int)x6, (int)w16, 0);
                 b0 = k_dot4_i8((int)x1, (int)w11, b0);
-                b1 = k_dot4_i8((int)x3, (int)w13, b1);
-                b2 = k_dot4_i8((int)x5, (int)w15, b2);
-                b3 = k_dot4_i8((int)x7, (int)w17, b3);
-                float d1 = (float)((b0 + b1) + (b2 + b3));
+                b0 = k_dot4_i8((int)x2, (int)w12, b0);
+                b0 = k_dot4_i8((int)x3, (int)w13, b0);
+                b0 = k_dot4_i8((int)x4, (int)w14, b0);
+                b0 = k_dot4_i8((int)x5, (int)w15, b0);
+                b0 = k_dot4_i8((int)x6, (int)w16, b0);
+                b0 = k_dot4_i8((int)x7, (int)w17, b0);
+                float d1 = (float)b0;
                 acc0[q] += (xs * ws0) * d0;
                 acc1[q] += (xs * ws1) * d1;
             }
