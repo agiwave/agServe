@@ -6,3 +6,5 @@ apps/console/dist/
 .DS_Store
 */__pycache__/
 tmp/
+
+.rocprofv3/
