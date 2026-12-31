@@ -106,6 +106,12 @@ struct ModelLoadOverrides {
     int32_t kv_blocks = -1;
     int32_t max_sequences = -1;
     int32_t max_batch_tokens = -1;
+    // Per-model Qwen4 inference options (empty/<0 = inherit server defaults).
+    std::string vision_mmproj;
+    std::string draft;
+    std::string dflash2_pack;
+    int32_t spec_tokens = -1;
+    float draft_conf = -1.0f;
 };
 
 struct DiscoveredModel {

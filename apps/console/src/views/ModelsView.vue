@@ -41,6 +41,8 @@
               <td>
                 <div><span class="tag">{{ m.info.arch }}</span></div>
                 <div class="sub">{{ placementLabel(m.info.placement) }} · rope {{ m.info.rope_mode }}</div>
+                <div class="sub">{{ runtimeLabel(m.info) }}</div>
+                <div v-if="m.info.vision_mmproj" class="sub mono" :title="m.info.vision_mmproj">mmproj: {{ baseName(m.info.vision_mmproj) }}</div>
               </td>
               <td class="small-text">
                 <div>{{ m.info.n_layers }} 层 · h{{ m.info.hidden_size }} · ffn{{ m.info.intermediate_size }}</div>
@@ -156,6 +158,32 @@
               <input class="input" v-model.number="form.max_sequences" type="number" min="1" placeholder="默认 8" />
             </div>
           </div>
+          <div class="form-grid">
+            <div class="field">
+              <label>草稿模式 <span class="hint">Qwen4 投机解码</span></label>
+              <select class="select" v-model="form.draft">
+                <option value="">沿用默认</option>
+                <option value="mtp">mtp MTP 草稿层</option>
+                <option value="dflash2">dflash2 DFlash2 草稿</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>草稿 token 数 <span class="hint">--spec</span></label>
+              <input class="input" v-model.number="form.spec" type="number" min="0" max="31" placeholder="默认 0；dflash2 默认 6" />
+            </div>
+            <div class="field">
+              <label>dflash2 pack 路径 <span class="hint">draft=dflash2 时必填</span></label>
+              <input class="input" v-model.trim="form.dflash2_pack" placeholder="沿用启动参数 / 必填" />
+            </div>
+            <div class="field">
+              <label>dflash2 置信度阈值 <span class="hint">--draft-conf</span></label>
+              <input class="input" v-model.number="form.draft_conf" type="number" min="0" max="1" step="0.05" placeholder="默认 0.35" />
+            </div>
+            <div class="field">
+              <label>视觉投影器 mmproj <span class="hint">Qwen4 多模态</span></label>
+              <input class="input" v-model.trim="form.vision_mmproj" placeholder="沿用启动参数；填写后启用图像输入" />
+            </div>
+          </div>
           <div class="form-actions">
             <button class="btn accent" :disabled="!form.path || loading" @click="loadManual">
               <span v-if="loading" class="spinner"></span>{{ loading ? '加载中…' : '加载模型' }}
@@ -188,6 +216,11 @@ const form = reactive({
   context: '',
   kv_blocks: '',
   max_sequences: '',
+  draft: '',
+  spec: '',
+  dflash2_pack: '',
+  draft_conf: '',
+  vision_mmproj: '',
 })
 
 async function reload() {
@@ -230,11 +263,21 @@ async function loadManual() {
   for (const key of ['context', 'kv_blocks', 'max_sequences']) {
     if (form[key] !== '' && Number(form[key]) > 0) payload[key] = Number(form[key])
   }
+  if (form.draft) payload.draft = form.draft
+  if (form.spec !== '' && Number(form.spec) >= 0) payload.spec = Number(form.spec)
+  if (form.dflash2_pack) payload.dflash2_pack = form.dflash2_pack
+  if (form.draft_conf !== '' && Number(form.draft_conf) >= 0) payload.draft_conf = Number(form.draft_conf)
+  if (form.vision_mmproj) payload.vision_mmproj = form.vision_mmproj
   try {
     const res = await loadModel(payload)
     notify(true, `模型 ${res.model?.id || form.path} 加载成功`)
     form.path = ''
     form.id = ''
+    form.dflash2_pack = ''
+    form.vision_mmproj = ''
+    form.draft = ''
+    form.spec = ''
+    form.draft_conf = ''
     await reload()
   } catch (e) {
     notify(false, `加载失败：${e.message}`)
@@ -272,6 +315,20 @@ async function unload(id) {
 function placementLabel(p) {
   const map = { single: '单设备', layer_pipeline: '分层流水线', tensor_shard: '张量分片' }
   return map[p] || p
+}
+
+function runtimeLabel(info) {
+  if (!info) return ''
+  const mode = info.draft || 'mtp'
+  if (mode === 'dflash2') return `dflash2 spec ${info.spec_tokens ?? 0} · conf ${info.draft_conf ?? 0}`
+  if (info.spec_tokens > 0) return `mtp spec ${info.spec_tokens}`
+  return '投机解码关闭'
+}
+
+function baseName(path) {
+  if (!path) return ''
+  const parts = String(path).split(/[\\/]/)
+  return parts[parts.length - 1] || path
 }
 
 onMounted(reload)

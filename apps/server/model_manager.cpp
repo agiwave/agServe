@@ -287,6 +287,32 @@ Status ModelManager::LoadModel(const std::string& id_in, const std::string& path
     if (overrides.kv_blocks > 0) opts.kv_blocks = overrides.kv_blocks;
     if (overrides.max_sequences > 0) opts.max_sequences = overrides.max_sequences;
     if (overrides.max_batch_tokens > 0) opts.max_batch_tokens = overrides.max_batch_tokens;
+    if (!overrides.vision_mmproj.empty()) opts.vision_mmproj = overrides.vision_mmproj;
+    if (!overrides.draft.empty()) opts.draft = overrides.draft;
+    if (!overrides.dflash2_pack.empty()) opts.dflash2_pack = overrides.dflash2_pack;
+    if (overrides.spec_tokens >= 0) opts.spec_tokens = overrides.spec_tokens;
+    if (overrides.draft_conf >= 0.0f) opts.dflash_conf = overrides.draft_conf;
+    if (opts.draft.empty()) opts.draft = "mtp";
+    if (opts.draft != "mtp" && opts.draft != "dflash2") {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "invalid draft mode: " + opts.draft +
+                                 " (expected mtp or dflash2)");
+    }
+    if (opts.spec_tokens < 0 || opts.spec_tokens > 31) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "spec_tokens must be between 0 and 31");
+    }
+    if (opts.dflash_conf < 0.0f || opts.dflash_conf > 1.0f) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "draft_conf must be between 0.0 and 1.0");
+    }
+    if (opts.draft == "dflash2") {
+        if (opts.dflash2_pack.empty()) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "dflash2 drafting requires dflash2_pack");
+        }
+        if (opts.spec_tokens == 0) opts.spec_tokens = 6;
+    }
 
     auto engine_res = Engine::Create(opts);
     if (!engine_res.ok()) return engine_res.status();

@@ -312,6 +312,11 @@ Json EngineInfoToJson(const agserve::runtime::EngineModelInfo& info) {
     j.Set("max_batch_tokens", info.max_batch_tokens);
     j.Set("max_sequences", info.max_sequences);
     j.Set("rope_mode", info.rope_mode);
+    j.Set("spec_tokens", info.spec_tokens);
+    j.Set("draft", info.draft);
+    j.Set("dflash2_pack", info.dflash2_pack);
+    j.Set("draft_conf", info.draft_conf);
+    j.Set("vision_mmproj", info.vision_mmproj);
     Json mods = Json::Array();
     for (const auto& m : info.modules) mods.Push(m);
     j.Set("modules", std::move(mods));

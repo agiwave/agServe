@@ -86,7 +86,7 @@ POST /v1/chat/completions
 |---|---|---|
 | GET | `/api/admin/overview` | 聚合：`service`、`http`、`requests`、`models`、`default_model`、`kv_cache`、`devices`、`modules`、`history` |
 | GET | `/api/admin/models` | 已加载模型（含完整 `info` 与 `stats`）、`discovered` 扫描结果、`model_dirs`、`default_model` |
-| POST | `/api/admin/models/load` | 加载模型：`{path, id?, devices?, placement?, context?/context_length?, kv_blocks?, kv_block_size?, max_sequences?, max_batch_tokens?}`；返回 `{ok:true, model}` |
+| POST | `/api/admin/models/load` | 加载模型：`{path, id?, devices?, placement?, context?/context_length?, kv_blocks?, kv_block_size?, max_sequences?, max_batch_tokens?, vision_mmproj?/mmproj?, draft?, spec?/spec_tokens?, dflash2_pack?, draft_conf?}`；返回 `{ok:true, model}` |
 | POST | `/api/admin/models/unload` | 卸载非默认模型：`{id}`；默认模型拒绝卸载 |
 | POST | `/api/admin/models/default` | 切换默认模型：`{id}` |
 | GET | `/api/admin/metrics` | `requests` 汇总、`http` 计数与逐路由计数、`per_model`、`history` |
@@ -97,6 +97,8 @@ POST /v1/chat/completions
 | GET | `/api/admin/kv` | 各模型分页 KV：`blocks`、`used`、`block_size`、`utilization` 与总计 |
 | GET | `/health`（别名 `/healthz`、`/readyz`） | 健康检查：`status`、`service`、`version`、`uptime_seconds`、`models_loaded`、`models[]` |
 | GET | `/metrics` | Prometheus 文本格式指标 |
+
+- 按模型推理配置（Qwen4）：`/api/admin/models/load` 支持在加载时覆盖 `vision_mmproj`（别名 `mmproj`，视觉投影器 GGUF）、`draft`（`mtp`/`dflash2`）、`spec`/`spec_tokens`（草稿 token 数 0–31）、`dflash2_pack`（`draft=dflash2` 时必填）、`draft_conf`（0–1，默认 0.35）；不传则继承服务启动参数。`draft` 非法、`draft=dflash2` 缺少 `dflash2_pack`、`spec` 越界或 `draft_conf` 越界会在加载前返回 400。模型列表/详情中的 `info` 会回显解析后的 `spec_tokens`、`draft`、`dflash2_pack`、`draft_conf`、`vision_mmproj`。加载/卸载/切换默认与 `devices`/`placement` 等配置在控制台「模型」页同样可操作。
 
 Prometheus 指标（前缀 `agserve_`）：
 

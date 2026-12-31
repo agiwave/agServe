@@ -272,6 +272,12 @@ def main():
               str(req_stats))
         check(len(ov.get("history") or []) >= 1, "overview includes metrics history samples")
 
+        status, mlist = http_json("GET", base + "/api/admin/models")
+        minfo = ((mlist.get("models") or [{}])[0].get("info") or {})
+        check(status == 200 and all(k in minfo for k in
+              ("draft", "spec_tokens", "dflash2_pack", "draft_conf", "vision_mmproj")),
+              "admin models info exposes per-model runtime options", str(minfo)[:300])
+
         status, rq = http_json("GET", base + "/api/admin/requests?limit=20")
         check(status == 200 and len(rq.get("recent") or []) >= 6, "admin requests records history")
         check(all(r.get("status") == "ok" for r in (rq.get("recent") or [])),
@@ -313,6 +319,20 @@ def main():
         check(status in (400, 404) and "error" in err, "unknown model yields OpenAI error object", str(err))
         status, err = http_json("GET", base + "/v1/nope")
         check(status == 404 and "error" in err, "unknown API path yields 404 error")
+        model_abs = os.path.abspath(args.model)
+        status, err = http_json("POST", base + "/api/admin/models/load", {
+            "path": model_abs, "id": "bad-draft", "draft": "bogus",
+        })
+        check(status == 400 and "invalid draft" in str(err), "load rejects invalid draft mode", str(err))
+        status, err = http_json("POST", base + "/api/admin/models/load", {
+            "path": model_abs, "id": "bad-df2", "draft": "dflash2",
+        })
+        check(status == 400 and "dflash2_pack" in str(err),
+              "load rejects dflash2 without pack", str(err))
+        status, err = http_json("POST", base + "/api/admin/models/load", {
+            "path": model_abs, "id": "bad-spec", "spec": 99,
+        })
+        check(status == 400 and "spec_tokens" in str(err), "load rejects out-of-range spec", str(err))
     finally:
         try:
             proc.send_signal(signal.SIGTERM)

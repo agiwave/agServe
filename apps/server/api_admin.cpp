@@ -192,7 +192,7 @@ void HandleLoad(ApiContext& ctx, HttpExchange& ex) {
         return;
     }
     ModelLoadOverrides ov;
-    ov.devices = body.Get("devices").StringOr("");
+    ov.devices = body.Get("devices").StringOr(body.Get("device").StringOr(""));
     ov.placement = body.Get("placement").StringOr("");
     if (body.Get("context").is_number()) ov.context_length = body.Get("context").AsInt32(-1);
     else if (body.Get("context_length").is_number()) {
@@ -203,6 +203,17 @@ void HandleLoad(ApiContext& ctx, HttpExchange& ex) {
     if (body.Get("max_sequences").is_number()) ov.max_sequences = body.Get("max_sequences").AsInt32(-1);
     if (body.Get("max_batch_tokens").is_number()) {
         ov.max_batch_tokens = body.Get("max_batch_tokens").AsInt32(-1);
+    }
+    // Per-model Qwen4 inference options: MTP/dflash2 drafting and mmproj.
+    ov.vision_mmproj = body.Get("vision_mmproj").StringOr(body.Get("mmproj").StringOr(""));
+    ov.draft = body.Get("draft").StringOr("");
+    ov.dflash2_pack = body.Get("dflash2_pack").StringOr("");
+    if (body.Get("spec").is_number()) ov.spec_tokens = body.Get("spec").AsInt32(-1);
+    else if (body.Get("spec_tokens").is_number()) {
+        ov.spec_tokens = body.Get("spec_tokens").AsInt32(-1);
+    }
+    if (body.Get("draft_conf").is_number()) {
+        ov.draft_conf = static_cast<float>(body.Get("draft_conf").AsDouble(0.35));
     }
     agserve::core::Status st =
         ctx.models->LoadModel(body.Get("id").StringOr(""), body.Get("path").AsString(), ov);

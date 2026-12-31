@@ -2049,6 +2049,11 @@ EngineModelInfo Engine::Info() const {
     info.max_batch_tokens = impl_->max_tokens;
     info.max_sequences = impl_->max_seqs;
     info.rope_mode = cfg.rope_mode;
+    info.spec_tokens = impl_->opts.spec_tokens;
+    info.draft = impl_->opts.draft;
+    info.dflash2_pack = impl_->opts.dflash2_pack;
+    info.draft_conf = impl_->opts.dflash_conf;
+    info.vision_mmproj = impl_->opts.vision_mmproj;
     for (const auto& mod : core::ModuleRegistry::Instance().DescribeAll()) {
         info.modules.push_back(mod.name);
     }

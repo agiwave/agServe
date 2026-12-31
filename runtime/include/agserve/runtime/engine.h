@@ -113,6 +113,13 @@ struct EngineModelInfo {
     int32_t max_batch_tokens = 0;
     int32_t max_sequences = 0;
     int32_t rope_mode = 0;
+    // Runtime inference configuration (Qwen4 MTP/dflash2 speculative decoding
+    // and multimodal vision projector), resolved after startup/load options.
+    int32_t spec_tokens = 0;
+    std::string draft = "mtp";
+    std::string dflash2_pack;
+    float draft_conf = 0.35f;
+    std::string vision_mmproj;
     std::vector<std::string> modules;
 };
 
