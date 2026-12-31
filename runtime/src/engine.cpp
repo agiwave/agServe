@@ -1860,7 +1860,7 @@ Status Engine::Impl::Step() {
         // prefill chunk using the target residuals captured in the wave. The
         // last prompt token's MTP position is written on the first decode step
         // once the sampled token is known.
-        if (q4_exec && q4_exec->has_mtp() && !dflash) {
+        if (q4_exec && q4_exec->has_mtp() && !dflash && opts.spec_tokens > 0) {
             bool any_mtp = false;
             for (const auto& c : chosen) {
                 if (!c.is_prefill) continue;
