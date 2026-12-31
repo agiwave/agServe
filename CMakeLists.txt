@@ -88,6 +88,7 @@ set(AGSERVE_MODULE_SOURCES
     modules/sparse_attention/sparse_attention_module.cpp
     modules/mixture_of_experts/mixture_of_experts_module.cpp
     modules/per_layer_embedding/per_layer_embedding_module.cpp
+    modules/dflash2/dflash2_module.cpp
 )
 
 add_library(agserve_modules STATIC ${AGSERVE_MODULE_SOURCES})
@@ -111,6 +112,7 @@ add_library(agserve_runtime SHARED
     runtime/src/engine.cpp
     runtime/src/qwen4.cpp
     runtime/src/qwen4_exec.cpp
+    runtime/src/dflash2.cpp
 )
 target_include_directories(agserve_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"

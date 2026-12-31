@@ -23,6 +23,7 @@
 #include "agserve/core/module.h"
 #include "agserve/core/op.h"
 #include "agserve/core/registry.h"
+#include "dflash2.h"
 #include "kv_cache.h"
 #include "model.h"
 #include "qwen4.h"
@@ -169,6 +170,7 @@ struct Engine::Impl {
     std::unique_ptr<Qwen4Model> q4_model;
     std::unique_ptr<Qwen4KvCache> q4_kv;
     std::unique_ptr<Qwen4Executor> q4_exec;
+    std::unique_ptr<Dflash2Drafter> dflash;
     std::vector<Qwen4SlotState> q4_slots;
     std::vector<int> q4_free_slots;
     std::vector<Workspace> ws;
@@ -240,6 +242,7 @@ struct Engine::Impl {
     uint64_t Submit(const GenerateRequest& req, const GenerationConfig& cfg, TokenCallback cb);
     Status Step();
     Status StepSpeculative(SequenceState& seq, int max_drafts);
+    Status StepSpeculativeDflash(SequenceState& seq, int max_drafts);
     bool AppendGeneratedToken(SequenceState& seq, int32_t tok);
     Status RunUntilIdle();
     bool EnsureBlocks(SequenceState& seq, int end_pos);
@@ -253,6 +256,17 @@ Status Engine::Impl::Init(const EngineOptions& options) {
     }
     if (opts.spec_tokens < 0) opts.spec_tokens = 0;
     if (opts.spec_tokens > 31) opts.spec_tokens = 31;
+    if (const char* draft_env = std::getenv("AGSERVE_DRAFT")) opts.draft = draft_env;
+    if (const char* pack_env = std::getenv("AGSERVE_DFLASH2_PACK")) opts.dflash2_pack = pack_env;
+    if (const char* conf_env = std::getenv("AGSERVE_DRAFT_CONF")) {
+        opts.dflash_conf = static_cast<float>(std::atof(conf_env));
+    }
+    if (opts.draft.empty()) opts.draft = "mtp";
+    if (opts.draft != "mtp" && opts.draft != "dflash2") {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "invalid draft mode: " + opts.draft + " (expected mtp or dflash2)");
+    }
+    if (opts.draft == "dflash2" && opts.spec_tokens <= 0) opts.spec_tokens = 6;
     AceRuntime& rt = AceRuntime::Instance();
     if (rt.devices().empty()) {
         return Status::Error(StatusCode::kBackendError, "AgCompute reported no devices");
@@ -372,12 +386,28 @@ Status Engine::Impl::Init(const EngineOptions& options) {
                                               max_blocks_per_seq, kv_block_size, *q4_kv);
         if (!exec_res.ok()) return exec_res.status();
         q4_exec = std::move(exec_res.value());
+        if (opts.draft == "dflash2") {
+            if (opts.dflash2_pack.empty()) {
+                return Status::Error(StatusCode::kInvalidArgument,
+                                     "dflash2 drafting requires --dflash2-pack PATH");
+            }
+            auto dr = Dflash2Drafter::Create(opts.dflash2_pack, *devices[0], *q4_exec,
+                                             max_seqs, opts.dflash_conf);
+            if (!dr.ok()) return dr.status();
+            dflash = std::move(dr.value());
+            Status tst = q4_exec->EnableTapCapture(dflash->tap_layers());
+            if (!tst.ok()) return tst;
+        }
         q4_slots.resize(static_cast<size_t>(max_seqs));
         q4_free_slots.resize(static_cast<size_t>(max_seqs));
         for (int i = 0; i < max_seqs; ++i) q4_free_slots[static_cast<size_t>(i)] = i;
         return Status::Ok();
     }
 
+    if (opts.draft == "dflash2") {
+        return Status::Error(StatusCode::kUnsupported,
+                             "dflash2 drafting requires a Qwen4 model");
+    }
     auto model_result = Model::Load(opts.model_path, devices, placement, opts.context_length,
                                     opts.verbose);
     if (!model_result.ok()) return model_result.status();
@@ -1124,6 +1154,7 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
     seq.blocks.clear();
     if (q4_exec && seq.q4_slot >= 0) {
         q4_exec->ResetSlot(seq.q4_slot);
+        if (dflash) dflash->ResetSlot(seq.q4_slot);
         q4_slots[static_cast<size_t>(seq.q4_slot)] = Qwen4SlotState{};
         q4_slots[static_cast<size_t>(seq.q4_slot)].in_use = false;
         q4_free_slots.push_back(seq.q4_slot);
@@ -1318,6 +1349,137 @@ Status Engine::Impl::StepSpeculative(SequenceState& seq, int max_drafts) {
     return Status::Ok();
 }
 
+Status Engine::Impl::StepSpeculativeDflash(SequenceState& seq, int max_drafts) {
+    if (!q4_exec || !dflash) return Status::Ok();
+    const int slot = seq.q4_slot;
+    if (slot < 0) return Status::Ok();
+    const int pos = seq.kv_len;
+    if (pos >= max_positions) {
+        seq.finished = true;
+        seq.finish_reason = 0;
+        FinishSequence(seq);
+        return Status::Ok();
+    }
+    int W = max_drafts;
+    if (W > dflash->max_drafts()) W = dflash->max_drafts();
+    if (W > max_tokens - 1) W = max_tokens - 1;
+    if (W < 0) W = 0;
+    if (pos + 1 + W > max_positions) W = max_positions - pos - 1;
+    if (W < 0) W = 0;
+    while (W > 0 && !EnsureBlocks(seq, pos + 1 + W)) --W;
+    if (!EnsureBlocks(seq, pos + 1)) {
+        seq.finished = true;
+        seq.finish_reason = 0;
+        FinishSequence(seq);
+        return Status::Ok();
+    }
+    std::vector<int32_t> bt(static_cast<size_t>(max_blocks_per_seq), 0);
+    for (size_t b = 0; b < seq.blocks.size() && b < static_cast<size_t>(max_blocks_per_seq); ++b) {
+        bt[b] = seq.blocks[b];
+    }
+    const int32_t t0 = seq.pending_token;
+    const std::array<int32_t, 2> saved_ple = q4_slots[static_cast<size_t>(slot)].ple_ctx;
+    AGSERVE_RETURN_IF_ERROR(q4_exec->SnapshotSlot(slot));
+
+    // Draft W tokens with the DFlash2 block drafter. `D` is the number of
+    // tokens actually drafted (may be shorter when the selector confidence
+    // falls below the threshold).
+    std::vector<int32_t> drafts;
+    std::vector<float> probs;
+    AGSERVE_RETURN_IF_ERROR(dflash->Draft(slot, t0, pos, W, &drafts, &probs));
+    const int D = static_cast<int>(drafts.size());
+
+    std::vector<int32_t> vtoks;
+    vtoks.reserve(static_cast<size_t>(D + 1));
+    vtoks.push_back(t0);
+    for (int32_t d : drafts) vtoks.push_back(d);
+    std::vector<int32_t> vpos(static_cast<size_t>(D + 1));
+    std::vector<int32_t> vseq(static_cast<size_t>(D + 1), 0);
+    std::vector<int32_t> vslots(static_cast<size_t>(D + 1), slot);
+    std::vector<int32_t> vsample(static_cast<size_t>(D + 1));
+    for (int j = 0; j <= D; ++j) {
+        vpos[static_cast<size_t>(j)] = pos + j;
+        vsample[static_cast<size_t>(j)] = j;
+    }
+    std::vector<float> vlogits;
+    AGSERVE_RETURN_IF_ERROR(q4_exec->ForwardBatch(vtoks, vpos, vseq, vsample, vslots, bt, 1,
+                                                  q4_slots, &vlogits));
+
+    int a = 0;
+    int32_t new_tok = -1;
+    for (int i = 0; i < D; ++i) {
+        const int32_t tgt =
+            ArgmaxRow(&vlogits[static_cast<size_t>(i) * static_cast<size_t>(vocab)], vocab);
+        if (tgt == drafts[static_cast<size_t>(i)]) {
+            ++a;
+        } else {
+            new_tok = tgt;
+            break;
+        }
+    }
+    if (new_tok < 0) {
+        new_tok = ArgmaxRow(&vlogits[static_cast<size_t>(D) * static_cast<size_t>(vocab)], vocab);
+    }
+
+    // Commit the accepted target taps (positions pos..pos+a) to the drafter's
+    // context ring before any replay overwrites the wave tap buffer.
+    if (q4_exec->tap_buffer()) {
+        AGSERVE_RETURN_IF_ERROR(
+            dflash->RecordContext(slot, *q4_exec->tap_buffer(), 0, a + 1, pos));
+    }
+
+    if (std::getenv("AGSERVE_SPEC_STATS")) {
+        std::fprintf(stderr, "[dflash] pos=%d W=%d D=%d accepted=%d new=%d\n", pos, W, D, a,
+                     new_tok);
+    }
+
+    if (a < D) {
+        // Rejected suffix: roll the recurrent state back and replay only the
+        // accepted prefix.
+        AGSERVE_RETURN_IF_ERROR(q4_exec->RestoreSlot(slot));
+        q4_slots[static_cast<size_t>(slot)].ple_ctx = saved_ple;
+        std::vector<int32_t> rtoks;
+        rtoks.reserve(static_cast<size_t>(a + 1));
+        rtoks.push_back(t0);
+        for (int i = 0; i < a; ++i) rtoks.push_back(drafts[static_cast<size_t>(i)]);
+        std::vector<int32_t> rpos(static_cast<size_t>(a + 1));
+        std::vector<int32_t> rseq(static_cast<size_t>(a + 1), 0);
+        std::vector<int32_t> rslots(static_cast<size_t>(a + 1), slot);
+        for (int j = 0; j <= a; ++j) rpos[static_cast<size_t>(j)] = pos + j;
+        std::vector<float> dummy;
+        std::vector<int32_t> no_sample;
+        AGSERVE_RETURN_IF_ERROR(q4_exec->ForwardBatch(rtoks, rpos, rseq, no_sample, rslots, bt,
+                                                      1, q4_slots, &dummy));
+    }
+
+    seq.kv_len = pos + a + 1;
+    seq.has_pending_token = false;
+    seq.pending_token = -1;
+    bool done = false;
+    for (int i = 0; i < a && !done; ++i) {
+        const int32_t tok = drafts[static_cast<size_t>(i)];
+        if (AppendGeneratedToken(seq, tok)) {
+            done = true;
+        } else {
+            seq.pending_token = tok;
+            seq.has_pending_token = true;
+        }
+    }
+    if (!done) {
+        if (AppendGeneratedToken(seq, new_tok)) {
+            done = true;
+        } else {
+            seq.pending_token = new_tok;
+            seq.has_pending_token = true;
+        }
+    }
+    if (done) {
+        seq.finished = true;
+        FinishSequence(seq);
+    }
+    return Status::Ok();
+}
+
 Status Engine::Impl::Step() {
     {
         std::lock_guard<std::mutex> lock(cancel_mu);
@@ -1356,6 +1518,7 @@ Status Engine::Impl::Step() {
         seq.q4_slot = q4_free_slots.back();
         q4_free_slots.pop_back();
         q4_exec->ResetSlot(seq.q4_slot);
+        if (dflash) dflash->ResetSlot(seq.q4_slot);
         q4_slots[static_cast<size_t>(seq.q4_slot)] = Qwen4SlotState{};
         q4_slots[static_cast<size_t>(seq.q4_slot)].in_use = true;
         return true;
@@ -1440,7 +1603,8 @@ Status Engine::Impl::Step() {
                 continue;
             }
             bool greedy = (seq.cfg.temperature <= 0.0f || seq.cfg.top_k == 1);
-            if (opts.spec_tokens > 0 && q4_exec && q4_exec->has_mtp() && greedy) {
+            if (opts.spec_tokens > 0 && q4_exec && greedy &&
+                (dflash || q4_exec->has_mtp())) {
                 if (!acquire_q4_slot(seq)) continue;
                 spec_cands.push_back(&seq);
                 budget -= 1;
@@ -1508,11 +1672,31 @@ Status Engine::Impl::Step() {
                                  block_table_host, n_batch_seqs, &logits);
         if (!st.ok()) return st;
 
+        // DFlash2 context: record target block-input taps for every processed
+        // token of each sequence (prefill chunks and plain decode rows).
+        if (dflash) {
+            const DeviceBuffer* taps = q4_exec->tap_buffer();
+            if (taps) {
+                for (const auto& c : chosen) {
+                    if (c.is_prefill) {
+                        st = dflash->RecordContext(c.seq->q4_slot, *taps, c.tok_start,
+                                                   c.tok_count, c.prefill_pos0);
+                        if (!st.ok()) return st;
+                    } else if (c.sample_row >= 0) {
+                        st = dflash->RecordContext(
+                            c.seq->q4_slot, *taps, c.sample_row, 1,
+                            positions[static_cast<size_t>(c.sample_row)]);
+                        if (!st.ok()) return st;
+                    }
+                }
+            }
+        }
+
         // MTP prompt prefill: advance the MTP layer KV/indexer state over the
         // prefill chunk using the target residuals captured in the wave. The
         // last prompt token's MTP position is written on the first decode step
         // once the sampled token is known.
-        if (q4_exec && q4_exec->has_mtp()) {
+        if (q4_exec && q4_exec->has_mtp() && !dflash) {
             bool any_mtp = false;
             for (const auto& c : chosen) {
                 if (!c.is_prefill) continue;
@@ -1578,7 +1762,8 @@ Status Engine::Impl::Step() {
     for (SequenceState* sp : spec_cands) {
         SequenceState& seq = *sp;
         if (seq.finished) continue;
-        Status sst = StepSpeculative(seq, opts.spec_tokens);
+        Status sst = dflash ? StepSpeculativeDflash(seq, opts.spec_tokens)
+                            : StepSpeculative(seq, opts.spec_tokens);
         if (!sst.ok()) return sst;
     }
 

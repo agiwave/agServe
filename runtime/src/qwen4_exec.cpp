@@ -278,6 +278,34 @@ Status Qwen4Executor::RunEmbed(int m, const DeviceBuffer& tokens, DeviceBuffer* 
     return CallOp(0, OpCode::kEmbedding, &args);
 }
 
+Status Qwen4Executor::EmbedIds(const DeviceBuffer& token_ids, int n_tokens, DeviceBuffer* out) {
+    return RunEmbed(n_tokens, token_ids, out);
+}
+
+Status Qwen4Executor::OutputLogits(int rows, const DeviceBuffer& x, DeviceBuffer* logits) {
+    return RunGemm(rows, model_.cfg.vocab, model_.cfg.hidden, model_.output, x, logits);
+}
+
+Status Qwen4Executor::EnableTapCapture(const std::vector<int32_t>& tap_layers) {
+    tap_layers_ = tap_layers;
+    layer_tap_slot_.assign(static_cast<size_t>(model_.cfg.n_layers), -1);
+    tap_count_ = static_cast<int>(tap_layers.size());
+    for (size_t i = 0; i < tap_layers.size(); ++i) {
+        const int32_t l = tap_layers[i];
+        if (l < 0 || l >= model_.cfg.n_layers) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "Qwen4 tap layer out of range");
+        }
+        layer_tap_slot_[static_cast<size_t>(l)] = static_cast<int32_t>(i);
+    }
+    if (tap_count_ == 0) return Status::Ok();
+    if (ws_.empty()) return Status::Error(StatusCode::kInternal, "Qwen4 workspace missing");
+    const size_t bytes = static_cast<size_t>(tap_count_) *
+                         static_cast<size_t>(max_tokens_) *
+                         static_cast<size_t>(model_.cfg.hidden) * sizeof(float);
+    return Alloc(0, bytes, &ws_[0].taps);
+}
+
 core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     const Qwen4Model& model, const Qwen4Placement& place, int max_tokens,
     int max_seqs, int max_blocks_per_seq, int kv_block_size,
@@ -1867,6 +1895,22 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
             PhaseClock c(&pt.hcsub_attn);
             AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_attn_norm, lw.hc_attn_down,
                                              lw.hc_attn_inject, lw.hc_attn_up, ws_[0].y.get(), attn_nd));
+        }
+        if (!tap_layers_.empty()) {
+            const int32_t tslot = layer_tap_slot_[static_cast<size_t>(l)];
+            if (tslot >= 0 && ws_[0].taps) {
+                const size_t row_bytes = static_cast<size_t>(cfg.hidden) * sizeof(float);
+                const size_t plane_bytes = static_cast<size_t>(max_tokens_) * row_bytes;
+                const size_t chunk_bytes = static_cast<size_t>(m) * row_bytes;
+                auto src = ws_[0].y->View(0, chunk_bytes);
+                auto dst = ws_[0].taps->View(static_cast<size_t>(tslot) * plane_bytes,
+                                             chunk_bytes);
+                if (!src || !dst) {
+                    return Status::Error(StatusCode::kInternal,
+                                         "Qwen4 tap capture view failed");
+                }
+                AGSERVE_RETURN_IF_ERROR(dst->CopyFrom(*src, chunk_bytes));
+            }
         }
         {
             PhaseClock c(&pt.attn_core);

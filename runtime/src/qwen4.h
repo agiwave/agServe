@@ -226,6 +226,19 @@ public:
     int32_t max_positions() const { return model_.cfg.max_positions; }
     bool has_mtp() const { return model_.has_mtp; }
 
+    // DFlash2 tap capture: stores the attention-input ("block-input") tensor
+    // of each layer listed in `tap_layers` for every ForwardBatch row, in a
+    // [n_taps, max_tokens, hidden] device buffer. Layer ids must be ascending
+    // and unique. Disables capture when `tap_layers` is empty.
+    core::Status EnableTapCapture(const std::vector<int32_t>& tap_layers);
+    const DeviceBuffer* tap_buffer() const { return ws_.empty() ? nullptr : ws_[0].taps.get(); }
+    int32_t tap_count() const { return tap_count_; }
+    int32_t tap_max_rows() const { return max_tokens_; }
+    // Draft-model helpers: target embedding lookup for `token_ids` and the
+    // target LM head over `rows` hidden rows.
+    core::Status EmbedIds(const DeviceBuffer& token_ids, int n_tokens, DeviceBuffer* out);
+    core::Status OutputLogits(int rows, const DeviceBuffer& x, DeviceBuffer* logits);
+
     // One MTP draft step: given the target's 4-stream residual R at position
     // `pos` (row `row_in_h` of the last ForwardBatch hidden buffer) and the
     // token at `pos + 1`, writes the MTP layer KV at `pos` and returns the
@@ -334,6 +347,8 @@ private:
         std::vector<std::unique_ptr<DeviceBuffer>> bak_gdn_hist;
         std::vector<std::unique_ptr<DeviceBuffer>> bak_idx_state;
         std::unique_ptr<DeviceBuffer> bak_ple_hist;
+        // DFlash2 tap capture buffer: [n_taps, max_tokens, hidden] F32.
+        std::unique_ptr<DeviceBuffer> taps;
     };
 
     const Qwen4Model& model_;
@@ -404,6 +419,9 @@ private:
     // [0, m) with the metadata already uploaded by the caller.
     core::Status RunMtpLayer(int m, int n_batch_seqs, const Q4Layer& lw);
     int mtp_qsa_ord_ = -1;
+    std::vector<int32_t> tap_layers_;
+    std::vector<int32_t> layer_tap_slot_;
+    int tap_count_ = 0;
     core::Status RunWave(int m, const std::vector<int32_t>& tokens,
                          const std::vector<int32_t>& positions,
                          const std::vector<int32_t>& seq_ids_wave,

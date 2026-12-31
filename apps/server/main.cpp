@@ -54,7 +54,10 @@ void PrintUsage(const char* prog) {
         "  --kv-block-size N        Tokens per KV block (default: 16)\n"
         "  --max-sequences N        Max concurrent sequences (default: 8)\n"
         "  --max-batch-tokens N     Max tokens per scheduler step (default: 128)\n"
-        "  --spec N                 Qwen4 MTP speculative draft tokens per step (default: 0)\n"
+        "  --spec N                 Qwen4 speculative draft tokens per step (default: 0; dflash2: 6)\n"
+        "  --draft MODE             Drafting mode: mtp | dflash2 (default: mtp)\n"
+        "  --dflash2-pack FILE      DFlash2 DF2P v1 pack file (required with --draft dflash2)\n"
+        "  --draft-conf F           DFlash2 selector confidence threshold (default: 0.35)\n"
         "  --rope-mode N            -1 auto, 0 interleaved, 1 half-split\n"
         "\n"
         "Qwen4 placement & VRAM budget:\n"
@@ -195,6 +198,12 @@ int main(int argc, char** argv) {
             int64_t v = 0;
             if (!ParseInt(need("--spec"), &v) || v < 0) return 2;
             engine_opts.spec_tokens = static_cast<int32_t>(v);
+        } else if (arg == "--draft") {
+            engine_opts.draft = need("--draft");
+        } else if (arg == "--dflash2-pack") {
+            engine_opts.dflash2_pack = need("--dflash2-pack");
+        } else if (arg == "--draft-conf") {
+            engine_opts.dflash_conf = static_cast<float>(std::atof(need("--draft-conf")));
         } else if (arg == "--rope-mode") {
             int64_t v = 0;
             if (!ParseInt(need("--rope-mode"), &v)) return 2;

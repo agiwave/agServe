@@ -40,7 +40,10 @@ void PrintUsage(const char* prog) {
         "  --placement <mode>       single | layer | tensor (default single)\n"
         "  --context <n>            Context length override\n"
         "  --max-batch-tokens <n>   Scheduler token budget (default 128)\n"
-        "  --spec <n>               Qwen4 MTP speculative draft tokens (default 0)\n"
+        "  --spec <n>               Qwen4 speculative draft tokens (default 0; dflash2: 6)\n"
+        "  --draft <mode>           Drafting mode: mtp | dflash2 (default mtp)\n"
+        "  --dflash2-pack <path>    DFlash2 DF2P v1 pack file\n"
+        "  --draft-conf <f>         DFlash2 selector confidence threshold (default 0.35)\n"
         "  --kv-block-size <n>      Paged KV block size (default 16)\n"
         "  --kv-blocks <n>          Paged KV block count (default 256)\n"
         "  --rope-mode <0|1>        RoPE layout override (default 0)\n"
@@ -125,6 +128,12 @@ int main(int argc, char** argv) {
             opts.max_batch_tokens = std::stoi(next("--max-batch-tokens"));
         } else if (arg == "--spec") {
             opts.spec_tokens = std::stoi(next("--spec"));
+        } else if (arg == "--draft") {
+            opts.draft = next("--draft");
+        } else if (arg == "--dflash2-pack") {
+            opts.dflash2_pack = next("--dflash2-pack");
+        } else if (arg == "--draft-conf") {
+            opts.dflash_conf = std::stof(next("--draft-conf"));
         } else if (arg == "--kv-block-size") {
             opts.kv_block_size = std::stoi(next("--kv-block-size"));
         } else if (arg == "--kv-blocks") {

@@ -23,6 +23,11 @@ enum class OpCode : int32_t {
     kMixtureOfExperts = 12,
     kPerLayerEmbedding = 13,
     kGatherRows = 14,
+    kDflashConv = 15,
+    kDflashAttention = 16,
+    kDflashRoPE = 17,
+    kDflashKVStore = 18,
+    kDflashTapPack = 19,
 };
 
 inline const char* OpCodeName(OpCode op) {
@@ -41,6 +46,11 @@ inline const char* OpCodeName(OpCode op) {
         case OpCode::kMixtureOfExperts: return "mixture_of_experts";
         case OpCode::kPerLayerEmbedding: return "per_layer_embedding";
         case OpCode::kGatherRows: return "gather_rows";
+        case OpCode::kDflashConv: return "dflash_conv";
+        case OpCode::kDflashAttention: return "dflash_attention";
+        case OpCode::kDflashRoPE: return "dflash_rope";
+        case OpCode::kDflashKVStore: return "dflash_kv_store";
+        case OpCode::kDflashTapPack: return "dflash_tap_pack";
         default: return "unknown";
     }
 }
@@ -462,6 +472,82 @@ struct PerLayerEmbeddingArgs {
     int64_t n_batch_seqs = 0;
     int32_t kind = 0;
     float eps = 1e-6f;
+};
+
+// DFlash2 grouped dynamic convolution (kernel size 2, groups = dim / group_size):
+// out[i, c] = sum_{o=0}^{ks-1, i>=o} (base[base_off + o*dim + c] +
+//             dyn[i*dyn_stride + dyn_off + o*groups + g]) * x[(i-o)*dim + c]
+// with g = c / group_size.
+struct DflashConvArgs {
+    BufferHandle x = nullptr;    // F32 [rows, dim]
+    BufferHandle dyn = nullptr;  // F32 [rows, dyn_stride]
+    BufferHandle base = nullptr; // F32 [2, ks, dim] flattened
+    BufferHandle out = nullptr;  // F32 [rows, dim]
+    int64_t rows = 0;
+    int64_t dim = 0;
+    int32_t kernel = 2;
+    int32_t group_size = 16;
+    int32_t dyn_stride = 0;
+    int32_t dyn_off = 0;
+    int32_t base_off = 0;
+};
+
+// DFlash2 draft block attention over a per-sequence ring context.
+// q: F32 [rows, n_heads, head_dim], k_blk/v_blk: F32 [rows, n_kv_heads, head_dim],
+// k_ring/v_ring: F32 [n_kv_heads, ring, head_dim] indexed by position % ring
+// (ring must be a power of two), out: F32 [rows, n_heads, head_dim].
+struct DflashAttentionArgs {
+    BufferHandle q = nullptr;
+    BufferHandle k_blk = nullptr;
+    BufferHandle v_blk = nullptr;
+    BufferHandle k_ring = nullptr;
+    BufferHandle v_ring = nullptr;
+    BufferHandle out = nullptr;
+    int64_t rows = 0;
+    int32_t n_heads = 0;
+    int32_t n_kv_heads = 0;
+    int32_t head_dim = 0;
+    int32_t ring = 0;
+    int32_t ctx_len = 0;
+    int32_t window = 0;
+    int32_t block_pos0 = 0;
+    int32_t causal = 1;
+};
+
+// In-place half-split RoPE over [rows, heads, head_dim] with per-row tables
+// cos_tab/sin_tab of shape [rows, head_dim/2].
+struct DflashRoPEArgs {
+    BufferHandle x = nullptr;
+    BufferHandle cos_tab = nullptr;
+    BufferHandle sin_tab = nullptr;
+    int64_t rows = 0;
+    int32_t heads = 0;
+    int32_t head_dim = 0;
+};
+
+// Stores new context K/V rows into ring buffers at slot = position % ring.
+struct DflashKVStoreArgs {
+    BufferHandle k_new = nullptr;     // F32 [rows, n_kv_heads, head_dim]
+    BufferHandle v_new = nullptr;
+    BufferHandle k_ring = nullptr;    // F32 [n_kv_heads, ring, head_dim]
+    BufferHandle v_ring = nullptr;
+    BufferHandle positions = nullptr; // I32 [rows]
+    int64_t rows = 0;
+    int32_t n_kv_heads = 0;
+    int32_t head_dim = 0;
+    int32_t ring = 0;
+};
+
+// Packs tap planes [n_taps, src_rows, dim] rows [src_row0, src_row0+rows)
+// into [rows, n_taps, dim].
+struct DflashTapPackArgs {
+    BufferHandle src = nullptr;
+    BufferHandle dst = nullptr;
+    int64_t rows = 0;
+    int32_t n_taps = 0;
+    int32_t dim = 0;
+    int32_t src_rows = 0;
+    int32_t src_row0 = 0;
 };
 
 }  // namespace agserve::core

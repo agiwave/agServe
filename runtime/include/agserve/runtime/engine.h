@@ -36,6 +36,12 @@ struct EngineOptions {
     // Qwen4 MTP speculative decoding: max draft tokens per decode step.
     // 0 disables; greedy requests (temperature <= 0 or top_k == 1) use it.
     int32_t spec_tokens = 0;
+    // Drafting mode: "mtp" (default, Qwen4 MTP block) or "dflash2" (DFlash2
+    // block drafter loaded from dflash2_pack). When dflash2 is selected and
+    // spec_tokens is 0 the window defaults to 6.
+    std::string draft = "mtp";
+    std::string dflash2_pack;
+    float dflash_conf = 0.35f;
     bool verbose = false;
 };
 
