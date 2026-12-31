@@ -276,15 +276,36 @@ ACE_KERNEL(ags_gdn_state_step_wv,
             k_vload4f_a(kq, kb + 37, qreg[20], qreg[21], qreg[22], qreg[23]);
             k_vload4f_a(kq, kb + 38, qreg[24], qreg[25], qreg[26], qreg[27]);
             k_vload4f_a(kq, kb + 39, qreg[28], qreg[29], qreg[30], qreg[31]);
-            float a_kv = 0.0f;
-            float a_oq = 0.0f;
-            float a_qk = 0.0f;
+            float a_kv0 = 0.0f;
+            float a_kv1 = 0.0f;
+            float a_kv2 = 0.0f;
+            float a_kv3 = 0.0f;
+            float a_oq0 = 0.0f;
+            float a_oq1 = 0.0f;
+            float a_oq2 = 0.0f;
+            float a_oq3 = 0.0f;
+            float a_qk0 = 0.0f;
+            float a_qk1 = 0.0f;
+            float a_qk2 = 0.0f;
+            float a_qk3 = 0.0f;
             ACE_LOOP_UNROLL
-            for (int j = 0; j < 32; ++j) {
-                a_kv = k_fma(sreg[j], kreg[j], a_kv);
-                a_oq = k_fma(sreg[j], qreg[j], a_oq);
-                a_qk = k_fma(qreg[j], kreg[j], a_qk);
+            for (int j = 0; j < 32; j += 4) {
+                a_kv0 = k_fma(sreg[j], kreg[j], a_kv0);
+                a_oq0 = k_fma(sreg[j], qreg[j], a_oq0);
+                a_qk0 = k_fma(qreg[j], kreg[j], a_qk0);
+                a_kv1 = k_fma(sreg[j + 1], kreg[j + 1], a_kv1);
+                a_oq1 = k_fma(sreg[j + 1], qreg[j + 1], a_oq1);
+                a_qk1 = k_fma(qreg[j + 1], kreg[j + 1], a_qk1);
+                a_kv2 = k_fma(sreg[j + 2], kreg[j + 2], a_kv2);
+                a_oq2 = k_fma(sreg[j + 2], qreg[j + 2], a_oq2);
+                a_qk2 = k_fma(qreg[j + 2], kreg[j + 2], a_qk2);
+                a_kv3 = k_fma(sreg[j + 3], kreg[j + 3], a_kv3);
+                a_oq3 = k_fma(sreg[j + 3], qreg[j + 3], a_oq3);
+                a_qk3 = k_fma(qreg[j + 3], kreg[j + 3], a_qk3);
             }
+            float a_kv = (a_kv0 + a_kv1) + (a_kv2 + a_kv3);
+            float a_oq = (a_oq0 + a_oq1) + (a_oq2 + a_oq3);
+            float a_qk = (a_qk0 + a_qk1) + (a_qk2 + a_qk3);
             int tn = start + i + 1;
             if (tn >= start + count) tn = start + i;
             float a0; float a1; float a2; float a3;
