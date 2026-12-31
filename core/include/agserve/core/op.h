@@ -73,6 +73,10 @@ struct GemmArgs {
     BufferHandle xq = nullptr;
     BufferHandle xs = nullptr;
     BufferHandle xsum = nullptr;
+    // Non-zero when xq/xs/xsum already hold the int8 quantization of x for
+    // this exact (x, m, k) produced by an earlier GEMM on the same stream;
+    // the module then skips re-quantizing activations.
+    int32_t xq_reuse = 0;
     // Optional decode epilogue on first output (row < n): 1 applies SiLU(v / ep_div).
     // When the module cannot fuse it into the main kernel, it applies it via a
     // follow-up kernel before returning so callers never need a second launch.

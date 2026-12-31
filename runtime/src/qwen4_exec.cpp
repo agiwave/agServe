@@ -244,6 +244,21 @@ Status Qwen4Executor::RunGemm(int m, int n, int k, const Q4Tensor& w,
     args.k = k;
     args.scratch_elems = 16384;
     args.format = w.format;
+    // Reuse the int8 activation quantization produced by the previous GEMM
+    // when this call reads the exact same input buffer/shape on the same
+    // device (e.g. GDN/QSA input projections, HC down+inject, shared expert).
+    if (w.format == core::QuantFormat::kQ8_0 && m >= 16 && k <= 8192 && (k % 256) == 0 &&
+        wsd.gemm_xq && wsd.gemm_xs && wsd.gemm_xsum) {
+        core::BufferHandle xh = x.handle();
+        if (xq_valid_ && xq_dev_ == dev && xq_m_ == m && xq_k_ == k && xq_x_ == xh) {
+            args.xq_reuse = 1;
+        }
+        xq_valid_ = true;
+        xq_dev_ = dev;
+        xq_m_ = m;
+        xq_k_ = k;
+        xq_x_ = xh;
+    }
     return CallOp(dev, OpCode::kGemm, &args);
 }
 
@@ -977,6 +992,9 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m, int n_batch_seqs) {
 
 Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
     const Qwen4Config& cfg = model_.cfg;
+    // MoE quantizes its own activations into the shared gemm_xq/xs/xsum
+    // buffers, so any cached activation quantization is stale afterwards.
+    xq_valid_ = false;
     const bool hot_cold = place_.mode == Qwen4Placement::Mode::kHotCold;
     const int l = static_cast<int>(&lw - model_.layers.data());
     PhaseTiming& pt = Pt();

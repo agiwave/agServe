@@ -303,6 +303,13 @@ private:
     // Uploads a small host int32 list into a per-device staging buffer.
     core::Status StagedInt32(int dev, const std::vector<int32_t>& values,
                              const DeviceBuffer** out);
+    // Activation-quantization cache key for consecutive int8-dp4a GEMMs that
+    // read the same input buffer on the same device.
+    bool xq_valid_ = false;
+    int xq_dev_ = -1;
+    int xq_m_ = 0;
+    int xq_k_ = 0;
+    core::BufferHandle xq_x_ = nullptr;
     core::Status RunGemm(int m, int n, int k, const Q4Tensor& w,
                          const DeviceBuffer& x, DeviceBuffer* y);
     core::Status RunEmbed(int m, const DeviceBuffer& tokens, DeviceBuffer* out);

@@ -4070,13 +4070,15 @@ public:
                 ace_buffer_t xq = AceBuffer(args->xq);
                 ace_buffer_t xs = AceBuffer(args->xs);
                 ace_buffer_t xsum = AceBuffer(args->xsum);
-                void* qargs[] = {&M, &K, x, xq, xs, xsum};
-                int qsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
-                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_quant_act_i8(),
-                                        ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(M) * (K >> 5), 256,
-                                        qargs, qsizes, 6);
-                if (err != ACE_OK) return CheckAce(err, "quant act launch");
+                if (args->xq_reuse == 0) {
+                    void* qargs[] = {&M, &K, x, xq, xs, xsum};
+                    int qsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_quant_act_i8(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(M) * (K >> 5), 256,
+                                            qargs, qsizes, 6);
+                    if (err != ACE_OK) return CheckAce(err, "quant act launch");
+                }
                 // Shared-memory tiled path (64-token x 32-row blocks, 256
                 // threads): decode each Q8_0 weight row once per 64 tokens
                 // and stage the activation tile once per N=32 tile. It beats
