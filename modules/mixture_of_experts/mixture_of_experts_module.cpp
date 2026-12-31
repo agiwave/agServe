@@ -165,21 +165,16 @@ ACE_KERNEL(ags_moe_group,
                        int* group_buf) {
         ACE_SHARED(int, red, 256);
         int lid = LID;
-        int bid = (GID - lid) / 256;
+        int bid = (GID - lid) / BSIZE;
         int ne = e_end - e_begin;
         int pairs = M * top_k;
         if (bid >= ne) return;
         int e = e_begin + bid;
         int c = 0;
-        for (int p = lid; p < pairs; p += 256) {
-            if (idx[p] == e) c++;
+        for (int p = lid; p < pairs; p += BSIZE) {
+            if (idx[p] == e) c += 1;
         }
-        red[lid] = c;
-        BARRIER();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (lid < s) red[lid] = red[lid] + red[lid + s];
-            BARRIER();
-        }
+        k_reduce_sum(c, red);
         if (lid == 0) group_buf[131072 + bid] = red[0];
     }
 )
@@ -187,55 +182,44 @@ ACE_KERNEL(ags_moe_group,
 // Second pass of expert grouping: converts raw per-expert counts (temporarily
 // staged at group_buf[131072..131327], well past the 260+ pair list for chunk
 // sizes with M*top_k < 130000) into exclusive offsets group_buf[0..ne] and
-// scatters pair indices into group_buf[260 + pos] in ascending p order. Each
-// block handles one expert with 256 threads over contiguous pair segments.
+// scatters pair indices into group_buf[260 + pos]. Each block handles one
+// expert with BSIZE (<= 256) threads. Pair indices are read coalesced
+// (p = lid + k*BSIZE) instead of one contiguous per-lane segment, and both the
+// expert-count scan and the scatter offsets use the framework block scan
+// primitive (warp-shuffle fast path on hardware-wave devices, portable
+// fallback elsewhere). The resulting pair order within an expert is a
+// permutation of the previous ascending order; each pair writes its own
+// output slot so numerical results are unchanged.
 ACE_KERNEL(ags_moe_group_scat,
     void ags_moe_group_scat(int M, int top_k, int e_begin, int e_end, int* idx,
                             int* group_buf) {
         ACE_SHARED(int, soff, 256);
         ACE_SHARED(int, sc, 256);
         int lid = LID;
-        int bid = (GID - lid) / 256;
+        int bid = (GID - lid) / BSIZE;
         int ne = e_end - e_begin;
         int pairs = M * top_k;
         if (bid >= ne) return;
         int e = e_begin + bid;
         int rawc = group_buf[131072 + bid];
-        soff[lid] = 0;
-        if (lid < ne) soff[lid] = group_buf[131072 + lid];
-        BARRIER();
-        for (int d = 1; d < ne; d <<= 1) {
-            int add = 0;
-            if (lid >= d) add = soff[lid - d];
-            BARRIER();
-            if (lid >= d) soff[lid] = soff[lid] + add;
-            BARRIER();
-        }
+        int cin = 0;
+        if (lid < ne) cin = group_buf[131072 + lid];
+        k_prefix_scan(cin, soff);
         int start_b = soff[bid] - rawc;
         if (lid == 0) {
             group_buf[bid] = start_b;
-            if (bid == 0) group_buf[ne] = soff[ne - 1];
+            if (bid == 0) group_buf[ne] = soff[BSIZE - 1];
         }
-        int p0 = (lid * pairs) >> 8;
-        int p1 = ((lid + 1) * pairs) >> 8;
         int lc = 0;
-        for (int p = p0; p < p1; ++p) {
-            if (idx[p] == e) lc++;
+        for (int p = lid; p < pairs; p += BSIZE) {
+            if (idx[p] == e) lc += 1;
         }
-        sc[lid] = lc;
-        BARRIER();
-        for (int d = 1; d < 256; d <<= 1) {
-            int add = 0;
-            if (lid >= d) add = sc[lid - d];
-            BARRIER();
-            if (lid >= d) sc[lid] = sc[lid] + add;
-            BARRIER();
-        }
+        k_prefix_scan(lc, sc);
         int my_off = start_b + sc[lid] - lc;
-        for (int p = p0; p < p1; ++p) {
+        for (int p = lid; p < pairs; p += BSIZE) {
             if (idx[p] == e) {
                 group_buf[260 + my_off] = p;
-                my_off++;
+                my_off += 1;
             }
         }
         // Build compact 32-token tile list for 1-CTA-per-tile expert kernels.
@@ -243,22 +227,15 @@ ACE_KERNEL(ags_moe_group_scat,
         // count at group_buf[131584]; disjoint from offsets [0..256], pair list
         // [260..130259], and raw-count staging [131072..131327].
         BARRIER();
-        soff[lid] = 0;
-        if (lid < ne) soff[lid] = (group_buf[131072 + lid] + 31) / 32;
-        BARRIER();
-        for (int d = 1; d < ne; d <<= 1) {
-            int add = 0;
-            if (lid >= d) add = soff[lid - d];
-            BARRIER();
-            if (lid >= d) soff[lid] = soff[lid] + add;
-            BARRIER();
-        }
+        int tin = 0;
+        if (lid < ne) tin = (group_buf[131072 + lid] + 31) / 32;
+        k_prefix_scan(tin, soff);
         int tc = (rawc + 31) / 32;
         int tbase = soff[bid] - tc;
-        for (int lt = lid; lt < tc; lt += 256) {
+        for (int lt = lid; lt < tc; lt += BSIZE) {
             group_buf[131600 + tbase + lt] = (bid << 16) | lt;
         }
-        if (bid == 0 && lid == 0) group_buf[131584] = soff[ne - 1];
+        if (bid == 0 && lid == 0) group_buf[131584] = soff[BSIZE - 1];
     }
 )
 

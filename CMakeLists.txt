@@ -94,7 +94,6 @@ add_library(agserve_modules STATIC ${AGSERVE_MODULE_SOURCES})
 set_target_properties(agserve_modules PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(agserve_modules PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
-    "${AGSERVE_AGCOMPUTE_DIR}/src"
 )
 target_link_libraries(agserve_modules PUBLIC agserve_core PRIVATE agserve_ace_core)
 target_compile_options(agserve_modules PRIVATE -Wall -Wextra)

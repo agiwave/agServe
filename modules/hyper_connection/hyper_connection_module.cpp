@@ -120,19 +120,14 @@ void ags_hc_inject_norm(int M, int D, int hc, float eps, ACE_T* h, ACE_T* y, ACE
     float rv = k_to_float(raw[m * hc + c]) / (float)hc;
     float wv = 2.0f / (1.0f + kexp(-rv));
     float ss = 0.0f;
-    for (int d = lid; d < D; d += 256) {
+    for (int d = lid; d < D; d += BSIZE) {
         float nv = k_to_float(h[base + d]) + k_to_float(y[ybase + d]) * wv;
         h[base + d] = k_from_float(nv);
         ss += nv * nv;
     }
-    work[lid] = ss;
-    BARRIER();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (lid < s) work[lid] += work[lid + s];
-        BARRIER();
-    }
+    k_reduce_sum(ss, work);
     float scale = krsqrt(work[0] / (float)D + eps);
-    for (int d = lid; d < D; d += 256) {
+    for (int d = lid; d < D; d += BSIZE) {
         hn[base + d] = k_from_float(k_to_float(h[base + d]) * scale * k_to_float(w[c * D + d]));
     }
 }

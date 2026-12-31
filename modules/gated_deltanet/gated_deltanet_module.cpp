@@ -2,7 +2,6 @@
 // All compute runs through AgCompute kernels; state layouts are paged by
 // sequence slot so one forward batch may mix prefill chunks and decode steps.
 #include <ace.h>
-#include <ace_compile_config.h>
 
 #include "agserve/core/backend/ace_bridge.h"
 #include "agserve/core/module.h"
@@ -689,22 +688,11 @@ public:
                 return Status::Error(StatusCode::kInvalidArgument,
                                      "gated_deltanet: state_step expects s <= 128 and s % 16 == 0");
             }
-            int ws = (int)agserve::modules::DeviceProps(dev).warp_size;
-            int blk = (ws == 32 || ws == 64) ? ws : 64;
             if (s == 128) {
                 // 4 row-groups x 32 rows/thread mapping: 64-thread CTA is a multiple of
                 // both 32- and 64-lane hardware waves; cross-lane reduction uses LDS+BARRIER.
                 int blk_wv = 64;
                 int cpb = blk_wv / 4;
-                static bool wv_cfg_done = false;
-                if (!wv_cfg_done) {
-                    wv_cfg_done = true;
-                    if (agserve::modules::DeviceProps(dev).type == ACE_DEVICE_HIP) {
-                        ace_compile_config_t wv_cfg = ace_compile_default();
-                        wv_cfg.max_threads = 384;
-                        ace_kernel_set_config(_ace_get_ags_gdn_state_step_wv(), &wv_cfg);
-                    }
-                }
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_state_step_wv(), ACE_DTYPE_FLOAT32,
                                         static_cast<size_t>(n_batch_seqs) * hv * (s / cpb) * blk_wv, blk_wv,
                                         args, sizes, 14);
