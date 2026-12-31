@@ -173,12 +173,33 @@ if (args.has('trace')) {
 
 let entries = [];
 if (args.has('obj')) {
-  const obj = args.opt('obj');
+  const spec = args.opt('obj');
+  const objs = [];
+  if (fs.existsSync(spec) && fs.statSync(spec).isDirectory()) {
+    for (const f of fs.readdirSync(spec)) if (/gfx906.*\.lto\.o$/.test(f)) objs.push(path.join(spec, f));
+  } else if (spec.includes('*')) {
+    const dir = path.dirname(spec);
+    const re = new RegExp('^' + path.basename(spec).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$');
+    for (const f of fs.readdirSync(dir)) if (re.test(f)) objs.push(path.join(dir, f));
+  } else objs.push(spec);
+  if (!objs.length) throw new Error('No matching device .o found for ' + spec);
+  const obj = objs[0];
+  const isaSave = path.join(path.dirname(obj), 'analysis.isa.txt');
   const res = analyzeObj(obj, args.opt('kernel', null));
-  for (const r of res.rows) {
-    printKernelResult(r, obj, args, traceMap);
-    if (args.has('loops')) printLoops(res.isa, r.name, args.num('loops', 3));
-  }
+  fs.writeFileSync(isaSave, res.isa);
+  console.log('ISA written to', isaSave);
+  console.log(fmtTable(res.rows.map(({ name, vgpr, vgprSpill, sgpr, lds, scratch, maxFlatWorkgroup, isa, occ }) => ({
+    name: name.length > 26 ? name.slice(0, 26) : name, vgpr, spvg: vgprSpill || '', sgpr, ldsKB: (lds / 1024).toFixed(1),
+    scr: scratch || '', lb: maxFlatWorkgroup, ctaCU: `${occ.ctasPerCu}(${occ.limiter})`,
+    dot4: isa.dot4 || 0, dsR: isa.ldsRead || 0, dsW: isa.ldsWrite || 0, gld: isa.globalLoad || 0, wait: isa.waitcnt || 0, bar: isa.barrier || 0,
+  })), [
+    { key: 'name', label: 'Kernel' }, { key: 'vgpr', label: 'VGPR', align: 'r' }, { key: 'spvg', label: 'SpVG', align: 'r' },
+    { key: 'sgpr', label: 'SGPR', align: 'r' }, { key: 'ldsKB', label: 'LDS(KB)', align: 'r' }, { key: 'scr', label: 'Scr(B)', align: 'r' },
+    { key: 'lb', label: 'LB', align: 'r' }, { key: 'ctaCU', label: 'CTA/CU(lim)' },
+    { key: 'dot4', label: 'dot4', align: 'r' }, { key: 'dsR', label: 'dsR', align: 'r' }, { key: 'dsW', label: 'dsW', align: 'r' },
+    { key: 'gld', label: 'gld', align: 'r' }, { key: 'wait', label: 'wait', align: 'r' }, { key: 'bar', label: 'bar', align: 'r' },
+  ]));
+  if (args.has('loops')) for (const r of res.rows) printLoops(res.isa, r.name, args.num('loops', 3));
   process.exit(0);
 }
 
