@@ -2550,20 +2550,23 @@ void ags_linear_f32_vec1(int N1, int N2, int K, ACE_T* X, ACE_T* W1, ACE_T* W2, 
 )
 
 ACE_KERNEL(ags_linear_q8_0_f32m_l8,
-void ags_linear_q8_0_f32m_l8(int N1, int N2, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+void ags_linear_q8_0_f32m_l8(int N1, int N2, int N3, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, unsigned char* W3, ACE_T* bias, ACE_T* Y1, ACE_T* Y2, ACE_T* Y3) {
     ACE_SHARED(float, Xsh, 2112);
     ACE_SHARED(float, part, 256);
     int lid = LID;
     int bid = GID / BSIZE;
     int nb = K >> 5;
-    int ntot = N1 + N2;
+    int n12 = N1 + N2;
+    int ntot = n12 + N3;
     int rg = lid / 8;
     int ln = lid - rg * 8;
     int row = bid * 32 + rg;
     int rs = row;
     if (rs >= ntot) rs = ntot - 1;
+    int mid = 0;
     int wrow = rs;
-    if (rs >= N1) wrow = rs - N1;
+    if (rs >= N1) { mid = 1; wrow = rs - N1; }
+    if (rs >= n12) { mid = 2; wrow = rs - n12; }
     float acc = 0.0f;
     for (int c0 = 0; c0 < nb; c0 += 64) {
         int c1 = c0 + 64;
@@ -2661,21 +2664,30 @@ void ags_linear_q8_0_f32m_l8(int N1, int N2, int K, int ep_act, int ep_div, ACE_
             unsigned int v2_1 = 0;
             unsigned int v2_2 = 0;
             unsigned int v2_3 = 0;
-            if (rs < N1) {
+            if (mid == 0) {
                 hb = (int)W1[base] | ((int)W1[base + 1] << 8);
                 int v0 = (base + 2) >> 4;
                 k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
                 k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
                 k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
-            } else {
+            }
+            else if (mid == 1) {
                 hb = (int)W2[base] | ((int)W2[base + 1] << 8);
                 int v0 = (base + 2) >> 4;
                 k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
                 k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
                 k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
             }
+            else {
+                hb = (int)W3[base] | ((int)W3[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W3, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W3, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W3, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
             float dw = k_f16_to_f32((unsigned short)hb);
             int qb = base + 2;
+            int sh = (qb & 3) * 8;
             unsigned int w0 = 0;
             unsigned int w1 = 0;
             unsigned int w2 = 0;
@@ -2684,7 +2696,6 @@ void ags_linear_q8_0_f32m_l8(int N1, int N2, int K, int ep_act, int ep_div, ACE_
             unsigned int w5 = 0;
             unsigned int w6 = 0;
             unsigned int w7 = 0;
-            int sh = (qb & 3) * 8;
             if (((qb >> 2) & 3) == 0) {
                 if (sh == 0) {
                     w0 = v0_0;
@@ -2770,38 +2781,38 @@ void ags_linear_q8_0_f32m_l8(int N1, int N2, int K, int ep_act, int ep_div, ACE_
                 }
             }
             float sq = 0.0f;
-            sq += Xsh[((blk - c0) * 33) + 0] * (float)(((int)(w0 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 4] * (float)(((int)(w1 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 8] * (float)(((int)(w2 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 12] * (float)(((int)(w3 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 16] * (float)(((int)(w4 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 20] * (float)(((int)(w5 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 24] * (float)(((int)(w6 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 28] * (float)(((int)(w7 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 0] * (float)(((int)((w0 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 4] * (float)(((int)((w1 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 8] * (float)(((int)((w2 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 12] * (float)(((int)((w3 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 16] * (float)(((int)((w4 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 20] * (float)(((int)((w5 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 24] * (float)(((int)((w6 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 28] * (float)(((int)((w7 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
             acc += dw * sq;
             }
         }
@@ -2813,31 +2824,35 @@ void ags_linear_q8_0_f32m_l8(int N1, int N2, int K, int ep_act, int ep_div, ACE_
         float sum = 0.0f;
         for (int l = 0; l < 8; ++l) sum += part[rg * 8 + l];
         float outv = sum + k_to_float(bias[wrow]);
-        if (ep_act != 0 && rs < N1) {
+        if (ep_act == 1 && rs < N1) {
             float vv = outv / (float)ep_div;
             outv = vv / (1.0f + kexp(-vv));
         }
         if (rs < N1) Y1[wrow] = k_from_float(outv);
-        else Y2[wrow] = k_from_float(outv);
+        else if (rs < n12) Y2[wrow] = k_from_float(outv);
+        else Y3[wrow] = k_from_float(outv);
     }
 }
 )
 
 ACE_KERNEL(ags_linear_q8_0_f32m_l16,
-void ags_linear_q8_0_f32m_l16(int N1, int N2, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+void ags_linear_q8_0_f32m_l16(int N1, int N2, int N3, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, unsigned char* W3, ACE_T* bias, ACE_T* Y1, ACE_T* Y2, ACE_T* Y3) {
     ACE_SHARED(float, Xsh, 2112);
     ACE_SHARED(float, part, 256);
     int lid = LID;
     int bid = GID / BSIZE;
     int nb = K >> 5;
-    int ntot = N1 + N2;
+    int n12 = N1 + N2;
+    int ntot = n12 + N3;
     int rg = lid / 16;
     int ln = lid - rg * 16;
     int row = bid * 16 + rg;
     int rs = row;
     if (rs >= ntot) rs = ntot - 1;
+    int mid = 0;
     int wrow = rs;
-    if (rs >= N1) wrow = rs - N1;
+    if (rs >= N1) { mid = 1; wrow = rs - N1; }
+    if (rs >= n12) { mid = 2; wrow = rs - n12; }
     float acc = 0.0f;
     for (int c0 = 0; c0 < nb; c0 += 64) {
         int c1 = c0 + 64;
@@ -2935,21 +2950,30 @@ void ags_linear_q8_0_f32m_l16(int N1, int N2, int K, int ep_act, int ep_div, ACE
             unsigned int v2_1 = 0;
             unsigned int v2_2 = 0;
             unsigned int v2_3 = 0;
-            if (rs < N1) {
+            if (mid == 0) {
                 hb = (int)W1[base] | ((int)W1[base + 1] << 8);
                 int v0 = (base + 2) >> 4;
                 k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
                 k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
                 k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
-            } else {
+            }
+            else if (mid == 1) {
                 hb = (int)W2[base] | ((int)W2[base + 1] << 8);
                 int v0 = (base + 2) >> 4;
                 k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
                 k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
                 k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
             }
+            else {
+                hb = (int)W3[base] | ((int)W3[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W3, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W3, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W3, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
             float dw = k_f16_to_f32((unsigned short)hb);
             int qb = base + 2;
+            int sh = (qb & 3) * 8;
             unsigned int w0 = 0;
             unsigned int w1 = 0;
             unsigned int w2 = 0;
@@ -2958,7 +2982,6 @@ void ags_linear_q8_0_f32m_l16(int N1, int N2, int K, int ep_act, int ep_div, ACE
             unsigned int w5 = 0;
             unsigned int w6 = 0;
             unsigned int w7 = 0;
-            int sh = (qb & 3) * 8;
             if (((qb >> 2) & 3) == 0) {
                 if (sh == 0) {
                     w0 = v0_0;
@@ -3044,38 +3067,38 @@ void ags_linear_q8_0_f32m_l16(int N1, int N2, int K, int ep_act, int ep_div, ACE
                 }
             }
             float sq = 0.0f;
-            sq += Xsh[((blk - c0) * 33) + 0] * (float)(((int)(w0 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 4] * (float)(((int)(w1 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 8] * (float)(((int)(w2 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 12] * (float)(((int)(w3 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 16] * (float)(((int)(w4 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 20] * (float)(((int)(w5 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 24] * (float)(((int)(w6 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 28] * (float)(((int)(w7 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 0] * (float)(((int)((w0 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 4] * (float)(((int)((w1 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 8] * (float)(((int)((w2 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 12] * (float)(((int)((w3 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 16] * (float)(((int)((w4 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 20] * (float)(((int)((w5 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 24] * (float)(((int)((w6 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 28] * (float)(((int)((w7 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
             acc += dw * sq;
             }
         }
@@ -3087,31 +3110,35 @@ void ags_linear_q8_0_f32m_l16(int N1, int N2, int K, int ep_act, int ep_div, ACE
         float sum = 0.0f;
         for (int l = 0; l < 16; ++l) sum += part[rg * 16 + l];
         float outv = sum + k_to_float(bias[wrow]);
-        if (ep_act != 0 && rs < N1) {
+        if (ep_act == 1 && rs < N1) {
             float vv = outv / (float)ep_div;
             outv = vv / (1.0f + kexp(-vv));
         }
         if (rs < N1) Y1[wrow] = k_from_float(outv);
-        else Y2[wrow] = k_from_float(outv);
+        else if (rs < n12) Y2[wrow] = k_from_float(outv);
+        else Y3[wrow] = k_from_float(outv);
     }
 }
 )
 
 ACE_KERNEL(ags_linear_q8_0_f32m_l32,
-void ags_linear_q8_0_f32m_l32(int N1, int N2, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+void ags_linear_q8_0_f32m_l32(int N1, int N2, int N3, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, unsigned char* W3, ACE_T* bias, ACE_T* Y1, ACE_T* Y2, ACE_T* Y3) {
     ACE_SHARED(float, Xsh, 2112);
     ACE_SHARED(float, part, 256);
     int lid = LID;
     int bid = GID / BSIZE;
     int nb = K >> 5;
-    int ntot = N1 + N2;
+    int n12 = N1 + N2;
+    int ntot = n12 + N3;
     int rg = lid / 32;
     int ln = lid - rg * 32;
     int row = bid * 8 + rg;
     int rs = row;
     if (rs >= ntot) rs = ntot - 1;
+    int mid = 0;
     int wrow = rs;
-    if (rs >= N1) wrow = rs - N1;
+    if (rs >= N1) { mid = 1; wrow = rs - N1; }
+    if (rs >= n12) { mid = 2; wrow = rs - n12; }
     float acc = 0.0f;
     for (int c0 = 0; c0 < nb; c0 += 64) {
         int c1 = c0 + 64;
@@ -3209,21 +3236,30 @@ void ags_linear_q8_0_f32m_l32(int N1, int N2, int K, int ep_act, int ep_div, ACE
             unsigned int v2_1 = 0;
             unsigned int v2_2 = 0;
             unsigned int v2_3 = 0;
-            if (rs < N1) {
+            if (mid == 0) {
                 hb = (int)W1[base] | ((int)W1[base + 1] << 8);
                 int v0 = (base + 2) >> 4;
                 k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
                 k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
                 k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
-            } else {
+            }
+            else if (mid == 1) {
                 hb = (int)W2[base] | ((int)W2[base + 1] << 8);
                 int v0 = (base + 2) >> 4;
                 k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
                 k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
                 k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
             }
+            else {
+                hb = (int)W3[base] | ((int)W3[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W3, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W3, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W3, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
             float dw = k_f16_to_f32((unsigned short)hb);
             int qb = base + 2;
+            int sh = (qb & 3) * 8;
             unsigned int w0 = 0;
             unsigned int w1 = 0;
             unsigned int w2 = 0;
@@ -3232,7 +3268,6 @@ void ags_linear_q8_0_f32m_l32(int N1, int N2, int K, int ep_act, int ep_div, ACE
             unsigned int w5 = 0;
             unsigned int w6 = 0;
             unsigned int w7 = 0;
-            int sh = (qb & 3) * 8;
             if (((qb >> 2) & 3) == 0) {
                 if (sh == 0) {
                     w0 = v0_0;
@@ -3318,38 +3353,38 @@ void ags_linear_q8_0_f32m_l32(int N1, int N2, int K, int ep_act, int ep_div, ACE
                 }
             }
             float sq = 0.0f;
-            sq += Xsh[((blk - c0) * 33) + 0] * (float)(((int)(w0 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 4] * (float)(((int)(w1 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 8] * (float)(((int)(w2 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 12] * (float)(((int)(w3 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 16] * (float)(((int)(w4 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 20] * (float)(((int)(w5 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 24] * (float)(((int)(w6 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 28] * (float)(((int)(w7 & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
-            sq += Xsh[((blk - c0) * 33) + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 0] * (float)(((int)((w0 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 4] * (float)(((int)((w1 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 8] * (float)(((int)((w2 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 12] * (float)(((int)((w3 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 16] * (float)(((int)((w4 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 20] * (float)(((int)((w5 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 24] * (float)(((int)((w6 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 28] * (float)(((int)((w7 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
             acc += dw * sq;
             }
         }
@@ -3361,10 +3396,445 @@ void ags_linear_q8_0_f32m_l32(int N1, int N2, int K, int ep_act, int ep_div, ACE
         float sum = 0.0f;
         for (int l = 0; l < 32; ++l) sum += part[rg * 32 + l];
         float outv = sum + k_to_float(bias[wrow]);
-        if (ep_act != 0 && rs < N1) {
+        if (ep_act == 1 && rs < N1) {
             float vv = outv / (float)ep_div;
             outv = vv / (1.0f + kexp(-vv));
         }
+        if (rs < N1) Y1[wrow] = k_from_float(outv);
+        else if (rs < n12) Y2[wrow] = k_from_float(outv);
+        else Y3[wrow] = k_from_float(outv);
+    }
+}
+)
+
+ACE_KERNEL(ags_q8_f32m_swiglu,
+void ags_q8_f32m_swiglu(int N, int K, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y) {
+    ACE_SHARED(float, Xsh, 2112);
+    ACE_SHARED(float, part, 256);
+    ACE_SHARED(float, sred, 16);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int nb = K >> 5;
+    int rg = lid >> 4;
+    int ln = lid & 15;
+    int rloc = rg & 7;
+    int row = bid * 8 + rloc;
+    int rs = row;
+    if (rs >= N) rs = N - 1;
+    int is_up = rg >> 3;
+    float acc = 0.0f;
+    for (int c0 = 0; c0 < nb; c0 += 64) {
+        int c1 = c0 + 64;
+        if (c1 > nb) c1 = nb;
+        for (int bb = lid; bb < c1 - c0; bb += 256) {
+            int src = (c0 + bb) << 5;
+            int dst = bb * 33;
+            float f0;
+            float f1;
+            float f2;
+            float f3;
+            k_vload4f(X, src / 4 + 0, f0, f1, f2, f3);
+            Xsh[dst + 0] = f0;
+            Xsh[dst + 1] = f1;
+            Xsh[dst + 2] = f2;
+            Xsh[dst + 3] = f3;
+            float f4;
+            float f5;
+            float f6;
+            float f7;
+            k_vload4f(X, src / 4 + 1, f4, f5, f6, f7);
+            Xsh[dst + 4] = f4;
+            Xsh[dst + 5] = f5;
+            Xsh[dst + 6] = f6;
+            Xsh[dst + 7] = f7;
+            float f8;
+            float f9;
+            float f10;
+            float f11;
+            k_vload4f(X, src / 4 + 2, f8, f9, f10, f11);
+            Xsh[dst + 8] = f8;
+            Xsh[dst + 9] = f9;
+            Xsh[dst + 10] = f10;
+            Xsh[dst + 11] = f11;
+            float f12;
+            float f13;
+            float f14;
+            float f15;
+            k_vload4f(X, src / 4 + 3, f12, f13, f14, f15);
+            Xsh[dst + 12] = f12;
+            Xsh[dst + 13] = f13;
+            Xsh[dst + 14] = f14;
+            Xsh[dst + 15] = f15;
+            float f16;
+            float f17;
+            float f18;
+            float f19;
+            k_vload4f(X, src / 4 + 4, f16, f17, f18, f19);
+            Xsh[dst + 16] = f16;
+            Xsh[dst + 17] = f17;
+            Xsh[dst + 18] = f18;
+            Xsh[dst + 19] = f19;
+            float f20;
+            float f21;
+            float f22;
+            float f23;
+            k_vload4f(X, src / 4 + 5, f20, f21, f22, f23);
+            Xsh[dst + 20] = f20;
+            Xsh[dst + 21] = f21;
+            Xsh[dst + 22] = f22;
+            Xsh[dst + 23] = f23;
+            float f24;
+            float f25;
+            float f26;
+            float f27;
+            k_vload4f(X, src / 4 + 6, f24, f25, f26, f27);
+            Xsh[dst + 24] = f24;
+            Xsh[dst + 25] = f25;
+            Xsh[dst + 26] = f26;
+            Xsh[dst + 27] = f27;
+            float f28;
+            float f29;
+            float f30;
+            float f31;
+            k_vload4f(X, src / 4 + 7, f28, f29, f30, f31);
+            Xsh[dst + 28] = f28;
+            Xsh[dst + 29] = f29;
+            Xsh[dst + 30] = f30;
+            Xsh[dst + 31] = f31;
+        }
+        BARRIER();
+        for (int blk = c0 + ln; blk < c1; blk += 16) {
+            int base = (rs * nb + blk) * 34;
+            int hb = 0;
+            unsigned int v0_0 = 0;
+            unsigned int v0_1 = 0;
+            unsigned int v0_2 = 0;
+            unsigned int v0_3 = 0;
+            unsigned int v1_0 = 0;
+            unsigned int v1_1 = 0;
+            unsigned int v1_2 = 0;
+            unsigned int v1_3 = 0;
+            unsigned int v2_0 = 0;
+            unsigned int v2_1 = 0;
+            unsigned int v2_2 = 0;
+            unsigned int v2_3 = 0;
+            if (is_up == 0) {
+                hb = (int)W1[base] | ((int)W1[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            } else {
+                hb = (int)W2[base] | ((int)W2[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
+            float dw = k_f16_to_f32((unsigned short)hb);
+            int qb = base + 2;
+            int sh = (qb & 3) * 8;
+            unsigned int w0 = 0;
+            unsigned int w1 = 0;
+            unsigned int w2 = 0;
+            unsigned int w3 = 0;
+            unsigned int w4 = 0;
+            unsigned int w5 = 0;
+            unsigned int w6 = 0;
+            unsigned int w7 = 0;
+            if (((qb >> 2) & 3) == 0) {
+                if (sh == 0) {
+                    w0 = v0_0;
+                    w1 = v0_1;
+                    w2 = v0_2;
+                    w3 = v0_3;
+                    w4 = v1_0;
+                    w5 = v1_1;
+                    w6 = v1_2;
+                    w7 = v1_3;
+                } else {
+                    w0 = (v0_0 >> sh) | (v0_1 << (32 - sh));
+                    w1 = (v0_1 >> sh) | (v0_2 << (32 - sh));
+                    w2 = (v0_2 >> sh) | (v0_3 << (32 - sh));
+                    w3 = (v0_3 >> sh) | (v1_0 << (32 - sh));
+                    w4 = (v1_0 >> sh) | (v1_1 << (32 - sh));
+                    w5 = (v1_1 >> sh) | (v1_2 << (32 - sh));
+                    w6 = (v1_2 >> sh) | (v1_3 << (32 - sh));
+                    w7 = (v1_3 >> sh) | (v2_0 << (32 - sh));
+                }
+            }
+            if (((qb >> 2) & 3) == 1) {
+                if (sh == 0) {
+                    w0 = v0_1;
+                    w1 = v0_2;
+                    w2 = v0_3;
+                    w3 = v1_0;
+                    w4 = v1_1;
+                    w5 = v1_2;
+                    w6 = v1_3;
+                    w7 = v2_0;
+                } else {
+                    w0 = (v0_1 >> sh) | (v0_2 << (32 - sh));
+                    w1 = (v0_2 >> sh) | (v0_3 << (32 - sh));
+                    w2 = (v0_3 >> sh) | (v1_0 << (32 - sh));
+                    w3 = (v1_0 >> sh) | (v1_1 << (32 - sh));
+                    w4 = (v1_1 >> sh) | (v1_2 << (32 - sh));
+                    w5 = (v1_2 >> sh) | (v1_3 << (32 - sh));
+                    w6 = (v1_3 >> sh) | (v2_0 << (32 - sh));
+                    w7 = (v2_0 >> sh) | (v2_1 << (32 - sh));
+                }
+            }
+            if (((qb >> 2) & 3) == 2) {
+                if (sh == 0) {
+                    w0 = v0_2;
+                    w1 = v0_3;
+                    w2 = v1_0;
+                    w3 = v1_1;
+                    w4 = v1_2;
+                    w5 = v1_3;
+                    w6 = v2_0;
+                    w7 = v2_1;
+                } else {
+                    w0 = (v0_2 >> sh) | (v0_3 << (32 - sh));
+                    w1 = (v0_3 >> sh) | (v1_0 << (32 - sh));
+                    w2 = (v1_0 >> sh) | (v1_1 << (32 - sh));
+                    w3 = (v1_1 >> sh) | (v1_2 << (32 - sh));
+                    w4 = (v1_2 >> sh) | (v1_3 << (32 - sh));
+                    w5 = (v1_3 >> sh) | (v2_0 << (32 - sh));
+                    w6 = (v2_0 >> sh) | (v2_1 << (32 - sh));
+                    w7 = (v2_1 >> sh) | (v2_2 << (32 - sh));
+                }
+            }
+            if (((qb >> 2) & 3) == 3) {
+                if (sh == 0) {
+                    w0 = v0_3;
+                    w1 = v1_0;
+                    w2 = v1_1;
+                    w3 = v1_2;
+                    w4 = v1_3;
+                    w5 = v2_0;
+                    w6 = v2_1;
+                    w7 = v2_2;
+                } else {
+                    w0 = (v0_3 >> sh) | (v1_0 << (32 - sh));
+                    w1 = (v1_0 >> sh) | (v1_1 << (32 - sh));
+                    w2 = (v1_1 >> sh) | (v1_2 << (32 - sh));
+                    w3 = (v1_2 >> sh) | (v1_3 << (32 - sh));
+                    w4 = (v1_3 >> sh) | (v2_0 << (32 - sh));
+                    w5 = (v2_0 >> sh) | (v2_1 << (32 - sh));
+                    w6 = (v2_1 >> sh) | (v2_2 << (32 - sh));
+                    w7 = (v2_2 >> sh) | (v2_3 << (32 - sh));
+                }
+            }
+            float sq = 0.0f;
+            sq += Xsh[(blk - c0) * 33 + 0] * (float)(((int)((w0 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 1] * (float)(((int)((w0 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 2] * (float)(((int)((w0 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 3] * (float)(((int)((w0 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 4] * (float)(((int)((w1 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 5] * (float)(((int)((w1 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 6] * (float)(((int)((w1 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 7] * (float)(((int)((w1 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 8] * (float)(((int)((w2 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 9] * (float)(((int)((w2 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 10] * (float)(((int)((w2 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 11] * (float)(((int)((w2 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 12] * (float)(((int)((w3 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 13] * (float)(((int)((w3 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 14] * (float)(((int)((w3 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 15] * (float)(((int)((w3 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 16] * (float)(((int)((w4 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 17] * (float)(((int)((w4 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 18] * (float)(((int)((w4 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 19] * (float)(((int)((w4 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 20] * (float)(((int)((w5 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 21] * (float)(((int)((w5 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 22] * (float)(((int)((w5 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 23] * (float)(((int)((w5 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 24] * (float)(((int)((w6 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 25] * (float)(((int)((w6 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 26] * (float)(((int)((w6 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 27] * (float)(((int)((w6 >> 24) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 28] * (float)(((int)((w7 >> 0) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 29] * (float)(((int)((w7 >> 8) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 30] * (float)(((int)((w7 >> 16) & 255) ^ 128) - 128);
+            sq += Xsh[(blk - c0) * 33 + 31] * (float)(((int)((w7 >> 24) & 255) ^ 128) - 128);
+            acc += dw * sq;
+        }
+        BARRIER();
+    }
+    part[lid] = acc;
+    BARRIER();
+    if (ln == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < 16; ++i) s += part[rg * 16 + i];
+        sred[rg] = s;
+    }
+    BARRIER();
+    if (lid < 8) {
+        int n = bid * 8 + lid;
+        float g = sred[lid] + k_to_float(bias[n]);
+        float u = sred[8 + lid] + k_to_float(bias[n]);
+        Y[n] = k_from_float((g / (1.0f + kexp(-g))) * u);
+    }
+}
+)
+
+ACE_KERNEL(ags_linear_bf16_vec,
+void ags_linear_bf16_vec(int N1, int N2, int K, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+    ACE_SHARED(float, Xsh, 2112);
+    ACE_SHARED(float, part, 256);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int nb = K >> 5;
+    int ntot = N1 + N2;
+    int rg = lid / 32;
+    int ln = lid - rg * 32;
+    int row = bid * 8 + rg;
+    int rs = row;
+    if (rs >= ntot) rs = ntot - 1;
+    int wrow = rs;
+    if (rs >= N1) wrow = rs - N1;
+    float acc = 0.0f;
+    for (int c0 = 0; c0 < nb; c0 += 64) {
+        int c1 = c0 + 64;
+        if (c1 > nb) c1 = nb;
+        for (int bb = lid; bb < c1 - c0; bb += 256) {
+            int src = (c0 + bb) << 5;
+            int dst = bb * 33;
+            float f0;
+            float f1;
+            float f2;
+            float f3;
+            k_vload4f(X, src / 4 + 0, f0, f1, f2, f3);
+            Xsh[dst + 0] = f0;
+            Xsh[dst + 1] = f1;
+            Xsh[dst + 2] = f2;
+            Xsh[dst + 3] = f3;
+            float f4;
+            float f5;
+            float f6;
+            float f7;
+            k_vload4f(X, src / 4 + 1, f4, f5, f6, f7);
+            Xsh[dst + 4] = f4;
+            Xsh[dst + 5] = f5;
+            Xsh[dst + 6] = f6;
+            Xsh[dst + 7] = f7;
+            float f8;
+            float f9;
+            float f10;
+            float f11;
+            k_vload4f(X, src / 4 + 2, f8, f9, f10, f11);
+            Xsh[dst + 8] = f8;
+            Xsh[dst + 9] = f9;
+            Xsh[dst + 10] = f10;
+            Xsh[dst + 11] = f11;
+            float f12;
+            float f13;
+            float f14;
+            float f15;
+            k_vload4f(X, src / 4 + 3, f12, f13, f14, f15);
+            Xsh[dst + 12] = f12;
+            Xsh[dst + 13] = f13;
+            Xsh[dst + 14] = f14;
+            Xsh[dst + 15] = f15;
+            float f16;
+            float f17;
+            float f18;
+            float f19;
+            k_vload4f(X, src / 4 + 4, f16, f17, f18, f19);
+            Xsh[dst + 16] = f16;
+            Xsh[dst + 17] = f17;
+            Xsh[dst + 18] = f18;
+            Xsh[dst + 19] = f19;
+            float f20;
+            float f21;
+            float f22;
+            float f23;
+            k_vload4f(X, src / 4 + 5, f20, f21, f22, f23);
+            Xsh[dst + 20] = f20;
+            Xsh[dst + 21] = f21;
+            Xsh[dst + 22] = f22;
+            Xsh[dst + 23] = f23;
+            float f24;
+            float f25;
+            float f26;
+            float f27;
+            k_vload4f(X, src / 4 + 6, f24, f25, f26, f27);
+            Xsh[dst + 24] = f24;
+            Xsh[dst + 25] = f25;
+            Xsh[dst + 26] = f26;
+            Xsh[dst + 27] = f27;
+            float f28;
+            float f29;
+            float f30;
+            float f31;
+            k_vload4f(X, src / 4 + 7, f28, f29, f30, f31);
+            Xsh[dst + 28] = f28;
+            Xsh[dst + 29] = f29;
+            Xsh[dst + 30] = f30;
+            Xsh[dst + 31] = f31;
+        }
+        BARRIER();
+        if (row < ntot) {
+            for (int blk = c0 + ln; blk < c1; blk += 32) {
+                int base = (wrow * nb + blk) * 64;
+                unsigned int u0 = 0;
+                unsigned int u1 = 0;
+                unsigned int u2 = 0;
+                unsigned int u3 = 0;
+                unsigned int u4 = 0;
+                unsigned int u5 = 0;
+                unsigned int u6 = 0;
+                unsigned int u7 = 0;
+                unsigned int u8 = 0;
+                unsigned int u9 = 0;
+                unsigned int u10 = 0;
+                unsigned int u11 = 0;
+                unsigned int u12 = 0;
+                unsigned int u13 = 0;
+                unsigned int u14 = 0;
+                unsigned int u15 = 0;
+                if (rs < N1) {
+                    k_vload4u_a(W1, (base >> 4) + 0, u0, u1, u2, u3);
+                    k_vload4u_a(W1, (base >> 4) + 1, u4, u5, u6, u7);
+                    k_vload4u_a(W1, (base >> 4) + 2, u8, u9, u10, u11);
+                    k_vload4u_a(W1, (base >> 4) + 3, u12, u13, u14, u15);
+                }
+                else {
+                    k_vload4u_a(W2, (base >> 4) + 0, u0, u1, u2, u3);
+                    k_vload4u_a(W2, (base >> 4) + 1, u4, u5, u6, u7);
+                    k_vload4u_a(W2, (base >> 4) + 2, u8, u9, u10, u11);
+                    k_vload4u_a(W2, (base >> 4) + 3, u12, u13, u14, u15);
+                }
+                float sq = 0.0f;
+                sq += Xsh[(blk - c0) * 33 + 0] * k_bf16_to_f32((unsigned short)(u0 & 65535u)) + Xsh[(blk - c0) * 33 + 1] * k_bf16_to_f32((unsigned short)(u0 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 2] * k_bf16_to_f32((unsigned short)(u1 & 65535u)) + Xsh[(blk - c0) * 33 + 3] * k_bf16_to_f32((unsigned short)(u1 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 4] * k_bf16_to_f32((unsigned short)(u2 & 65535u)) + Xsh[(blk - c0) * 33 + 5] * k_bf16_to_f32((unsigned short)(u2 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 6] * k_bf16_to_f32((unsigned short)(u3 & 65535u)) + Xsh[(blk - c0) * 33 + 7] * k_bf16_to_f32((unsigned short)(u3 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 8] * k_bf16_to_f32((unsigned short)(u4 & 65535u)) + Xsh[(blk - c0) * 33 + 9] * k_bf16_to_f32((unsigned short)(u4 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 10] * k_bf16_to_f32((unsigned short)(u5 & 65535u)) + Xsh[(blk - c0) * 33 + 11] * k_bf16_to_f32((unsigned short)(u5 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 12] * k_bf16_to_f32((unsigned short)(u6 & 65535u)) + Xsh[(blk - c0) * 33 + 13] * k_bf16_to_f32((unsigned short)(u6 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 14] * k_bf16_to_f32((unsigned short)(u7 & 65535u)) + Xsh[(blk - c0) * 33 + 15] * k_bf16_to_f32((unsigned short)(u7 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 16] * k_bf16_to_f32((unsigned short)(u8 & 65535u)) + Xsh[(blk - c0) * 33 + 17] * k_bf16_to_f32((unsigned short)(u8 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 18] * k_bf16_to_f32((unsigned short)(u9 & 65535u)) + Xsh[(blk - c0) * 33 + 19] * k_bf16_to_f32((unsigned short)(u9 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 20] * k_bf16_to_f32((unsigned short)(u10 & 65535u)) + Xsh[(blk - c0) * 33 + 21] * k_bf16_to_f32((unsigned short)(u10 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 22] * k_bf16_to_f32((unsigned short)(u11 & 65535u)) + Xsh[(blk - c0) * 33 + 23] * k_bf16_to_f32((unsigned short)(u11 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 24] * k_bf16_to_f32((unsigned short)(u12 & 65535u)) + Xsh[(blk - c0) * 33 + 25] * k_bf16_to_f32((unsigned short)(u12 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 26] * k_bf16_to_f32((unsigned short)(u13 & 65535u)) + Xsh[(blk - c0) * 33 + 27] * k_bf16_to_f32((unsigned short)(u13 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 28] * k_bf16_to_f32((unsigned short)(u14 & 65535u)) + Xsh[(blk - c0) * 33 + 29] * k_bf16_to_f32((unsigned short)(u14 >> 16));
+                sq += Xsh[(blk - c0) * 33 + 30] * k_bf16_to_f32((unsigned short)(u15 & 65535u)) + Xsh[(blk - c0) * 33 + 31] * k_bf16_to_f32((unsigned short)(u15 >> 16));
+                acc += sq;
+            }
+        }
+        BARRIER();
+    }
+    part[lid] = acc;
+    BARRIER();
+    if (ln == 0 && row < ntot) {
+        float s = 0.0f;
+        for (int i = 0; i < 32; ++i) s += part[rg * 32 + i];
+        float outv = s + k_to_float(bias[wrow]);
         if (rs < N1) Y1[wrow] = k_from_float(outv);
         else Y2[wrow] = k_from_float(outv);
     }
@@ -3544,6 +4014,27 @@ public:
             // same row, and R rows share one cooperative activation LDS load.
             // Geometry is chosen purely from (N, K) by ags_q8_0_merged_r, so
             // no device-specific logic is needed at this call site.
+            if (fmt == 8 && args->m == 1 && K >= 32 && (K % 32) == 0 &&
+                std::getenv("Q4_BF16_NO_VEC1") == nullptr &&
+                (args->n2 == 0 || (args->weight2 && args->y2)) && args->n3 == 0) {
+                int N1b = N;
+                int N2b = (args->n2 > 0) ? static_cast<int>(args->n2) : 0;
+                ace_buffer_t w2b = w;
+                ace_buffer_t y2b = y;
+                if (N2b > 0) {
+                    w2b = AceBuffer(args->weight2);
+                    y2b = AceBuffer(args->y2);
+                }
+                int ntotb = N1b + N2b;
+                int Rb = 8;
+                int nbb = (ntotb + Rb - 1) / Rb;
+                void* bargs[] = {&N1b, &N2b, &K, x, w, w2b, bias, y, y2b};
+                int bsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_bf16_vec(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(nbb) * 256, 256, bargs, bsizes, 9);
+                return CheckAce(err, "bf16 vec launch");
+            }
             if (fmt == 8 && args->m > 1 && (K % 8) == 0) {
                 if ((K % 32) == 0 && M >= 32) {
                     int nblk = (N + 63) / 64;
@@ -3660,13 +4151,27 @@ public:
             }
             if (fmt == 0 && args->m == 1 && K >= 32 && K <= 8192 && (K % 32) == 0) {
                 static const bool no_q8_f32m = std::getenv("Q4_Q8_NO_F32M_GEMV") != nullptr;
-                if (!no_q8_f32m && (args->n2 == 0 || (args->weight2 && args->y2))) {
-                    // Exact-float decode GEMV (optionally fused pair sharing X):
-                    // stride-33 LDS activation tiles (bank-conflict-free scalar
-                    // reads), coalesced 16B funnel-shifted Q8_0 weight loads,
-                    // optional SiLU epilogue on first output.
+                static const bool no_q8_swiglu = std::getenv("Q4_Q8_NO_SWIGLU_GEMV") != nullptr;
+                if (!no_q8_swiglu && args->ep_act == 2 && args->n2 == N &&
+                    args->n3 == 0 && (N % 8) == 0 && args->weight2) {
+                    int Nq = N;
+                    int Kq = K;
+                    ace_buffer_t w2s = AceBuffer(args->weight2);
+                    void* gargs[] = {&Nq, &Kq, x, w, w2s, bias, y};
+                    int gsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream,
+                                            _ace_get_ags_q8_f32m_swiglu(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>((Nq + 7) / 8) * 256, 256,
+                                            gargs, gsizes, 7);
+                    return CheckAce(err, "q8_0 swiglu launch");
+                }
+                if (!no_q8_f32m && args->ep_act != 2 &&
+                    (args->n2 == 0 || (args->weight2 && args->y2)) &&
+                    (args->n3 == 0 || (args->weight3 && args->y3))) {
                     int N1q = N;
                     int N2q = (args->n2 > 0) ? static_cast<int>(args->n2) : 0;
+                    int N3q = (args->n3 > 0) ? static_cast<int>(args->n3) : 0;
                     int ep_act_q = args->ep_act;
                     int ep_div_q = args->ep_div > 0 ? args->ep_div : 1;
                     ace_buffer_t w2q = w;
@@ -3675,18 +4180,24 @@ public:
                         w2q = AceBuffer(args->weight2);
                         y2q = AceBuffer(args->y2);
                     }
+                    ace_buffer_t w3q = w;
+                    ace_buffer_t y3q = y;
+                    if (N3q > 0) {
+                        w3q = AceBuffer(args->weight3);
+                        y3q = AceBuffer(args->y3);
+                    }
                     int lanes_sel = (K <= 256) ? 8 : ((K <= 512) ? 16 : 32);
                     int R_sel = 256 / lanes_sel;
-                    int ntot_q = N1q + N2q;
+                    int ntot_q = N1q + N2q + N3q;
                     int nb_q = (ntot_q + R_sel - 1) / R_sel;
-                    void* sargs[] = {&N1q, &N2q, &K, &ep_act_q, &ep_div_q, x, w, w2q, bias, y, y2q};
-                    int ssizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                                    0, 0, 0, 0, 0, 0};
+                    void* sargs[] = {&N1q, &N2q, &N3q, &K, &ep_act_q, &ep_div_q, x, w, w2q, w3q, bias, y, y2q, y3q};
+                    int ssizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    0, 0, 0, 0, 0, 0, 0, 0};
                     ace_kernel_t kfn = _ace_get_ags_linear_q8_0_f32m_l32();
                     if (lanes_sel == 8) kfn = _ace_get_ags_linear_q8_0_f32m_l8();
                     else if (lanes_sel == 16) kfn = _ace_get_ags_linear_q8_0_f32m_l16();
                     err = LaunchKernelAsync(dev, call.stream, kfn, ACE_DTYPE_FLOAT32,
-                                            static_cast<size_t>(nb_q) * 256, 256, sargs, ssizes, 11);
+                                            static_cast<size_t>(nb_q) * 256, 256, sargs, ssizes, 14);
                     return CheckAce(err, "q8_0 f32m launch");
                 }
                 // Fused pair of Q8_0 GEMVs sharing x/k (e.g. HC down+inject).

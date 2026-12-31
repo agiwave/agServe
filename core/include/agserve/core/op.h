@@ -78,6 +78,10 @@ struct GemmArgs {
     // follow-up kernel before returning so callers never need a second launch.
     int32_t ep_act = 0;
     int32_t ep_div = 1;
+    // Optional third GEMM sharing x/k/format/bias (e.g. GDN/QSA input projections).
+    BufferHandle weight3 = nullptr; // `format` [n3, k]
+    BufferHandle y3 = nullptr;      // F32 [m, n3]
+    int64_t n3 = 0;                 // 0 disables third matrix
 };
 
 // RMSNorm over the last dimension: y[r, j] = x[r, j] * weight[j] / rms(x[r]).
@@ -212,6 +216,8 @@ struct HyperConnectionArgs {
     int64_t rank = 0;    // low rank (down_act total elements derive from a/out size)
     float eps = 1e-6f;
     int32_t kind = 0;
+    // Extra weight/bias handle for fused kinds (kind 5: norm weight; kind 6: bias).
+    BufferHandle w_norm = nullptr;
 };
 
 // ---------------------------------------------------------------------------

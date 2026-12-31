@@ -563,7 +563,7 @@ Status Qwen4Executor::RunPle(int m, int n_batch_seqs, const Q4Layer& lw) {
 
 Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down,
                                const Q4Tensor& inject, const Q4Tensor& up,
-                               DeviceBuffer* x_out) {
+                               DeviceBuffer* x_out, bool norm_done) {
     const Qwen4Config& cfg = model_.cfg;
     core::HyperConnectionArgs args;
     args.m = m;
@@ -577,15 +577,18 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     if (!nst.ok()) return nst;
     args.b = norm_b->handle();
     args.out = ws_[0].hn->handle();
-    args.kind = 1;
-    auto ht0 = std::chrono::steady_clock::now();
-    Status st = CallOp(0, OpCode::kHyperConnection, &args);
-    if (std::getenv("Q4_HC_TIMING")) {
-        double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - ht0).count();
-        std::fprintf(stderr, "[hc-m=%d] kind=1 %.3fms\n", m, ms);
+    Status st = Status::Ok();
+    if (!norm_done) {
+        args.kind = 1;
+        auto ht0 = std::chrono::steady_clock::now();
+        st = CallOp(0, OpCode::kHyperConnection, &args);
+        if (std::getenv("Q4_HC_TIMING")) {
+            double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - ht0).count();
+            std::fprintf(stderr, "[hc-m=%d] kind=1 %.3fms\n", m, ms);
+        }
+        if (!st.ok()) return st;
     }
-    if (!st.ok()) return st;
     // HC down (n=hc_rank) and inject (n=hc) share the same activation hn and
     // K=hc_dim; fuse them into one Q8_0 GEMV launch (saves ~80 launches/step).
     // Under a VRAM budget inject may be host-resident (buf null, host non-null),
@@ -642,6 +645,23 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
         }
         if (!st.ok()) return st;
     }
+    bool fuse_up_mix = (m == 1 && up.format == core::QuantFormat::kQ8_0 &&
+                        up.device == 0 && cfg.hc <= 4 &&
+                        (cfg.hidden % 32) == 0 && cfg.hc_rank > 0 &&
+                        cfg.hc_rank <= 1024 && (cfg.hc_rank % 32) == 0 &&
+                        std::getenv("Q4_HC_NO_UP_MIX") == nullptr);
+    if (fuse_up_mix) {
+        const DeviceBuffer* up_b = nullptr;
+        Status ubst = WeightBuffer(0, up, &up_b);
+        if (!ubst.ok()) return ubst;
+        args.kind = 6;
+        args.a = ws_[0].t->handle();
+        args.c = up_b->handle();
+        args.b = ws_[0].hn->handle();
+        args.out = x_out->handle();
+        args.w_norm = ws_[0].zero_bias->handle();
+        return CallOp(0, OpCode::kHyperConnection, &args);
+    }
     st = RunGemm(m, cfg.hc_dim, cfg.hc_rank, up, *ws_[0].t, ws_[0].u.get());
     if (!st.ok()) return st;
     args.kind = 3;
@@ -658,7 +678,8 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
     return st;
 }
 
-Status Qwen4Executor::RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y) {
+Status Qwen4Executor::RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y,
+                                  const Q4Tensor* fuse_norm, DeviceBuffer* fuse_hn) {
     core::HyperConnectionArgs args;
     args.m = m;
     args.d = model_.cfg.hidden;
@@ -667,7 +688,16 @@ Status Qwen4Executor::RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y)
     args.a = h->handle();
     args.b = y.handle();
     args.c = ws_[0].raw->handle();
-    args.kind = 4;
+    if (fuse_norm != nullptr) {
+        const DeviceBuffer* nb = nullptr;
+        Status nst = WeightBuffer(0, *fuse_norm, &nb);
+        if (!nst.ok()) return nst;
+        args.w_norm = nb->handle();
+        args.out = fuse_hn->handle();
+        args.kind = 5;
+    } else {
+        args.kind = 4;
+    }
     return CallOp(0, OpCode::kHyperConnection, &args);
 }
 
@@ -678,12 +708,48 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m, int n_batch_seqs) {
     int hv = cfg.gdn_hv;
     int hk = cfg.gdn_hk;
     int S = cfg.gdn_s;
-    Status st = RunGemm(m, C, cfg.hidden, lw.attn_qkv, *ws_[0].y, ws_[0].qkv.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, hv * S, cfg.hidden, lw.attn_gate, *ws_[0].y, ws_[0].z.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, 2 * hv, cfg.hidden, lw.ssm_beta_alpha, *ws_[0].y, ws_[0].ba.get());
-    if (!st.ok()) return st;
+    bool fuse_gdn3 = (m == 1 && lw.attn_qkv.format == core::QuantFormat::kQ8_0 &&
+                      lw.attn_gate.format == core::QuantFormat::kQ8_0 &&
+                      lw.ssm_beta_alpha.format == core::QuantFormat::kQ8_0 &&
+                      lw.attn_qkv.device == 0 && lw.attn_gate.device == 0 &&
+                      lw.ssm_beta_alpha.device == 0 && cfg.hidden >= 32 &&
+                      cfg.hidden <= 8192 && (cfg.hidden % 32) == 0 &&
+                      std::getenv("Q4_Q8_NO_F32M_GEMV") == nullptr);
+    Status st = Status::Ok();
+    if (fuse_gdn3) {
+        const DeviceBuffer* w1 = nullptr;
+        const DeviceBuffer* w2 = nullptr;
+        const DeviceBuffer* w3 = nullptr;
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_qkv, &w1));
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_gate, &w2));
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ssm_beta_alpha, &w3));
+        core::GemmArgs ga;
+        ga.x = ws_[0].y->handle();
+        ga.weight = w1->handle();
+        ga.weight2 = w2->handle();
+        ga.weight3 = w3->handle();
+        ga.bias = ws_[0].zero_bias->handle();
+        ga.y = ws_[0].qkv->handle();
+        ga.y2 = ws_[0].z->handle();
+        ga.y3 = ws_[0].ba->handle();
+        ga.scratch = ws_[0].scratch->handle();
+        ga.m = 1;
+        ga.n = C;
+        ga.n2 = hv * S;
+        ga.n3 = 2 * hv;
+        ga.k = cfg.hidden;
+        ga.scratch_elems = 16384;
+        ga.format = lw.attn_qkv.format;
+        st = CallOp(0, OpCode::kGemm, &ga);
+        if (!st.ok()) return st;
+    } else {
+        st = RunGemm(m, C, cfg.hidden, lw.attn_qkv, *ws_[0].y, ws_[0].qkv.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, hv * S, cfg.hidden, lw.attn_gate, *ws_[0].y, ws_[0].z.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, 2 * hv, cfg.hidden, lw.ssm_beta_alpha, *ws_[0].y, ws_[0].ba.get());
+        if (!st.ok()) return st;
+    }
 
     core::GatedDeltaNetArgs args;
     args.m = m;
@@ -743,16 +809,81 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m, int n_batch_seqs) {
     const Q4Layer& lw = model_.layers[static_cast<size_t>(qsa_layers_[static_cast<size_t>(qsa_ord)])];
     int qsa_out_dim = cfg.qsa_heads * cfg.qsa_head_dim;
     int kv_dim = cfg.qsa_kv_heads * cfg.qsa_head_dim;
-    Status st = RunGemm(m, qsa_out_dim * 2, cfg.hidden, lw.attn_q, *ws_[0].y, ws_[0].q_full.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_k, *ws_[0].y, ws_[0].k_raw.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_v, *ws_[0].y, ws_[0].v_raw.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, cfg.idx_heads * cfg.idx_dim, cfg.hidden, lw.idx_q_proj, *ws_[0].y, ws_[0].idx_q_raw.get());
-    if (!st.ok()) return st;
-    st = RunGemm(m, cfg.idx_dim, cfg.hidden, lw.idx_k_proj, *ws_[0].y, ws_[0].idx_k_raw.get());
-    if (!st.ok()) return st;
+    Status st = Status::Ok();
+    bool fuse_qsa3 = (m == 1 && lw.attn_q.format == core::QuantFormat::kQ8_0 &&
+                      lw.attn_k.format == core::QuantFormat::kQ8_0 &&
+                      lw.attn_v.format == core::QuantFormat::kQ8_0 &&
+                      lw.attn_q.device == 0 && lw.attn_k.device == 0 && lw.attn_v.device == 0 &&
+                      cfg.hidden >= 32 && cfg.hidden <= 8192 && (cfg.hidden % 32) == 0 &&
+                      std::getenv("Q4_Q8_NO_F32M_GEMV") == nullptr);
+    if (fuse_qsa3) {
+        const DeviceBuffer* w1 = nullptr;
+        const DeviceBuffer* w2 = nullptr;
+        const DeviceBuffer* w3 = nullptr;
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_q, &w1));
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_k, &w2));
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.attn_v, &w3));
+        core::GemmArgs ga;
+        ga.x = ws_[0].y->handle();
+        ga.weight = w1->handle();
+        ga.weight2 = w2->handle();
+        ga.weight3 = w3->handle();
+        ga.bias = ws_[0].zero_bias->handle();
+        ga.y = ws_[0].q_full->handle();
+        ga.y2 = ws_[0].k_raw->handle();
+        ga.y3 = ws_[0].v_raw->handle();
+        ga.scratch = ws_[0].scratch->handle();
+        ga.m = 1;
+        ga.n = qsa_out_dim * 2;
+        ga.n2 = kv_dim;
+        ga.n3 = kv_dim;
+        ga.k = cfg.hidden;
+        ga.scratch_elems = 16384;
+        ga.format = lw.attn_q.format;
+        st = CallOp(0, OpCode::kGemm, &ga);
+        if (!st.ok()) return st;
+    } else {
+        st = RunGemm(m, qsa_out_dim * 2, cfg.hidden, lw.attn_q, *ws_[0].y, ws_[0].q_full.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_k, *ws_[0].y, ws_[0].k_raw.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, kv_dim, cfg.hidden, lw.attn_v, *ws_[0].y, ws_[0].v_raw.get());
+        if (!st.ok()) return st;
+    }
+    int idx_qn = cfg.idx_heads * cfg.idx_dim;
+    int idx_kn = cfg.idx_dim;
+    bool fuse_idx2 = (m == 1 && lw.idx_q_proj.format == core::QuantFormat::kBF16 &&
+                      lw.idx_k_proj.format == core::QuantFormat::kBF16 &&
+                      lw.idx_q_proj.device == 0 && lw.idx_k_proj.device == 0 &&
+                      cfg.hidden >= 32 && (cfg.hidden % 32) == 0 &&
+                      std::getenv("Q4_BF16_NO_VEC1") == nullptr);
+    if (fuse_idx2) {
+        const DeviceBuffer* w1 = nullptr;
+        const DeviceBuffer* w2 = nullptr;
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.idx_q_proj, &w1));
+        AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.idx_k_proj, &w2));
+        core::GemmArgs ga;
+        ga.x = ws_[0].y->handle();
+        ga.weight = w1->handle();
+        ga.weight2 = w2->handle();
+        ga.bias = ws_[0].zero_bias->handle();
+        ga.y = ws_[0].idx_q_raw->handle();
+        ga.y2 = ws_[0].idx_k_raw->handle();
+        ga.scratch = ws_[0].scratch->handle();
+        ga.m = 1;
+        ga.n = idx_qn;
+        ga.n2 = idx_kn;
+        ga.k = cfg.hidden;
+        ga.scratch_elems = 16384;
+        ga.format = lw.idx_q_proj.format;
+        st = CallOp(0, OpCode::kGemm, &ga);
+        if (!st.ok()) return st;
+    } else {
+        st = RunGemm(m, idx_qn, cfg.hidden, lw.idx_q_proj, *ws_[0].y, ws_[0].idx_q_raw.get());
+        if (!st.ok()) return st;
+        st = RunGemm(m, idx_kn, cfg.hidden, lw.idx_k_proj, *ws_[0].y, ws_[0].idx_k_raw.get());
+        if (!st.ok()) return st;
+    }
 
     core::SparseAttentionArgs a;
     a.m = m;
@@ -1034,7 +1165,10 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             // visible; CPU slices count toward the combined cpu total.
             double* gu_acc = (dev != 0) ? &pt.moe_slice_gpu_gu : &pt.moe_slice_cpu;
             double* down_acc = (dev != 0) ? &pt.moe_slice_gpu_down : &pt.moe_slice_cpu;
-            args.kind = 1;
+            bool gu_fused = (mc == 1 && args.fmt_gu == 6 &&
+                             (cfg.hidden % 32) == 0 && (cfg.inter % 16) == 0 &&
+                             std::getenv("Q4_MOE_NO_IQ4S_FUSED") == nullptr);
+            args.kind = gu_fused ? 5 : 1;
             {
                 PhaseClock c(gu_acc);
                 auto mt0 = std::chrono::steady_clock::now();
@@ -1042,12 +1176,12 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
                 if (std::getenv("Q4_MOE_TIMING")) {
                     double ms = std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - mt0).count();
-                    std::fprintf(stderr, "[moe-m=%d] kind=1 %.3fms\n", m, ms);
+                    std::fprintf(stderr, "[moe-m=%d] kind=%d %.3fms\n", m, args.kind, ms);
                 }
                 if (!st.ok()) return st;
             }
-            args.kind = 2;
-            {
+            if (!gu_fused) {
+                args.kind = 2;
                 PhaseClock c(gu_acc);
                 auto mt0 = std::chrono::steady_clock::now();
                 Status st = CallOp(dev, OpCode::kMixtureOfExperts, &args);
@@ -1104,17 +1238,48 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
 
     {
         PhaseClock c(&pt.moe_merge);
-        Status st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_gate_shexp, *ws_[0].y, ws_[0].sh_g.get());
-        if (!st.ok()) return st;
-        st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_up_shexp, *ws_[0].y, ws_[0].sh_u.get());
-        if (!st.ok()) return st;
-        core::SwiGLUArgs sw;
-        sw.gate = ws_[0].sh_g->handle();
-        sw.up = ws_[0].sh_u->handle();
-        sw.out = ws_[0].sh_a->handle();
-        sw.n = static_cast<int64_t>(m) * cfg.inter;
-        st = CallOp(0, OpCode::kSwiGLU, &sw);
-        if (!st.ok()) return st;
+        Status st = Status::Ok();
+        bool fuse_sh_swiglu = (m == 1 && lw.ffn_gate_shexp.format == core::QuantFormat::kQ8_0 &&
+                               lw.ffn_up_shexp.format == core::QuantFormat::kQ8_0 &&
+                               lw.ffn_gate_shexp.device == 0 && lw.ffn_up_shexp.device == 0 &&
+                               cfg.hidden >= 32 && cfg.hidden <= 8192 && (cfg.hidden % 32) == 0 &&
+                               (cfg.inter % 8) == 0 &&
+                               std::getenv("Q4_Q8_NO_SWIGLU_GEMV") == nullptr);
+        if (fuse_sh_swiglu) {
+            const DeviceBuffer* wg = nullptr;
+            const DeviceBuffer* wu = nullptr;
+            AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ffn_gate_shexp, &wg));
+            AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ffn_up_shexp, &wu));
+            core::GemmArgs ga;
+            ga.x = ws_[0].y->handle();
+            ga.weight = wg->handle();
+            ga.weight2 = wu->handle();
+            ga.bias = ws_[0].zero_bias->handle();
+            ga.y = ws_[0].sh_a->handle();
+            ga.y2 = ws_[0].sh_u->handle();
+            ga.scratch = ws_[0].scratch->handle();
+            ga.m = 1;
+            ga.n = cfg.inter;
+            ga.n2 = cfg.inter;
+            ga.k = cfg.hidden;
+            ga.scratch_elems = 16384;
+            ga.format = lw.ffn_gate_shexp.format;
+            ga.ep_act = 2;
+            st = CallOp(0, OpCode::kGemm, &ga);
+            if (!st.ok()) return st;
+        } else {
+            st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_gate_shexp, *ws_[0].y, ws_[0].sh_g.get());
+            if (!st.ok()) return st;
+            st = RunGemm(m, cfg.inter, cfg.hidden, lw.ffn_up_shexp, *ws_[0].y, ws_[0].sh_u.get());
+            if (!st.ok()) return st;
+            core::SwiGLUArgs sw;
+            sw.gate = ws_[0].sh_g->handle();
+            sw.up = ws_[0].sh_u->handle();
+            sw.out = ws_[0].sh_a->handle();
+            sw.n = static_cast<int64_t>(m) * cfg.inter;
+            st = CallOp(0, OpCode::kSwiGLU, &sw);
+            if (!st.ok()) return st;
+        }
         st = RunGemm(m, cfg.hidden, cfg.inter, lw.ffn_down_shexp, *ws_[0].sh_a, ws_[0].sh_y.get());
         if (!st.ok()) return st;
 
@@ -1197,8 +1362,13 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     Q4Tensor empty;
     const int l_begin = model_.layer_begin;
     const int l_end = model_.layer_end > l_begin ? model_.layer_end : cfg.n_layers;
+    bool carry_attn_norm = false;
+    bool head_norm_done = false;
     for (int l = l_begin; l < l_end; ++l) {
         const Q4Layer& lw = model_.layers[static_cast<size_t>(l)];
+        bool attn_nd = carry_attn_norm;
+        carry_attn_norm = false;
+
         if (l == cfg.ple_layer) {
             PhaseClock c(&pt.ple);
             AGSERVE_RETURN_IF_ERROR(RunPle(m, n_batch_seqs, lw));
@@ -1206,7 +1376,7 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
         {
             PhaseClock c(&pt.hcsub_attn);
             AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_attn_norm, lw.hc_attn_down,
-                                             lw.hc_attn_inject, lw.hc_attn_up, ws_[0].y.get()));
+                                             lw.hc_attn_inject, lw.hc_attn_up, ws_[0].y.get(), attn_nd));
         }
         {
             PhaseClock c(&pt.attn_core);
@@ -1216,15 +1386,18 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                 AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m, n_batch_seqs));
             }
         }
+        bool hc_fuse_on = (m == 1 && std::getenv("Q4_HC_NO_NORM_FUSE") == nullptr);
         {
             PhaseClock c(&pt.inject);
-            AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+            AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out,
+                                                hc_fuse_on ? &lw.hc_ffn_norm : nullptr,
+                                                ws_[0].hn.get()));
         }
 
         {
             PhaseClock c(&pt.hcsub_ffn);
             AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_ffn_norm, lw.hc_ffn_down,
-                                             lw.hc_ffn_inject, lw.hc_ffn_up, ws_[0].y.get()));
+                                             lw.hc_ffn_inject, lw.hc_ffn_up, ws_[0].y.get(), hc_fuse_on));
         }
         {
             PhaseClock c(&pt.moe);
@@ -1232,7 +1405,19 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
         }
         {
             PhaseClock c(&pt.inject);
-            AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out));
+            bool fuse_next_attn = (hc_fuse_on && l + 1 < l_end && (l + 1) != cfg.ple_layer);
+            bool fuse_head = (hc_fuse_on && !fuse_next_attn && (l + 1 >= l_end) &&
+                              l_begin == 0 && l_end == cfg.n_layers && !sample_rows_wave.empty());
+            const Q4Tensor* fnorm = nullptr;
+            if (fuse_next_attn) {
+                fnorm = &model_.layers[static_cast<size_t>(l + 1)].hc_attn_norm;
+            } else if (fuse_head) {
+                fnorm = &model_.output_hc_norm;
+            }
+            if (fuse_next_attn) carry_attn_norm = true;
+            if (fuse_head) head_norm_done = true;
+            AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out,
+                                                fnorm, ws_[0].hn.get()));
         }
     }
 
@@ -1254,7 +1439,7 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                                  "Qwen4 wave has more sampled rows than sequence slots");
         }
         AGSERVE_RETURN_IF_ERROR(RunHcSub(m, model_.output_hc_norm, model_.output_hc_down,
-                                         empty, model_.output_hc_up, ws_[0].y.get()));
+                                         empty, model_.output_hc_up, ws_[0].y.get(), head_norm_done));
         bool contiguous0 = true;
         for (int i = 0; i < s; ++i) {
             if (sample_rows_wave[static_cast<size_t>(i)] != i) {

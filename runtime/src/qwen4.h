@@ -312,8 +312,10 @@ private:
                                       std::vector<Qwen4SlotState>& slots);
     core::Status RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down,
                           const Q4Tensor& inject, const Q4Tensor& up,
-                          DeviceBuffer* x_out);
-    core::Status RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y);
+                          DeviceBuffer* x_out, bool norm_done = false);
+    core::Status RunHcInject(int m, DeviceBuffer* h, const DeviceBuffer& y,
+                             const Q4Tensor* fuse_norm = nullptr,
+                             DeviceBuffer* fuse_hn = nullptr);
     core::Status RunGdn(int gdn_ord, int m, int n_batch_seqs);
     core::Status RunQsa(int qsa_ord, int m, int n_batch_seqs);
     core::Status RunMoe(int m, const Q4Layer& lw);
