@@ -242,7 +242,7 @@ Status Qwen4Executor::RunGemm(int m, int n, int k, const Q4Tensor& w,
     args.m = m;
     args.n = n;
     args.k = k;
-    args.scratch_elems = 16384;
+    args.scratch_elems = wsd.scratch_floats;
     args.format = w.format;
     // Reuse the int8 activation quantization produced by the previous GEMM
     // when this call reads the exact same input buffer/shape on the same
@@ -424,7 +424,16 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gv)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gvn)).ok()) return st;
 
-    if (!(st = F(16384, &w.scratch)).ok()) return st;
+    // Split-K partials for dense GEMMs only need a few times the GEMM output
+    // size; cap the buffer so large max_tokens settings stay bounded.
+    int64_t scratch_floats = 16384;
+    if (M > 1) {
+        int64_t want = static_cast<int64_t>(M) * 1024;
+        if (want > 4 * 1024 * 1024) want = 4 * 1024 * 1024;
+        if (want > scratch_floats) scratch_floats = want;
+    }
+    w.scratch_floats = scratch_floats;
+    if (!(st = F(static_cast<size_t>(scratch_floats), &w.scratch)).ok()) return st;
     {
         const size_t qk_max = 8192;
         const size_t qblocks = qk_max / 32;
@@ -633,7 +642,7 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
         ga.n = cfg.hc_rank;
         ga.n2 = cfg.hc;
         ga.k = cfg.hc_dim;
-        ga.scratch_elems = 16384;
+        ga.scratch_elems = ws_[0].scratch_floats;
         ga.format = down.format;
         ga.ep_act = 1;
         ga.ep_div = cfg.hc;
@@ -753,7 +762,7 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m, int n_batch_seqs) {
         ga.n2 = hv * S;
         ga.n3 = 2 * hv;
         ga.k = cfg.hidden;
-        ga.scratch_elems = 16384;
+        ga.scratch_elems = ws_[0].scratch_floats;
         ga.format = lw.attn_qkv.format;
         st = CallOp(0, OpCode::kGemm, &ga);
         if (!st.ok()) return st;
@@ -867,7 +876,7 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m, int n_batch_seqs) {
         ga.n2 = kv_dim;
         ga.n3 = kv_dim;
         ga.k = cfg.hidden;
-        ga.scratch_elems = 16384;
+        ga.scratch_elems = ws_[0].scratch_floats;
         ga.format = lw.attn_q.format;
         st = CallOp(0, OpCode::kGemm, &ga);
         if (!st.ok()) return st;
@@ -903,7 +912,7 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m, int n_batch_seqs) {
         ga.n = idx_qn;
         ga.n2 = idx_kn;
         ga.k = cfg.hidden;
-        ga.scratch_elems = 16384;
+        ga.scratch_elems = ws_[0].scratch_floats;
         ga.format = lw.idx_q_proj.format;
         st = CallOp(0, OpCode::kGemm, &ga);
         if (!st.ok()) return st;
@@ -1027,7 +1036,7 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             ga.n = cfg.n_experts;
             ga.n2 = 1;
             ga.k = cfg.hidden;
-            ga.scratch_elems = 16384;
+            ga.scratch_elems = ws_[0].scratch_floats;
             ga.format = lw.router.format;
             Status gst = CallOp(dev, OpCode::kGemm, &ga);
             if (!gst.ok()) return gst;
@@ -1298,7 +1307,7 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             ga.n = cfg.inter;
             ga.n2 = cfg.inter;
             ga.k = cfg.hidden;
-            ga.scratch_elems = 16384;
+            ga.scratch_elems = ws_[0].scratch_floats;
             ga.format = lw.ffn_gate_shexp.format;
             ga.ep_act = 2;
             st = CallOp(0, OpCode::kGemm, &ga);

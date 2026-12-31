@@ -244,6 +244,8 @@ private:
         std::unique_ptr<DeviceBuffer> sh_g, sh_u, sh_a, sh_y;
         std::unique_ptr<DeviceBuffer> ple_emb, ple_key, ple_val, ple_gv, ple_gvn;
         std::unique_ptr<DeviceBuffer> scratch, zero_bias, logits, head_in;
+        // Element capacity of `scratch` (split-K partials for dense GEMMs).
+        int64_t scratch_floats = 0;
         // Int8 activation quantization scratch shared by dense dp4a GEMMs and
         // (later) grouped dp4a expert kernels. q bytes cover the largest K per
         // token (8192); scales/sums cover K/32 blocks per token.
