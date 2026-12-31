@@ -1344,6 +1344,170 @@ void ags_moe_gu_act_iq4s(int D, int inter, int top_k, ACE_T* x, int* idx, unsign
 }
 )
 
+
+ACE_KERNEL(ags_moe_gu_act_q4k,
+void ags_moe_gu_act_q4k(int D, int inter, int top_k, ACE_T* x, int* idx, unsigned char* w_gate, unsigned char* w_up, ACE_T* act_out, int e_begin, int e_end, int e_shift, int* slot_list, int slot_count) {
+    ACE_SHARED(float, Xsh, 2112);
+    ACE_SHARED(float, part, 512);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int nb32 = D >> 5;
+    int nb256 = D >> 8;
+    int ngrp = inter / 32;
+    int tk = bid / ngrp;
+    int ng = bid - tk * ngrp;
+    int rg = lid >> 3;
+    int ln = lid & 7;
+    int n = ng * 32 + rg;
+    int e = idx[tk];
+    int resident = 1;
+    if (slot_count > 0) {
+        resident = 0;
+        for (int i = 0; i < slot_count; ++i) {
+            if (slot_list[i] == e) { resident = 1; break; }
+        }
+    } else if (e < e_begin || e >= e_end) {
+        resident = 0;
+    }
+    int row = (e - e_shift) * inter + n;
+    for (int bb = lid; bb < nb32; bb += 256) {
+        int src = bb << 5;
+        for (int kk = 0; kk < 8; ++kk) {
+            float a0;
+            float a1;
+            float a2;
+            float a3;
+            k_vload4f(x, (src >> 2) + kk, a0, a1, a2, a3);
+            int dst = bb * 33 + kk * 4;
+            Xsh[dst + 0] = a0;
+            Xsh[dst + 1] = a1;
+            Xsh[dst + 2] = a2;
+            Xsh[dst + 3] = a3;
+        }
+    }
+    BARRIER();
+    float ag = 0.0f;
+    float au = 0.0f;
+    if (resident != 0 && ln < nb256) {
+        int base = (row * nb256 + ln) * 144;
+        int hbg = ((int)w_gate[base] | ((int)w_gate[base + 1] << 8));
+        int mbg = ((int)w_gate[base + 2] | ((int)w_gate[base + 3] << 8));
+        int hbu = ((int)w_up[base] | ((int)w_up[base + 1] << 8));
+        int mbu = ((int)w_up[base + 2] | ((int)w_up[base + 3] << 8));
+        float dg = k_f16_to_f32((unsigned short)hbg);
+        float dmg = k_f16_to_f32((unsigned short)mbg);
+        float du = k_f16_to_f32((unsigned short)hbu);
+        float dmu = k_f16_to_f32((unsigned short)mbu);
+        for (int g = 0; g < 4; ++g) {
+            float sg0 = 0.0f;
+            float sg1 = 0.0f;
+            float su0 = 0.0f;
+            float su1 = 0.0f;
+            float sx0 = 0.0f;
+            float sx1 = 0.0f;
+            int j0 = g * 2;
+            int j1 = g * 2 + 1;
+            int scg0 = 0;
+            int mng0 = 0;
+            int scg1 = 0;
+            int mng1 = 0;
+            int scu0 = 0;
+            int mnu0 = 0;
+            int scu1 = 0;
+            int mnu1 = 0;
+            if (j0 < 4) {
+                scg0 = ((int)w_gate[base + 4 + j0]) & 63;
+                mng0 = ((int)w_gate[base + 8 + j0]) & 63;
+                scu0 = ((int)w_up[base + 4 + j0]) & 63;
+                mnu0 = ((int)w_up[base + 8 + j0]) & 63;
+            } else {
+                scg0 = (((int)w_gate[base + 8 + j0]) & 15) | ((((int)w_gate[base + j0]) >> 6) << 4);
+                mng0 = (((int)w_gate[base + 8 + j0]) >> 4) | ((((int)w_gate[base + 4 + j0]) >> 6) << 4);
+                scu0 = (((int)w_up[base + 8 + j0]) & 15) | ((((int)w_up[base + j0]) >> 6) << 4);
+                mnu0 = (((int)w_up[base + 8 + j0]) >> 4) | ((((int)w_up[base + 4 + j0]) >> 6) << 4);
+            }
+            if (j1 < 4) {
+                scg1 = ((int)w_gate[base + 4 + j1]) & 63;
+                mng1 = ((int)w_gate[base + 8 + j1]) & 63;
+                scu1 = ((int)w_up[base + 4 + j1]) & 63;
+                mnu1 = ((int)w_up[base + 8 + j1]) & 63;
+            } else {
+                scg1 = (((int)w_gate[base + 8 + j1]) & 15) | ((((int)w_gate[base + j1]) >> 6) << 4);
+                mng1 = (((int)w_gate[base + 8 + j1]) >> 4) | ((((int)w_gate[base + 4 + j1]) >> 6) << 4);
+                scu1 = (((int)w_up[base + 8 + j1]) & 15) | ((((int)w_up[base + j1]) >> 6) << 4);
+                mnu1 = (((int)w_up[base + 8 + j1]) >> 4) | ((((int)w_up[base + 4 + j1]) >> 6) << 4);
+            }
+            int qoff = base + 16 + 32 * g;
+            int xb0 = (ln * 8 + j0) * 33;
+            int xb1 = (ln * 8 + j1) * 33;
+            for (int h = 0; h < 2; ++h) {
+                unsigned int g0;
+                unsigned int g1;
+                unsigned int g2;
+                unsigned int g3;
+                unsigned int u0;
+                unsigned int u1;
+                unsigned int u2;
+                unsigned int u3;
+                int vi = (qoff >> 4) + h;
+                k_vload4u_a(w_gate, vi, g0, g1, g2, g3);
+                k_vload4u_a(w_up, vi, u0, u1, u2, u3);
+                for (int wi = 0; wi < 4; ++wi) {
+                    unsigned int wg = 0;
+                    unsigned int wu = 0;
+                    if (wi == 0) {
+                        wg = g0;
+                        wu = u0;
+                    } else if (wi == 1) {
+                        wg = g1;
+                        wu = u1;
+                    } else if (wi == 2) {
+                        wg = g2;
+                        wu = u2;
+                    } else {
+                        wg = g3;
+                        wu = u3;
+                    }
+                    for (int u = 0; u < 4; ++u) {
+                        int sh = u * 8;
+                        int xoff = h * 16 + wi * 4 + u;
+                        float x0 = Xsh[xb0 + xoff];
+                        float x1 = Xsh[xb1 + xoff];
+                        int qg0 = (int)((wg >> sh) & 15u);
+                        int qu0 = (int)((wu >> sh) & 15u);
+                        int qg1 = (int)((wg >> (sh + 4)) & 15u);
+                        int qu1 = (int)((wu >> (sh + 4)) & 15u);
+                        sg0 += x0 * (float)qg0;
+                        su0 += x0 * (float)qu0;
+                        sx0 += x0;
+                        sg1 += x1 * (float)qg1;
+                        su1 += x1 * (float)qu1;
+                        sx1 += x1;
+                    }
+                }
+            }
+            ag += dg * (float)scg0 * sg0 - dmg * (float)mng0 * sx0;
+            ag += dg * (float)scg1 * sg1 - dmg * (float)mng1 * sx1;
+            au += du * (float)scu0 * su0 - dmu * (float)mnu0 * sx0;
+            au += du * (float)scu1 * su1 - dmu * (float)mnu1 * sx1;
+        }
+    }
+    part[lid] = ag;
+    part[256 + lid] = au;
+    BARRIER();
+    if (ln == 0) {
+        float tg = 0.0f;
+        float tu = 0.0f;
+        int pb = rg * 8;
+        for (int i = 0; i < 8; ++i) {
+            tg += part[pb + i];
+            tu += part[256 + pb + i];
+        }
+        act_out[tk * inter + n] = k_from_float((tg / (1.0f + kexp(-tg))) * tu);
+    }
+}
+)
+
 ACE_KERNEL(ags_moe_down_q5k_pair,
 void ags_moe_down_q5k_pair(int D, int inter, int top_k, ACE_T* act, int* idx, unsigned char* w_down, ACE_T* ye, int e_begin, int e_end, int e_shift, int* slot_list, int slot_count) {
     ACE_SHARED(float, Xsh, 1056);
@@ -6176,10 +6340,13 @@ public:
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_merge(), ACE_DTYPE_FLOAT32,
                                     static_cast<size_t>(m) * d, 256, args, sizes, 10);
         } else if (a->kind == 5) {
-            // Fused IQ4_XS gate/up + SwiGLU decode (m=1) writing act directly.
-            if (m != 1 || fmt_gu != 6 || (d % 32) != 0 || (inter % 16) != 0 ||
+            // Fused quantized gate/up + SwiGLU decode (m=1) writing act directly.
+            bool ok_fmt = (fmt_gu == 6 && (d % 32) == 0 && (inter % 16) == 0);
+            bool ok_q4k = (fmt_gu == 2 && (d % 256) == 0 && d <= 2048 && (inter % 32) == 0);
+            if (m != 1 || !(ok_fmt || ok_q4k) ||
                 !a->x || !a->idx || !a->w_gate_exps || !a->w_up_exps || !a->act) {
-                return Status::Error(StatusCode::kInvalidArgument, "mixture_of_experts: gu_iq4s invalid");
+                return Status::Error(StatusCode::kInvalidArgument,
+                                     "mixture_of_experts: fused gu used with unsupported shape");
             }
             void* fargs[] = {&d, &inter, &topk, AceBuffer(a->x), AceBuffer(a->idx),
                              AceBuffer(a->w_gate_exps), AceBuffer(a->w_up_exps), AceBuffer(a->act),
@@ -6188,9 +6355,15 @@ public:
                              &slot_count};
             int fsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0,
                             sizeof(int), sizeof(int), sizeof(int), 0, sizeof(int)};
-            int ncta = topk * (inter / 16);
-            err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_gu_act_iq4s(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(ncta) * 256, 256, fargs, fsizes, 13);
+            if (fmt_gu == 2) {
+                int ncta = topk * (inter / 32);
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_gu_act_q4k(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(ncta) * 256, 256, fargs, fsizes, 13);
+            } else {
+                int ncta = topk * (inter / 16);
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_gu_act_iq4s(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(ncta) * 256, 256, fargs, fsizes, 13);
+            }
         } else {
             return Status::Error(StatusCode::kInvalidArgument, "mixture_of_experts: unknown kind");
         }

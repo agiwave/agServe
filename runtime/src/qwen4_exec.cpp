@@ -790,6 +790,19 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m, int n_batch_seqs) {
     args.seq_tok_start = ws_[0].seq_tok_start->handle();
     args.seq_tok_count = ws_[0].seq_tok_count->handle();
 
+    bool fuse_gdn_decode = (m == 1 && n_batch_seqs == 1 && S == 128 && cfg.gdn_tap == 4 &&
+                           std::getenv("Q4_GDN_NO_FUSED") == nullptr);
+    if (fuse_gdn_decode) {
+        args.kind = 6;
+        st = CallOp(0, OpCode::kGatedDeltaNet, &args);
+        if (!st.ok()) return st;
+        args.kind = 5;
+        st = CallOp(0, OpCode::kGatedDeltaNet, &args);
+        if (!st.ok()) return st;
+        args.kind = 2;
+        st = CallOp(0, OpCode::kGatedDeltaNet, &args);
+        if (!st.ok()) return st;
+    } else {
     for (int gk = 0; gk < 6; ++gk) {
         args.kind = gk;
         auto gt0 = std::chrono::steady_clock::now();
@@ -800,6 +813,7 @@ Status Qwen4Executor::RunGdn(int gdn_ord, int m, int n_batch_seqs) {
             std::fprintf(stderr, "[gdn-m=%d] kind=%d %.3fms\n", m, gk, ms);
         }
         if (!st.ok()) return st;
+    }
     }
     return RunGemm(m, cfg.hidden, hv * S, lw.ssm_out, *ws_[0].y, ws_[0].mixer_out.get());
 }
@@ -1165,9 +1179,13 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
             // visible; CPU slices count toward the combined cpu total.
             double* gu_acc = (dev != 0) ? &pt.moe_slice_gpu_gu : &pt.moe_slice_cpu;
             double* down_acc = (dev != 0) ? &pt.moe_slice_gpu_down : &pt.moe_slice_cpu;
-            bool gu_fused = (mc == 1 && args.fmt_gu == 6 &&
-                             (cfg.hidden % 32) == 0 && (cfg.inter % 16) == 0 &&
+            bool fus_iq4s = (args.fmt_gu == 6 && (cfg.hidden % 32) == 0 &&
+                             (cfg.inter % 16) == 0 &&
                              std::getenv("Q4_MOE_NO_IQ4S_FUSED") == nullptr);
+            bool fus_q4k = (args.fmt_gu == 2 && (cfg.hidden % 256) == 0 &&
+                            cfg.hidden <= 2048 && (cfg.inter % 32) == 0 &&
+                            std::getenv("Q4_MOE_NO_Q4K_FUSED") == nullptr);
+            bool gu_fused = (mc == 1 && (fus_iq4s || fus_q4k));
             args.kind = gu_fused ? 5 : 1;
             {
                 PhaseClock c(gu_acc);

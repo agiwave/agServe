@@ -354,6 +354,144 @@ ACE_KERNEL(ags_gdn_out_norm,
     }
 )
 
+
+ACE_KERNEL(ags_gdn_prep_state,
+void ags_gdn_prep_state(int C, int hv, int hk, int S, float eps, int state_stride,
+                        ACE_T* qkv, ACE_T* conv_w, ACE_T* hist, ACE_T* ba,
+                        ACE_T* dt_bias, ACE_T* ssm_a, int* token_state_slot,
+                        int* seq_state_slot, ACE_T* state, ACE_T* oc) {
+    ACE_SHARED(float, qsh, 128);
+    ACE_SHARED(float, ksh, 128);
+    ACE_SHARED(float, vsh, 16);
+    ACE_SHARED(float, red, 128);
+    ACE_SHARED(float, pkv, 64);
+    ACE_SHARED(float, poq, 64);
+    ACE_SHARED(float, pqk, 64);
+    ACE_SHARED(float, gb, 2);
+    int lid = LID;
+    int bid = GID / BSIZE;
+    int col_blocks = S / 16;
+    int head = bid / col_blocks;
+    int cb = bid - head * col_blocks;
+    int slot = token_state_slot[0];
+    int qh = head % hk;
+    int qbase = qh * S;
+    int kbase = hk * S + qh * S;
+    int vbase = 2 * hk * S + head * S + cb * 16;
+    for (int i = lid; i < S; i += BSIZE) {
+        int cq = qbase + i;
+        int ck = kbase + i;
+        float sq = 0.0f;
+        float sk = 0.0f;
+        for (int kk = 0; kk < 3; ++kk) {
+            sq += k_to_float(hist[slot * C * 3 + cq * 3 + kk]) * k_to_float(conv_w[cq * 4 + kk]);
+            sk += k_to_float(hist[slot * C * 3 + ck * 3 + kk]) * k_to_float(conv_w[ck * 4 + kk]);
+        }
+        sq += k_to_float(qkv[cq]) * k_to_float(conv_w[cq * 4 + 3]);
+        sk += k_to_float(qkv[ck]) * k_to_float(conv_w[ck * 4 + 3]);
+        qsh[i] = sq / (1.0f + kexp(-sq));
+        ksh[i] = sk / (1.0f + kexp(-sk));
+    }
+    if (lid < 16) {
+        int cv = vbase + lid;
+        float sv = k_to_float(qkv[cv]) * k_to_float(conv_w[cv * 4 + 3]);
+        for (int kk = 0; kk < 3; ++kk) {
+            sv += k_to_float(hist[slot * C * 3 + cv * 3 + kk]) * k_to_float(conv_w[cv * 4 + kk]);
+        }
+        vsh[lid] = sv / (1.0f + kexp(-sv));
+    }
+    if (lid == 0) {
+        float b = k_to_float(ba[head]);
+        float a = k_to_float(ba[hv + head]);
+        float v = a + k_to_float(dt_bias[head]);
+        float sp = v;
+        if (v <= 20.0f) {
+            sp = klog(1.0f + kexp(v));
+        }
+        gb[0] = kexp(sp * k_to_float(ssm_a[head]));
+        gb[1] = 1.0f / (1.0f + kexp(-b));
+    }
+    BARRIER();
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    for (int i = lid; i < S; i += BSIZE) {
+        s0 += qsh[i] * qsh[i];
+        s1 += ksh[i] * ksh[i];
+    }
+    red[lid] = s0;
+    red[64 + lid] = s1;
+    BARRIER();
+    for (int st = 32; st > 0; st >>= 1) {
+        if (lid < st) {
+            red[lid] += red[lid + st];
+            red[64 + lid] += red[64 + lid + st];
+        }
+        BARRIER();
+    }
+    float scaleq = krsqrt(red[0] + eps);
+    float scalek = krsqrt(red[64] + eps);
+    for (int i = lid; i < S; i += BSIZE) {
+        qsh[i] = qsh[i] * scaleq;
+        ksh[i] = ksh[i] * scalek;
+    }
+    BARRIER();
+    int col_sub = lid & 15;
+    int row_grp = lid >> 4;
+    int col = cb * 16 + col_sub;
+    int rbase = row_grp * 32;
+    int st0 = seq_state_slot[0] * state_stride;
+    float sreg[32];
+    for (int j = 0; j < 32; ++j) {
+        sreg[j] = k_to_float(state[st0 + ((rbase + j) * hv + head) * S + col]);
+    }
+    float a_kv = 0.0f;
+    float a_oq = 0.0f;
+    float a_qk = 0.0f;
+    ACE_LOOP_UNROLL
+    for (int j = 0; j < 32; ++j) {
+        float kvv = ksh[rbase + j];
+        float qvv = qsh[rbase + j];
+        a_kv = k_fma(sreg[j], kvv, a_kv);
+        a_oq = k_fma(sreg[j], qvv, a_oq);
+        a_qk = k_fma(qvv, kvv, a_qk);
+    }
+    int pb = col_sub * 4 + row_grp;
+    pkv[pb] = a_kv;
+    poq[pb] = a_oq;
+    pqk[pb] = a_qk;
+    BARRIER();
+    float kv0;
+    float kv1;
+    float kv2;
+    float kv3;
+    float oq0;
+    float oq1;
+    float oq2;
+    float oq3;
+    float qk0;
+    float qk1;
+    float qk2;
+    float qk3;
+    k_vload4f_a(pkv, col_sub, kv0, kv1, kv2, kv3);
+    k_vload4f_a(poq, col_sub, oq0, oq1, oq2, oq3);
+    k_vload4f_a(pqk, col_sub, qk0, qk1, qk2, qk3);
+    float kv = (kv0 + kv1) + (kv2 + kv3);
+    float oq = (oq0 + oq1) + (oq2 + oq3);
+    float qk = (qk0 + qk1) + (qk2 + qk3);
+    float g = gb[0];
+    float beta = gb[1];
+    float dlt = (vsh[col_sub] - g * kv) * beta;
+    float inv_sqrt = krsqrt((float)S);
+    if (row_grp == 0) {
+        oc[head * S + col] = k_from_float((g * oq + qk * dlt) * inv_sqrt);
+    }
+    for (int j = 0; j < 32; ++j) {
+        sreg[j] = k_fma(g, sreg[j], ksh[rbase + j] * dlt);
+        state[st0 + ((rbase + j) * hv + head) * S + col] = k_from_float(sreg[j]);
+    }
+}
+)
+
 namespace {
 
 using agserve::core::ComputeModule;
@@ -464,6 +602,21 @@ public:
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(float), 0, 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_out_norm(), ACE_DTYPE_FLOAT32,
                                     static_cast<size_t>(m) * hv * 128, 128, args, sizes, 8);
+        } else if (a->kind == 6) {  // fused decode: conv+l2+gates+state step
+            if (m != 1 || s > 128 || (s % 16) != 0) {
+                return Status::Error(StatusCode::kInvalidArgument,
+                                     "gated_deltanet: decode fused expects m=1 and s<=128, s%16==0");
+            }
+            int st_stride = state_stride;
+            void* args[] = {&c, &hv, &hk, &s, &eps, &st_stride,
+                            AceBuffer(a->qkv), AceBuffer(a->conv_w), AceBuffer(a->hist),
+                            AceBuffer(a->ba), AceBuffer(a->dt_bias), AceBuffer(a->ssm_a),
+                            AceBuffer(a->token_state_slot), AceBuffer(a->seq_state_slot),
+                            AceBuffer(a->state), AceBuffer(a->oc)};
+            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(float),
+                           sizeof(int), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_prep_state(), ACE_DTYPE_FLOAT32,
+                                    static_cast<size_t>(hv) * (s / 16) * 64, 64, args, sizes, 16);
         } else {
             return Status::Error(StatusCode::kInvalidArgument, "gated_deltanet: unknown kind");
         }
