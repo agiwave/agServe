@@ -2327,6 +2327,32 @@ ACE_KERNEL(ags_moe_merge,
     }
 )
 
+// Zeroes the output entries of expert pairs whose routed slot is not owned by
+// this device slice. The grouped prefill kernels only launch blocks for the
+// slice's own experts (group_buf holds just those pairs), so pairs belonging
+// to a peer device would otherwise keep stale values; the hot/cold merge sums
+// the two devices' partials directly and needs out-of-range entries to be 0.
+// Single-device calls (full expert range, no slot list) skip this kernel.
+ACE_KERNEL(ags_moe_slice_zero,
+    void ags_moe_slice_zero(int total, int width, int e_begin, int e_end, int* idx,
+                            int* slot_list, int slot_count, ACE_T* out) {
+        int gid = GID;
+        if (gid >= total) return;
+        int p = gid / width;
+        int e = idx[p];
+        bool resident = true;
+        if (slot_count > 0) {
+            resident = false;
+            for (int i = 0; i < slot_count; ++i) {
+                if (slot_list[i] == e) { resident = true; break; }
+            }
+        } else if (e < e_begin || e >= e_end) {
+            resident = false;
+        }
+        if (!resident) out[gid] = k_from_float(0.0f);
+    }
+)
+
 // Host-side launch geometry for ags_moe_expert_gu_merged. A function of the
 // quantization format and inter size only -- never of the device -- so all
 // backends run identical code. R is rows per 256-thread block (must divide
@@ -6350,6 +6376,25 @@ public:
                               (fmt_gu == 2 || fmt_gu == 3 || fmt_gu == 4 || fmt_gu == 6) &&
                               (d % 256) == 0 && (inter % 32) == 0);
             if (can_group) {
+                // Partial expert slices (hot/cold split): zero gu rows for
+                // pairs routed to a peer device (grouped kernels only write
+                // this slice's pairs).
+                if (slot_count != 0 || e_begin != 0 || e_end != e) {
+                    int zwidth = 2 * inter;
+                    int ztotal = m * topk * zwidth;
+                    void* zargs[] = {&ztotal, &zwidth, &e_begin, &e_end,
+                                     AceBuffer(a->idx),
+                                     a->expert_slots ? AceBuffer(a->expert_slots)
+                                                     : AceBuffer(a->idx),
+                                     &slot_count, AceBuffer(a->gu)};
+                    int zsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    0, 0, sizeof(int), 0};
+                    err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_slice_zero(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(ztotal), 256, zargs,
+                                            zsizes, 8);
+                    if (err != ACE_OK) return CheckAce(err, "moe slice zero gu");
+                }
                 bool dp4a = (m >= 16) && (a->xq && a->xs && a->xsum) && (d <= 8192) &&
                             (fmt_gu == 2 || fmt_gu == 3 || fmt_gu == 4 || fmt_gu == 6);
                 auto qtime0 = std::chrono::steady_clock::now();
@@ -6565,6 +6610,25 @@ public:
                               (fmt_down == 3 || fmt_down == 4) &&
                               (inter % 256) == 0 && (d % 32) == 0);
             if (can_group) {
+                // Partial expert slices (hot/cold split): zero ye rows for
+                // pairs routed to a peer device before this slice writes its
+                // own pairs, so the merge can sum both devices' partials.
+                if (slot_count != 0 || e_begin != 0 || e_end != e) {
+                    int zwidth = d;
+                    int ztotal = m * topk * zwidth;
+                    void* zargs[] = {&ztotal, &zwidth, &e_begin, &e_end,
+                                     AceBuffer(a->idx),
+                                     a->expert_slots ? AceBuffer(a->expert_slots)
+                                                     : AceBuffer(a->idx),
+                                     &slot_count, AceBuffer(a->ye)};
+                    int zsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    0, 0, sizeof(int), 0};
+                    err = LaunchKernelAsync(dev, stream, _ace_get_ags_moe_slice_zero(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(ztotal), 256, zargs,
+                                            zsizes, 8);
+                    if (err != ACE_OK) return CheckAce(err, "moe slice zero ye");
+                }
                 bool dp4a = (m >= 16) && (a->xq && a->xs && a->xsum) &&
                             (fmt_down == 3 || fmt_down == 4) && (inter <= 8192);
                 int pairs = m * topk;

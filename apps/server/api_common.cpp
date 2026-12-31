@@ -317,6 +317,9 @@ Json EngineInfoToJson(const agserve::runtime::EngineModelInfo& info) {
     j.Set("dflash2_pack", info.dflash2_pack);
     j.Set("draft_conf", info.draft_conf);
     j.Set("vision_mmproj", info.vision_mmproj);
+    j.Set("ple_device", info.ple_device);
+    j.Set("cold_device", info.cold_device);
+    j.Set("hot_cold_experts", info.hot_cold_experts);
     Json mods = Json::Array();
     for (const auto& m : info.modules) mods.Push(m);
     j.Set("modules", std::move(mods));

@@ -383,6 +383,52 @@ Status Engine::Impl::Init(const EngineOptions& options) {
             return Status::Error(StatusCode::kInvalidArgument,
                                  "Qwen4 hot/cold placement requires two devices");
         }
+        // Multi-device roles: PLE and cold-expert devices are selected by token
+        // (e.g. "cpu", "hip:0") from the configured device list; empty = auto
+        // (cold = devices[1], PLE = last device).
+        auto find_role_index = [&](const std::string& tok, const char* role) -> int {
+            if (tok.empty()) return -1;
+            core::DeviceKind kind;
+            int index = 0;
+            if (!ParseDeviceToken(tok, &kind, &index)) {
+                return -2;
+            }
+            for (size_t i = 0; i < devices.size(); ++i) {
+                if (devices[i]->kind == kind && devices[i]->index == index) {
+                    return static_cast<int>(i);
+                }
+            }
+            (void)role;
+            return -3;
+        };
+        std::string ple_tok = opts.ple_device;
+        if (ple_tok.empty()) {
+            if (const char* e = std::getenv("AGSERVE_PLE_DEVICE")) ple_tok = e;
+        }
+        std::string cold_tok = opts.cold_device;
+        if (cold_tok.empty()) {
+            if (const char* e = std::getenv("AGSERVE_COLD_DEVICE")) cold_tok = e;
+        }
+        int ple_idx = find_role_index(ple_tok, "ple");
+        if (ple_idx == -2) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "invalid ple_device token: " + ple_tok);
+        }
+        if (ple_idx == -3) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "ple_device is not in the selected devices: " + ple_tok);
+        }
+        int cold_idx = find_role_index(cold_tok, "cold");
+        if (cold_idx == -2) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "invalid cold_device token: " + cold_tok);
+        }
+        if (cold_idx == -3) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "cold_device is not in the selected devices: " + cold_tok);
+        }
+        place.ple_device = ple_idx;
+        place.cold_device = cold_idx;
         Status st = LoadQwen4Runtime(opts.model_path, place, &q4_model, opts.verbose);
         if (!st.ok()) return st;
         int n_qsa = 0;
@@ -2054,6 +2100,18 @@ EngineModelInfo Engine::Info() const {
     info.dflash2_pack = impl_->opts.dflash2_pack;
     info.draft_conf = impl_->opts.dflash_conf;
     info.vision_mmproj = impl_->opts.vision_mmproj;
+    if (impl_->q4_model) {
+        const Qwen4Model& q4m = *impl_->q4_model;
+        if (q4m.ple_device >= 0 &&
+            static_cast<size_t>(q4m.ple_device) < impl_->devices.size()) {
+            info.ple_device = impl_->devices[static_cast<size_t>(q4m.ple_device)]->name;
+        }
+        if (q4m.cold_device >= 0 &&
+            static_cast<size_t>(q4m.cold_device) < impl_->devices.size()) {
+            info.cold_device = impl_->devices[static_cast<size_t>(q4m.cold_device)]->name;
+        }
+        info.hot_cold_experts = q4m.hot_cold_experts;
+    }
     for (const auto& mod : core::ModuleRegistry::Instance().DescribeAll()) {
         info.modules.push_back(mod.name);
     }

@@ -51,13 +51,16 @@ struct Q4ExpertSlice {
     Q4Tensor gate, up, down;
 };
 
-// Qwen4 placement: dense weights + hot experts on devices[0] (A3000 CUDA),
-// cold experts on devices[1] (MI50 HIP) in kHotCold mode.
+// Qwen4 placement: dense weights + hot experts on devices[0]; in multi-device
+// mode the cold device (default devices[1]) holds the cold experts (when the
+// main device cannot hold the whole model) and the PLE device (default the
+// last device: devices[1] for two devices, devices[2] for three) hosts the
+// PLE layer weights, the PLE embedding table and the PLE recurrent state.
 struct Qwen4Placement {
     enum class Mode { kSingle, kHotCold };
     Mode mode = Mode::kSingle;
     std::vector<const AceDeviceRef*> devices;
-    int32_t hot_experts = 32;  // per layer on the main device
+    int32_t hot_experts = 0;   // per layer on main device (0 = auto-fit VRAM)
     std::string expert_profile;  // STRP v1 ranked (layer, expert) list
     // Per-device VRAM budget in MiB (device index -> budget). A device with no
     // entry is treated as unlimited. Weights that do not fit stay host-resident
@@ -71,6 +74,13 @@ struct Qwen4Placement {
     // Load only the requested expert slots per layer (0 = all). Combined with
     // expert_profile this keeps cold experts out of VRAM.
     int32_t expert_limit = 0;
+    // Device roles for multi-device runs (indices into `devices`), -1 = auto:
+    //   cold_device: cold-expert device (default 1 when multi-device);
+    //   ple_device:  PLE device (default last device: 1 for two, 2 for three).
+    // When the main device fits the full model (dense + all experts), the
+    // experts are not split and the cold device only hosts PLE.
+    int cold_device = -1;
+    int ple_device = -1;
 };
 
 struct Q4Layer {
@@ -87,8 +97,11 @@ struct Q4Layer {
     // MoE weights.
     Q4Tensor router, shared_logit_vec;
     std::vector<Q4ExpertSlice> expert_slices;  // 1 for single, 2 for hot/cold
+    // True when the experts are split between the main and cold devices (two
+    // slices); false for single-slice layers such as the MTP draft block.
+    bool hot_cold = false;
     Q4Tensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
-    // PLE (layer 1).
+    // PLE (layer 1). Loaded on the PLE device (Q4Tensor::device).
     Q4Tensor ple_conv1d, ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv;
 };
 
@@ -172,6 +185,21 @@ public:
     std::vector<std::vector<uint8_t>> host_expert_blobs;
     std::unique_ptr<DeviceBuffer> rope_cos;
     std::unique_ptr<DeviceBuffer> rope_sin;
+    // Resolved multi-device roles and PLE residency. `hot_cold_experts` is set
+    // only when the experts are actually split across device 0 and
+    // `cold_device`; when the main device holds the whole model, `cold_device`
+    // is -1 and the second device only hosts PLE (`ple_device`).
+    int ple_device = 0;             // index into placement.devices
+    int cold_device = -1;           // index into placement.devices (-1 = no split)
+    bool hot_cold_experts = false;  // experts split across main/cold devices
+    // PLE embedding table (per_layer_token_embd.weight, IQ4_NL). When
+    // ple_table_dev is set the whole table is resident on the PLE device and
+    // gathered there; otherwise the table stays host-mmap resident and the
+    // host gathers/dequantizes rows into the device `ple_emb` buffer.
+    std::unique_ptr<DeviceBuffer> ple_table_dev;
+    int64_t ple_table_rows = 0;
+    int64_t ple_table_row_bytes = 0;
+    int32_t ple_heads = 16;
     // MTP draft block (GGUF blk.<n_layers>.* + blk.<n_layers>.nextn.*). When
     // present it is appended to `layers` (index cfg.n_layers, is_qsa = true)
     // so the QSA/MoE/HC executors can run it unchanged; cfg.n_layers stays the
@@ -312,6 +340,7 @@ private:
         std::unique_ptr<DeviceBuffer> moe_scratch;
         std::unique_ptr<DeviceBuffer> sh_g, sh_u, sh_a, sh_y;
         std::unique_ptr<DeviceBuffer> ple_emb, ple_key, ple_val, ple_gv, ple_gvn;
+        std::unique_ptr<DeviceBuffer> ple_rows;  // device-table gather row ids (I32 [M*16])
         std::unique_ptr<DeviceBuffer> scratch, zero_bias, logits, head_in;
         // Element capacity of `scratch` (split-K partials for dense GEMMs).
         int64_t scratch_floats = 0;
@@ -385,6 +414,8 @@ private:
     std::vector<Workspace> ws_;
     int main_device_ = 0;
     int cold_device_ = 0;
+    // Device index hosting PLE weights, workspace, table gather and state.
+    int ple_dev_ = 0;
 
     const AceDeviceRef& Dev(int d) const { return *place_.devices[static_cast<size_t>(d)]; }
     core::Status Alloc(int dev, size_t bytes, std::unique_ptr<DeviceBuffer>* out);

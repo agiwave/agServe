@@ -14,11 +14,17 @@ struct EngineOptions {
     std::string model_path;
     // Comma-separated device spec: "auto", "cpu", "cuda:0", "cpu,cuda:0".
     std::string devices = "auto";
-    // "single" | "layer" (pipeline layers / Qwen4 hot-cold experts) | "tensor" (row shards).
+    // "single" | "layer" (pipeline layers / Qwen4 multi-device) | "tensor" (row shards).
     std::string placement = "single";
+    // Qwen4 multi-device roles (device tokens such as "cpu", "hip:0", "cuda:0"
+    // that must be part of `devices`). Empty = auto: cold experts on
+    // devices[1] when the main device cannot hold the whole model, PLE on the
+    // last device (devices[1] for two devices, devices[2] for three).
+    std::string ple_device;
+    std::string cold_device;
     // Qwen4 hot/cold expert placement: hot experts on devices[0] (CUDA), cold on devices[1] (HIP).
     std::string expert_profile;  // optional STRP v1 ranked (layer, expert) file
-    int32_t hot_experts = 32;    // hot experts per layer on the main device
+    int32_t hot_experts = 0;     // hot experts per layer on main device (0 = auto-fit VRAM)
     // Qwen4 per-device VRAM budget in MiB (device index -> budget). A device
     // with no entry is treated as unlimited. Weights that do not fit stay
     // host-resident and are staged into the kernel in chunks. Empty/0 disables.
@@ -36,10 +42,11 @@ struct EngineOptions {
     // Qwen4 MTP speculative decoding: max draft tokens per decode step.
     // 0 disables; greedy requests (temperature <= 0 or top_k == 1) use it.
     int32_t spec_tokens = 0;
-    // Drafting mode: "mtp" (default, Qwen4 MTP block) or "dflash2" (DFlash2
-    // block drafter loaded from dflash2_pack). When dflash2 is selected and
-    // spec_tokens is 0 the window defaults to 6.
-    std::string draft = "mtp";
+    // Drafting mode: "" (auto -> mtp, or dflash2 when the host auto-discovers a
+    // pack), "mtp" (Qwen4 MTP block) or "dflash2" (DFlash2 block drafter loaded
+    // from dflash2_pack). When dflash2 is selected and spec_tokens is 0 the
+    // window defaults to 6.
+    std::string draft;
     std::string dflash2_pack;
     float dflash_conf = 0.35f;
     // Qwen4 multimodal: path to the clip vision projector (mmproj GGUF).
@@ -120,6 +127,12 @@ struct EngineModelInfo {
     std::string dflash2_pack;
     float draft_conf = 0.35f;
     std::string vision_mmproj;
+    // Qwen4 multi-device roles resolved at load: device names and whether the
+    // experts are split hot (main) / cold (cold_device) or the whole model
+    // lives on the main device with PLE on ple_device.
+    std::string ple_device;
+    std::string cold_device;
+    bool hot_cold_experts = false;
     std::vector<std::string> modules;
 };
 

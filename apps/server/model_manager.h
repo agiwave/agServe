@@ -101,6 +101,8 @@ private:
 struct ModelLoadOverrides {
     std::string devices;
     std::string placement;
+    std::string ple_device;
+    std::string cold_device;
     int32_t context_length = -1;
     int32_t kv_block_size = -1;
     int32_t kv_blocks = -1;

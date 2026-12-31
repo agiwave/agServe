@@ -196,6 +196,8 @@ function buildCommand(cfg, opts) {
   }
   push('--device', cfg.device ?? cfg.devices)
   push('--placement', cfg.placement)
+  push('--ple-device', cfg.ple_device)
+  push('--cold-device', cfg.cold_device)
   push('--context', cfg.context ?? cfg.context_length)
   push('--kv-blocks', cfg.kv_blocks)
   push('--kv-block-size', cfg.kv_block_size)
@@ -261,12 +263,15 @@ async function waitUntil(pred, timeoutMs, stepMs = 500) {
 async function stopService(portHint) {
   let didSomething = false
   if (canUseSystemd()) {
-    const active = serviceActive()
-    if (active) {
+    const state = systemdUnitProps().ActiveState || ''
+    if (state && state !== 'inactive' && state !== 'failed') {
       console.log(`停止 ${UNIT}.service ...`)
       spawnSync('systemctl', ['--user', 'stop', `${UNIT}.service`], { stdio: 'inherit' })
       didSomething = true
-      const gone = await waitUntil(() => !serviceActive(), 15000, 500)
+      const gone = await waitUntil(() => {
+        const s = systemdUnitProps().ActiveState || ''
+        return s === '' || s === 'inactive' || s === 'failed'
+      }, 15000, 500)
       if (!gone) {
         console.log('  SIGTERM 超时，SIGKILL')
         spawnSync('systemctl', ['--user', 'kill', '-s', 'KILL', `${UNIT}.service`], {
@@ -312,13 +317,19 @@ async function stopService(portHint) {
 function launchService(cfg, cmd, opts) {
   ensureLogDir()
   logLine(`launch: ${BIN} ${cmd.args.join(' ')}`)
+  let logOffset = 0
+  try {
+    logOffset = fs.statSync(LOG_FILE).size
+  } catch {
+    /* ignore */
+  }
   if (opts.foreground) {
     const child = spawn(BIN, cmd.args, {
       cwd: ROOT,
       stdio: 'inherit',
       env: { ...process.env, ...cmd.env },
     })
-    return { foreground: true, child, useSystemd: false, pid: 0 }
+    return { foreground: true, child, useSystemd: false, pid: 0, logOffset }
   }
   if (!opts.noSystemd && canUseSystemd()) {
     const envArgs = []
@@ -353,7 +364,7 @@ function launchService(cfg, cmd, opts) {
     ]
     const r = spawnSync('systemd-run', sargs, { encoding: 'utf8' })
     if (r.status === 0) {
-      return { useSystemd: true, pid: 0 }
+      return { useSystemd: true, pid: 0, logOffset }
     }
     const msg = (r.stderr || r.error?.message || '').trim()
     console.log(`systemd-run 派发失败（${msg || 'unknown'}），回退后台进程模式`)
@@ -368,14 +379,79 @@ function launchService(cfg, cmd, opts) {
   child.unref()
   fs.closeSync(fd)
   fs.writeFileSync(PID_FILE, String(child.pid))
-  return { useSystemd: false, pid: child.pid }
+  return { useSystemd: false, pid: child.pid, logOffset }
 }
 
-async function waitReady(host, port, timeoutSec) {
-  console.log(`等待服务就绪（最长 ${timeoutSec}s，首次加载权重可能 1-3 分钟）...`)
+function systemdUnitProps() {
+  const r = spawnSync(
+    'systemctl',
+    [
+      '--user',
+      'show',
+      `${UNIT}.service`,
+      '--property=LoadState,ActiveState,SubState,NRestarts,MainPID,ExecMainStatus',
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+  )
+  const props = {}
+  for (const line of (r.stdout || '').split(/\r?\n/)) {
+    const i = line.indexOf('=')
+    if (i > 0) props[line.slice(0, i)] = line.slice(i + 1).trim()
+  }
+  return props
+}
+
+// 启动等待期间判断被拉起的服务是否已经失败（避免进程已崩溃却盲等 --timeout）
+function checkLaunchAlive(launched) {
+  if (!launched) return { dead: false }
+  if (launched.foreground) {
+    if (launched.child && launched.child.exitCode !== null) {
+      return { dead: true, reason: `服务进程已退出（exit=${launched.child.exitCode}）` }
+    }
+    return { dead: false }
+  }
+  if (launched.useSystemd) {
+    const p = systemdUnitProps()
+    const state = p.ActiveState || ''
+    const sub = p.SubState || ''
+    const restarts = Number(p.NRestarts || 0)
+    if (p.LoadState === 'not-found') {
+      return { dead: true, reason: `${UNIT}.service 单元不存在` }
+    }
+    if (state === 'failed') {
+      const code = p.ExecMainStatus ? `, exit=${p.ExecMainStatus}` : ''
+      return { dead: true, reason: `systemd 单元失败（${sub}${code}, restarts=${restarts}）` }
+    }
+    if (restarts >= 1) {
+      return {
+        dead: true,
+        reason: `服务进程已崩溃（已重启 ${restarts} 次，当前 ${state}/${sub}）`,
+      }
+    }
+    return { dead: false }
+  }
+  if (launched.pid) {
+    if (!pidAlive(launched.pid)) {
+      return { dead: true, reason: `后台进程已退出（pid=${launched.pid}）` }
+    }
+    return { dead: false }
+  }
+  return { dead: false }
+}
+
+async function waitReady(host, port, timeoutSec, launched) {
+  console.log(`等待服务就绪（最长 ${timeoutSec}s，首次加载权重可能 1-3 分钟；进程异常退出会立即报错）...`)
   const deadline = Date.now() + timeoutSec * 1000
   let last = 0
   while (Date.now() < deadline) {
+    const alive = checkLaunchAlive(launched)
+    if (alive.dead) {
+      cleanupFailedLaunch(launched)
+      console.error(`服务启动失败：${alive.reason}`)
+      console.error(`请检查日志：${LOG_FILE}`)
+      showLogsSince(launched?.logOffset || 0, 40)
+      return false
+    }
     const r = await httpGetJson(host, port, '/health', 2000)
     if (r.ok && r.json && r.json.status === 'ok') {
       const models = (r.json.models || []).join(', ') || '（无模型）'
@@ -386,7 +462,7 @@ async function waitReady(host, port, timeoutSec) {
       last = Date.now()
       console.log('  仍在加载/等待中...')
     }
-    await sleep(2000)
+    await sleep(1000)
   }
   console.error(`等待超时（${timeoutSec}s），请检查日志：${LOG_FILE}`)
   showLogs(40)
@@ -433,6 +509,40 @@ function showLogs(lines = 80) {
   console.log(arr.slice(-Math.max(1, lines)).join('\n'))
 }
 
+function showLogsSince(offset, lines = 40) {
+  if (!fs.existsSync(LOG_FILE)) return
+  let text = ''
+  try {
+    const fd = fs.openSync(LOG_FILE, 'r')
+    const size = fs.fstatSync(fd).size
+    const start = offset > 0 && offset < size ? offset : 0
+    const buf = Buffer.alloc(size - start)
+    fs.readSync(fd, buf, 0, buf.length, start)
+    fs.closeSync(fd)
+    text = buf.toString('utf8')
+  } catch {
+    return
+  }
+  const arr = text.split(/\r?\n/)
+  console.log(arr.slice(-Math.max(1, lines)).join('\n'))
+}
+
+function cleanupFailedLaunch(launched) {
+  if (!launched) return
+  if (launched.useSystemd) {
+    spawnSync('systemctl', ['--user', 'stop', `${UNIT}.service`], { stdio: 'ignore' })
+    spawnSync('systemctl', ['--user', 'reset-failed', `${UNIT}.service`], { stdio: 'ignore' })
+  } else if (launched.pid && pidAlive(launched.pid)) {
+    stopPid(launched.pid, 'SIGTERM')
+  }
+  try {
+    fs.rmSync(STATE_FILE, { force: true })
+    fs.rmSync(PID_FILE, { force: true })
+  } catch {
+    /* ignore */
+  }
+}
+
 function printPresets(presets) {
   console.log('可选配置：')
   presets.forEach((cfg, i) => {
@@ -473,7 +583,7 @@ async function pickAndRestart(cfg, opts) {
     useSystemd: launched.useSystemd,
     startedAt: new Date().toISOString(),
   })
-  return await waitReady(cmd.host, cmd.port, opts.timeout)
+  return await waitReady(cmd.host, cmd.port, opts.timeout, launched)
 }
 
 function parseSelection(input, presets) {
@@ -546,7 +656,7 @@ function printHelp() {
 选项：
   --port N       覆盖监听端口（默认取配置或 AGSERVE_PORT）
   --host ADDR    覆盖监听地址
-  --timeout S    等待就绪超时秒数（默认 300）
+  --timeout S    等待就绪超时秒数（默认 300；进程崩溃会立即失败退出）
   --foreground   前台运行（Ctrl+C 停止）
   --no-systemd   不使用 systemd-run，直接后台进程 + PID 文件
   -- <args...>   追加透传给 agserve-server 的参数

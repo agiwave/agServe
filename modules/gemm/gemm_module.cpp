@@ -5040,7 +5040,7 @@ public:
                 }
                 return CheckAce(err, "gemm tiled launch");
             }
-            if (fmt == 0 && args->m == 1 && K >= 32 && K <= 8192 && (K % 32) == 0) {
+            if (fmt == 0 && args->m == 1 && K >= 32 && K <= 65536 && (K % 32) == 0) {
                 static const bool no_q8_f32m = std::getenv("Q4_Q8_NO_F32M_GEMV") != nullptr;
                 static const bool no_q8_swiglu = std::getenv("Q4_Q8_NO_SWIGLU_GEMV") != nullptr;
                 if (!no_q8_swiglu && args->ep_act == 2 && args->n2 == N &&
@@ -5098,7 +5098,8 @@ public:
                     return CheckAce(err, "q8_0 f32m launch");
                 }
                 // Fused pair of Q8_0 GEMVs sharing x/k (e.g. HC down+inject).
-                if (args->n2 > 0 && args->weight2 && args->y2) {
+                // Its activation staging holds the whole K in 8K shared memory.
+                if (K <= 8192 && args->n2 > 0 && args->weight2 && args->y2) {
                     int N1 = N;
                     int N2 = static_cast<int>(args->n2);
                     int R = ags_q8_0_merged_pair2_r(N1, N2, K);
@@ -5125,6 +5126,13 @@ public:
                                                 da_args, da_sizes, 3);
                     }
                     return CheckAce(err, "gemm pair launch");
+                }
+                if (K > 8192) {
+                    // The merged GEMV stages a whole split chunk in 8K shared
+                    // memory; K > 8192 is only served by the chunked f32m /
+                    // swiglu paths above.
+                    return Status::Error(StatusCode::kUnsupported,
+                                         "gemm: q8_0 decode K > 8192 requires f32m path");
                 }
                 int R = ags_q8_0_merged_r(N, K);
                 int lanes = 256 / R;
@@ -5155,6 +5163,12 @@ public:
                                             da_args, da_sizes, 3);
                 }
                 return CheckAce(err, "gemm launch");
+            }
+            if (K > 8192) {
+                // ags_linear_quant stages K in an 8K-element shared cache;
+                // longer K must be handled by a chunked specialized kernel.
+                return Status::Error(StatusCode::kUnsupported,
+                                     "gemm: quantized K > 8192 requires a specialized kernel");
             }
             void* kargs[] = {&M, &N, &K, &fmt, x, w, bias, y, scratch, &split_i};
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),

@@ -549,6 +549,117 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
     std::vector<bool> recurrent = MetaBoolArray(*f, "qwen4exp.attention.recurrent_layers");
     if (static_cast<int>(recurrent.size()) <= cfg.n_layers) recurrent.clear();
 
+    // Resolve multi-device roles. PLE defaults to the last device when there
+    // are at least two devices (the cold device for two devices, the explicit
+    // third role for three); cold experts default to devices[1] in
+    // multi-device mode. The experts are only split when the main device
+    // cannot hold the whole model (dense + all experts + MTP); otherwise the
+    // cold device hosts PLE only (e.g. MI50 + CPU -> MI50 whole model, CPU PLE).
+    const int n_dev = static_cast<int>(place.devices.size());
+    int ple_idx = place.ple_device;
+    if (ple_idx < 0) ple_idx = (n_dev >= 3) ? 2 : ((n_dev >= 2) ? 1 : 0);
+    int cold_idx = place.cold_device;
+    if (cold_idx < 0) {
+        cold_idx = (place.mode == Qwen4Placement::Mode::kHotCold && n_dev >= 2) ? 1 : -1;
+    }
+    if (ple_idx < 0 || ple_idx >= n_dev) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid PLE device index");
+    }
+    if (cold_idx >= n_dev) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid cold device index");
+    }
+    if (cold_idx <= 0) cold_idx = -1;
+    bool split_experts = place.mode == Qwen4Placement::Mode::kHotCold && cold_idx > 0 &&
+                         (place.hot_experts <= 0 || place.hot_experts < cfg.n_experts);
+    int resolved_hot = 0;
+    if (split_experts) {
+        size_t full_bytes = 0;
+        size_t expert_bytes = 0;
+        for (const GgufTensorRef& t : coll.tensors()) {
+            if (!t.info) continue;
+            const std::string& name = t.info->name;
+            if (name == "per_layer_token_embd.weight") continue;
+            if (ple_idx != 0 && name.find(".ple_") != std::string::npos) continue;
+            const size_t bytes = coll.Bytes(t);
+            full_bytes += bytes;
+            // MoE expert tensors of the main transformer blocks (blk.0..n_layers-1).
+            // The MTP block (blk.40) and shared expert weights stay on the main
+            // device and count as dense.
+            if (name.compare(0, 4, "blk.") == 0) {
+                size_t pos = 4;
+                int layer = 0;
+                bool digits = false;
+                while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+                    layer = layer * 10 + (name[pos] - '0');
+                    ++pos;
+                    digits = true;
+                }
+                if (digits && pos < name.size() && name[pos] == '.' &&
+                    layer >= 0 && layer < cfg.n_layers) {
+                    const std::string suffix = name.substr(pos + 1);
+                    if (suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight" ||
+                        suffix == "ffn_down_exps.weight") {
+                        expert_bytes += bytes;
+                    }
+                }
+            }
+        }
+        size_t main_cap = 0;
+        if (!place.vram_budget_mib.empty() && place.vram_budget_mib[0] > 0) {
+            main_cap = place.vram_budget_mib[0] * 1024ull * 1024ull;
+        } else if (place.devices[0]->props.total_memory > 0) {
+            main_cap = static_cast<size_t>(place.devices[0]->props.total_memory);
+        }
+        const size_t headroom = 2ull << 30;  // KV + workspace + vision/draft buffers
+        if (main_cap == 0 || full_bytes + headroom <= main_cap) split_experts = false;
+        if (split_experts) {
+            // Resolve the number of hot experts per layer: an explicit
+            // --hot-experts > 0 is honored; otherwise auto-fill the main
+            // device with hot experts while reserving space for the non-weight
+            // footprint (KV cache, executor workspaces, vision mmproj, dflash2
+            // pack and runtime context, measured ~3.5 GiB on the 12 GiB A3000).
+            const int max_hot = cfg.n_experts - 1;
+            const size_t dense_bytes = full_bytes > expert_bytes ? full_bytes - expert_bytes : 0;
+            const size_t per_hot_all_layers =
+                expert_bytes / static_cast<size_t>(std::max(1, cfg.n_experts));
+            if (place.hot_experts > 0) {
+                resolved_hot = std::max(1, std::min(place.hot_experts, max_hot));
+            } else {
+                const size_t reserve = 4ull << 30;
+                int fit = 0;
+                if (main_cap > dense_bytes + reserve && per_hot_all_layers > 0) {
+                    fit = static_cast<int>((main_cap - dense_bytes - reserve) / per_hot_all_layers);
+                }
+                if (fit < 1) fit = 1;
+                if (fit > max_hot) fit = max_hot;
+                resolved_hot = fit;
+            }
+            if (verbose) {
+                std::cout << "[qwen4] experts total " << (expert_bytes >> 20)
+                          << " MiB, dense " << (dense_bytes >> 20) << " MiB, per hot expert/layer "
+                          << ((per_hot_all_layers / static_cast<size_t>(std::max(1, cfg.n_layers))) >> 10)
+                          << " KiB -> hot " << resolved_hot << "/" << cfg.n_experts << " per layer ("
+                          << (place.hot_experts > 0 ? "explicit" : "auto") << "), cold "
+                          << (cfg.n_experts - resolved_hot) << "/" << cfg.n_experts << "\n";
+            }
+        }
+        if (verbose) {
+            std::cout << "[qwen4] main device " << place.devices[0]->name << " cap "
+                      << (main_cap >> 20) << " MiB, full weights " << (full_bytes >> 20)
+                      << " MiB -> "
+                      << (split_experts ? "hot/cold expert split" : "whole model on main")
+                      << "\n";
+        }
+    }
+    model->ple_device = ple_idx;
+    model->hot_cold_experts = split_experts;
+    model->cold_device = split_experts ? cold_idx : -1;
+    if (verbose) {
+        std::cout << "[qwen4] device roles: main=0, cold="
+                  << (split_experts ? cold_idx : -1) << ", ple=" << ple_idx << " ("
+                  << place.devices[static_cast<size_t>(ple_idx)]->name << ")\n";
+    }
+
     Status st;
     st = UploadTensor(coll, "token_embd.weight", dev, 0, &model->token_embd);
     if (!st.ok()) return st;
@@ -566,6 +677,20 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
         return Status::Error(StatusCode::kNotFound, "Qwen4 missing shard2 PLE embedding tensor");
     }
     model->ple_embeddings = *ple_ref;
+    {
+        size_t ple_row_bytes = 0;
+        if (!GgmlTypeRowBytes(ple_ref->info->type, ple_ref->info->dims[0], &ple_row_bytes)) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "Qwen4 invalid PLE embedding table row");
+        }
+        int64_t ple_rows = 1;
+        for (size_t di = 1; di < ple_ref->info->dims.size(); ++di) {
+            ple_rows *= static_cast<int64_t>(ple_ref->info->dims[di]);
+        }
+        model->ple_table_rows = ple_rows;
+        model->ple_table_row_bytes = static_cast<int64_t>(ple_row_bytes);
+        model->ple_heads = cfg.ple_dim / 128;
+    }
 
     // Host RoPE cos/sin table: angle = pos * theta^(-2*i/n_rot), i = 0..31.
     int max_pos = model->cfg.max_positions;
@@ -592,9 +717,8 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
     st = upload_tab(sin_tab, &model->rope_sin);
     if (!st.ok()) return st;
 
-    const bool hot_cold = place.mode == Qwen4Placement::Mode::kHotCold;
-    const int n_hot = hot_cold ? std::max(1, std::min(place.hot_experts, cfg.n_experts - 1))
-                               : cfg.n_experts;
+    const bool hot_cold = split_experts;
+    const int n_hot = hot_cold ? resolved_hot : cfg.n_experts;
     std::vector<std::vector<int32_t>> hot_order, perm_host;
     if (hot_cold) {
         st = LoadExpertHotOrder(place.expert_profile, cfg.n_layers, cfg.n_experts, n_hot,
@@ -630,6 +754,7 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
     model->layers.resize(static_cast<size_t>(cfg.n_layers));
     size_t loaded_bytes = 0;
     size_t host_bytes = 0;
+    std::vector<size_t> dev_loaded(static_cast<size_t>(n_dev), 0);
     for (int l = 0; l < cfg.n_layers; ++l) {
         // Classify every layer, loaded or not, so the executor's QSA/GDN
         // ordinals and KV cache sizing match a full-model run.
@@ -641,16 +766,24 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
         auto L = [&](const std::string& suffix, Q4Tensor* t) -> Status {
             Status s = UploadTensor(coll, p + suffix, dev, 0, t);
             if (s.ok()) {
-                if (t->buf) loaded_bytes += t->buf->bytes();
-                else host_bytes += t->host_bytes;
+                if (t->buf) {
+                    loaded_bytes += t->buf->bytes();
+                    dev_loaded[0] += t->buf->bytes();
+                } else {
+                    host_bytes += t->host_bytes;
+                }
             }
             return s;
         };
         auto V = [&](const std::string& suffix, Q4Tensor* t) -> Status {
             Status s = UploadF32Vector(coll, p + suffix, dev, 0, t);
             if (s.ok()) {
-                if (t->buf) loaded_bytes += t->buf->bytes();
-                else host_bytes += t->host_bytes;
+                if (t->buf) {
+                    loaded_bytes += t->buf->bytes();
+                    dev_loaded[0] += t->buf->bytes();
+                } else {
+                    host_bytes += t->host_bytes;
+                }
             }
             return s;
         };
@@ -658,8 +791,12 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
                      Q4Tensor* t) -> Status {
             Status s = UploadTensorRows(coll, p + suffix, begin, count, dev, 0, t);
             if (s.ok()) {
-                if (t->buf) loaded_bytes += t->buf->bytes();
-                else host_bytes += t->host_bytes;
+                if (t->buf) {
+                    loaded_bytes += t->buf->bytes();
+                    dev_loaded[0] += t->buf->bytes();
+                } else {
+                    host_bytes += t->host_bytes;
+                }
             }
             return s;
         };
@@ -669,8 +806,39 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
                                         *place.devices[static_cast<size_t>(dev_idx)], dev_idx,
                                         t, model.get());
             if (s.ok()) {
-                if (t->buf) loaded_bytes += t->buf->bytes();
-                else host_bytes += t->host_bytes;
+                if (t->buf) {
+                    loaded_bytes += t->buf->bytes();
+                    dev_loaded[static_cast<size_t>(dev_idx)] += t->buf->bytes();
+                } else {
+                    host_bytes += t->host_bytes;
+                }
+            }
+            return s;
+        };
+        // PLE layer weights live on the PLE device (which may be a CPU or a
+        // second GPU), not on the main device.
+        const AceDeviceRef& pdev = *place.devices[static_cast<size_t>(ple_idx)];
+        auto PL = [&](const std::string& suffix, Q4Tensor* t) -> Status {
+            Status s = UploadTensor(coll, p + suffix, pdev, ple_idx, t);
+            if (s.ok()) {
+                if (t->buf) {
+                    loaded_bytes += t->buf->bytes();
+                    dev_loaded[static_cast<size_t>(ple_idx)] += t->buf->bytes();
+                } else {
+                    host_bytes += t->host_bytes;
+                }
+            }
+            return s;
+        };
+        auto PV = [&](const std::string& suffix, Q4Tensor* t) -> Status {
+            Status s = UploadF32Vector(coll, p + suffix, pdev, ple_idx, t);
+            if (s.ok()) {
+                if (t->buf) {
+                    loaded_bytes += t->buf->bytes();
+                    dev_loaded[static_cast<size_t>(ple_idx)] += t->buf->bytes();
+                } else {
+                    host_bytes += t->host_bytes;
+                }
             }
             return s;
         };
@@ -702,18 +870,19 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
             hot.expert_begin = 0;
             hot.expert_end = n_hot;
             hot.expert_shift = 0;
-            cold.device = 1;
+            cold.device = cold_idx;
             cold.expert_begin = n_hot;
             cold.expert_end = cfg.n_experts;
             cold.expert_shift = n_hot;
             if (!(st = E("ffn_gate_exps.weight", ho, cfg.inter, 0, &hot.gate)).ok()) return st;
             if (!(st = E("ffn_up_exps.weight", ho, cfg.inter, 0, &hot.up)).ok()) return st;
             if (!(st = E("ffn_down_exps.weight", ho, cfg.hidden, 0, &hot.down)).ok()) return st;
-            if (!(st = E("ffn_gate_exps.weight", cold_ids, cfg.inter, 1, &cold.gate)).ok()) return st;
-            if (!(st = E("ffn_up_exps.weight", cold_ids, cfg.inter, 1, &cold.up)).ok()) return st;
-            if (!(st = E("ffn_down_exps.weight", cold_ids, cfg.hidden, 1, &cold.down)).ok()) return st;
+            if (!(st = E("ffn_gate_exps.weight", cold_ids, cfg.inter, cold_idx, &cold.gate)).ok()) return st;
+            if (!(st = E("ffn_up_exps.weight", cold_ids, cfg.inter, cold_idx, &cold.up)).ok()) return st;
+            if (!(st = E("ffn_down_exps.weight", cold_ids, cfg.hidden, cold_idx, &cold.down)).ok()) return st;
             lw.expert_slices.push_back(std::move(hot));
             lw.expert_slices.push_back(std::move(cold));
+            lw.hot_cold = true;
         } else {
             Q4ExpertSlice all;
             all.device = 0;
@@ -754,21 +923,23 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
         }
 
         if (l == cfg.ple_layer) {
-            if (!(st = L("ple_key.weight", &lw.ple_key)).ok()) return st;
-            if (!(st = L("ple_value.weight", &lw.ple_value)).ok()) return st;
-            if (!(st = V("ple_norm_key.weight", &lw.ple_norm_key)).ok()) return st;
-            if (!(st = V("ple_norm_query.weight", &lw.ple_norm_query)).ok()) return st;
-            if (!(st = V("ple_norm_conv.weight", &lw.ple_norm_conv)).ok()) return st;
+            if (!(st = PL("ple_key.weight", &lw.ple_key)).ok()) return st;
+            if (!(st = PL("ple_value.weight", &lw.ple_value)).ok()) return st;
+            if (!(st = PV("ple_norm_key.weight", &lw.ple_norm_key)).ok()) return st;
+            if (!(st = PV("ple_norm_query.weight", &lw.ple_norm_query)).ok()) return st;
+            if (!(st = PV("ple_norm_conv.weight", &lw.ple_norm_conv)).ok()) return st;
             // Raw F16, GGML-native flat index k + tap*c (ne0=tap fast).
-            if (!(st = L("ple_conv1d.weight", &lw.ple_conv1d)).ok()) return st;
+            if (!(st = PL("ple_conv1d.weight", &lw.ple_conv1d)).ok()) return st;
         }
         if (verbose && (l % 10 == 0)) {
             std::cout << "[qwen4] loaded layer " << l << "/" << cfg.n_layers << "\n";
         }
     }
-    // MTP draft block (GGUF blk.<n_layers>.* + blk.<n_layers>.nextn.*). Only
-    // single-device placement is supported; hot/cold leaves MTP disabled.
-    if (!hot_cold && lay_begin == 0 && lay_count == cfg.n_layers) {
+    // MTP draft block (GGUF blk.<n_layers>.* + blk.<n_layers>.nextn.*). Loaded
+    // for full-layer runs on any placement; its dense weights and all experts
+    // live on the main device (~0.55 GiB) so MTP/dflash2 stay available in
+    // multi-device configurations.
+    if (lay_begin == 0 && lay_count == cfg.n_layers) {
         const std::string mp = "blk." + std::to_string(cfg.n_layers) + ".";
         const GgufTensorRef* mtp_probe = coll.Tensor(mp + "attn_q.weight");
         const GgufTensorRef* eh = coll.Tensor(mp + "nextn.eh_proj.weight");
@@ -779,16 +950,24 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
             auto L = [&](const std::string& suffix, Q4Tensor* t) -> Status {
                 Status s = UploadTensor(coll, mp + suffix, dev, 0, t);
                 if (s.ok()) {
-                    if (t->buf) loaded_bytes += t->buf->bytes();
-                    else host_bytes += t->host_bytes;
+                    if (t->buf) {
+                        loaded_bytes += t->buf->bytes();
+                        dev_loaded[0] += t->buf->bytes();
+                    } else {
+                        host_bytes += t->host_bytes;
+                    }
                 }
                 return s;
             };
             auto V = [&](const std::string& suffix, Q4Tensor* t) -> Status {
                 Status s = UploadF32Vector(coll, mp + suffix, dev, 0, t);
                 if (s.ok()) {
-                    if (t->buf) loaded_bytes += t->buf->bytes();
-                    else host_bytes += t->host_bytes;
+                    if (t->buf) {
+                        loaded_bytes += t->buf->bytes();
+                        dev_loaded[0] += t->buf->bytes();
+                    } else {
+                        host_bytes += t->host_bytes;
+                    }
                 }
                 return s;
             };
@@ -796,8 +975,12 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
                          Q4Tensor* t) -> Status {
                 Status s = UploadTensorRows(coll, mp + suffix, begin, count, dev, 0, t);
                 if (s.ok()) {
-                    if (t->buf) loaded_bytes += t->buf->bytes();
-                    else host_bytes += t->host_bytes;
+                    if (t->buf) {
+                        loaded_bytes += t->buf->bytes();
+                        dev_loaded[0] += t->buf->bytes();
+                    } else {
+                        host_bytes += t->host_bytes;
+                    }
                 }
                 return s;
             };
@@ -874,6 +1057,7 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
                 t->cols = eh_k / 2;
                 t->device = 0;
                 loaded_bytes += host.size();
+                dev_loaded[0] += host.size();
                 return Status::Ok();
             };
             if (!(st = upload_split(emb_host, &model->mtp_fc_emb)).ok()) return st;
@@ -882,13 +1066,78 @@ Status LoadQwen4Weights(const std::string& path, const Qwen4Placement& place,
             if (verbose) std::cout << "[qwen4] MTP draft block loaded (blk." << cfg.n_layers << ")\n";
         }
     }
+    // PLE embedding table residency: when the PLE device is a GPU with enough
+    // room (budget-aware, leaving headroom for KV/workspace/draft buffers),
+    // upload the whole IQ4_NL table there so the gather/dequant runs on that
+    // device. Otherwise (CPU PLE, or a device that cannot hold the table) the
+    // table stays in the host mmap and the host gathers rows per token.
+    {
+        const AceDeviceRef& pdev = *place.devices[static_cast<size_t>(ple_idx)];
+        const size_t table_bytes = coll.Bytes(model->ple_embeddings);
+        const bool ple_is_gpu = pdev.kind != core::DeviceKind::kCpu;
+        bool uploaded = false;
+        if (ple_is_gpu && table_bytes > 0) {
+            size_t cap = 0;
+            if (static_cast<size_t>(ple_idx) < place.vram_budget_mib.size() &&
+                place.vram_budget_mib[static_cast<size_t>(ple_idx)] > 0) {
+                cap = place.vram_budget_mib[static_cast<size_t>(ple_idx)] * 1024ull * 1024ull;
+            } else if (pdev.props.total_memory > 0) {
+                cap = static_cast<size_t>(pdev.props.total_memory);
+            }
+            const size_t headroom = 2ull << 30;
+            const size_t used = dev_loaded[static_cast<size_t>(ple_idx)];
+            const bool fits = (cap == 0) || (used + table_bytes + headroom <= cap);
+            if (fits && VramBudget::Instance().TryReserve(ple_idx, table_bytes)) {
+                Status ts;
+                auto tb = DeviceBuffer::Allocate(pdev, table_bytes, &ts);
+                if (tb) {
+                    ts = tb->Upload(coll.Data(model->ple_embeddings), table_bytes);
+                    if (ts.ok()) {
+                        model->ple_table_dev = std::move(tb);
+                        dev_loaded[static_cast<size_t>(ple_idx)] += table_bytes;
+                        loaded_bytes += table_bytes;
+                        uploaded = true;
+                    }
+                }
+            }
+            if (verbose) {
+                std::cout << "[qwen4] PLE table " << (table_bytes >> 20) << " MiB on "
+                          << pdev.name << " (used " << (used >> 20) << " / cap "
+                          << (cap >> 20) << " MiB): " << (uploaded ? "device-resident" : "host-resident")
+                          << "\n";
+            }
+        } else if (verbose) {
+            std::cout << "[qwen4] PLE table " << (table_bytes >> 20) << " MiB on "
+                      << pdev.name << ": host-resident (CPU gather)\n";
+        }
+    }
     if (verbose) {
+        if (split_experts) {
+            std::vector<size_t> slice_bytes(static_cast<size_t>(n_dev), 0);
+            for (const Q4Layer& lw : model->layers) {
+                for (const Q4ExpertSlice& sl : lw.expert_slices) {
+                    if (sl.device < 0 || sl.device >= n_dev) continue;
+                    for (const Q4Tensor* t : {&sl.gate, &sl.up, &sl.down}) {
+                        if (t && t->buf) slice_bytes[static_cast<size_t>(sl.device)] += t->buf->bytes();
+                    }
+                }
+            }
+            std::cout << "[qwen4] expert split: hot " << n_hot << "/" << cfg.n_experts
+                      << " per layer on device 0 (" << (slice_bytes[0] >> 20) << " MiB)";
+            for (int d = 1; d < n_dev; ++d) {
+                if (slice_bytes[static_cast<size_t>(d)] == 0) continue;
+                std::cout << ", cold on device " << d << " ("
+                          << (slice_bytes[static_cast<size_t>(d)] >> 20) << " MiB)";
+            }
+            std::cout << "\n";
+        }
         std::cout << "[qwen4] uploaded weights: " << (loaded_bytes >> 20) << " MiB, "
                   << "host-resident: " << (host_bytes >> 20) << " MiB"
                   << ", layers [" << lay_begin << ", " << (lay_begin + lay_count) << ") of "
                   << cfg.n_layers << "\n";
         for (size_t d = 0; d < place.devices.size(); ++d) {
-            std::cout << "[qwen4] device " << d << " (" << place.devices[d]->name << ") budget "
+            std::cout << "[qwen4] device " << d << " (" << place.devices[d]->name << ") loaded "
+                      << (dev_loaded[d] >> 20) << " MiB, budget used "
                       << VramBudget::Instance().UsedMib(static_cast<int>(d)) << " MiB\n";
         }
     }

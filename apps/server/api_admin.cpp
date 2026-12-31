@@ -194,6 +194,8 @@ void HandleLoad(ApiContext& ctx, HttpExchange& ex) {
     ModelLoadOverrides ov;
     ov.devices = body.Get("devices").StringOr(body.Get("device").StringOr(""));
     ov.placement = body.Get("placement").StringOr("");
+    ov.ple_device = body.Get("ple_device").StringOr("");
+    ov.cold_device = body.Get("cold_device").StringOr("");
     if (body.Get("context").is_number()) ov.context_length = body.Get("context").AsInt32(-1);
     else if (body.Get("context_length").is_number()) {
         ov.context_length = body.Get("context_length").AsInt32(-1);

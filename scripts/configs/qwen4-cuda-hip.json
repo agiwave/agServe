@@ -1,0 +1,16 @@
+{
+  "order": 3,
+  "label": "Qwen4-35B-A3B · A3000 热专家 + MI50 冷专家/PLE（dflash2 + mmproj）",
+  "model": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "model_id": "qwen4",
+  "vision_mmproj": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/mmproj-BF16.gguf",
+  "draft": "dflash2",
+  "dflash2_pack": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/dflash2/qwen4-35b-a3b-dflash2.gguf-q8_0-selq4.pack",
+  "spec": 6,
+  "draft_conf": 0.35,
+  "host": "127.0.0.1",
+  "port": 8080,
+  "device": "cuda:0,hip:0",
+  "placement": "layer",
+  "expert_profile": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/expert-profile-40x256.bin"
+}

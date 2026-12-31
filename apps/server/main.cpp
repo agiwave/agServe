@@ -49,6 +49,9 @@ void PrintUsage(const char* prog) {
         "                           (repeatable; default: ./models)\n"
         "  --device SPEC            Device spec for engines: auto|cpu|cuda:0|cpu,vulkan:0\n"
         "  --placement MODE         single | layer | tensor (default: single)\n"
+        "  --ple-device TOKEN       Qwen4 PLE device (cpu|hip:0|cuda:0, must be in --device;\n"
+        "                           default: last device, e.g. CPU or cold GPU)\n"
+        "  --cold-device TOKEN      Qwen4 cold-expert device (default: devices[1])\n"
         "  --context N              Context length override\n"
         "  --kv-blocks N            Number of paged KV blocks (0 = auto)\n"
         "  --kv-block-size N        Tokens per KV block (default: 16)\n"
@@ -65,7 +68,7 @@ void PrintUsage(const char* prog) {
         "  --vram-budget SPEC       Per-device budget in MiB: bare number applies to\n"
         "                           all devices, or comma list of idx:mib overrides.\n"
         "                           Weights beyond the budget stay host-resident.\n"
-        "  --hot-experts N          Hot experts per layer on the main device (default 32)\n"
+        "  --hot-experts N          Hot experts per layer on the main device (default 0 = auto-fit VRAM)\n"
         "  --expert-profile FILE    STRP v1 ranked (layer, expert) list\n"
         "  --layer-begin N          First layer index to load (tight-budget subsets)\n"
         "  --layer-count N          Number of layers to load (-1 = all)\n"
@@ -153,6 +156,10 @@ int main(int argc, char** argv) {
             engine_opts.devices = need("--device");
         } else if (arg == "--placement") {
             engine_opts.placement = need("--placement");
+        } else if (arg == "--ple-device") {
+            engine_opts.ple_device = need("--ple-device");
+        } else if (arg == "--cold-device") {
+            engine_opts.cold_device = need("--cold-device");
         } else if (arg == "--host") {
             config.host = need("--host");
         } else if (arg == "--port") {

@@ -7,6 +7,51 @@
 #include "agserve/core/op.h"
 #include "agserve/core/registry.h"
 
+// IQ4_NL table gather + dequantize (kind 3). Used when the PLE embedding table
+// is resident on the PLE device (GPU VRAM) instead of the host mmap.
+ACE_KERNEL(ags_ple_embed_gather,
+    float ags_ple_embed_iq4nl_value(int i) {
+        if (i == 0) return -127.0f;
+        if (i == 1) return -104.0f;
+        if (i == 2) return -83.0f;
+        if (i == 3) return -65.0f;
+        if (i == 4) return -49.0f;
+        if (i == 5) return -35.0f;
+        if (i == 6) return -22.0f;
+        if (i == 7) return -10.0f;
+        if (i == 8) return 1.0f;
+        if (i == 9) return 13.0f;
+        if (i == 10) return 25.0f;
+        if (i == 11) return 38.0f;
+        if (i == 12) return 53.0f;
+        if (i == 13) return 69.0f;
+        if (i == 14) return 89.0f;
+        return 113.0f;
+    }
+    void ags_ple_embed_gather(int M, int heads, int head_dim, unsigned char* table,
+                              int* rows, ACE_T* out) {
+        // One block per (token, head); each thread writes one output element
+        // of the 128-element head row (4 blocks of 32, 18 bytes per block).
+        int bid = GID / BSIZE;
+        if (bid >= M * heads) return;
+        int e = LID;
+        if (e >= head_dim) return;
+        int blocks = head_dim / 32;
+        int row_bytes = blocks * 18;
+        long long row = (long long)rows[bid];
+        int b = e / 32;
+        int j = e - b * 32;
+        long long p = row * (long long)row_bytes + (long long)(b * 18);
+        int hb = (int)table[p] | ((int)table[p + 1] << 8);
+        float d = k_f16_to_f32((unsigned short)hb);
+        int qs = (int)table[p + 2 + (j & 15)];
+        int idx;
+        if (j < 16) idx = qs & 15;
+        else idx = qs >> 4;
+        out[bid * head_dim + e] = k_from_float(d * ags_ple_embed_iq4nl_value(idx));
+    }
+)
+
 ACE_KERNEL(ags_ple_norm,
     void ags_ple_norm(int M, int hc, int D, float eps, ACE_T* x, ACE_T* gamma, ACE_T* y) {
         // One block per (token, stream) row so decode (m=1) uses 256 threads
@@ -199,6 +244,16 @@ public:
             int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
             err = LaunchKernelAsync(dev, stream, _ace_get_ags_ple_hist_upd(), ACE_DTYPE_FLOAT32,
                                     static_cast<size_t>(nb) * ch, 256, args, sizes, 8);
+        } else if (a->kind == 3) {  // embed_gather (device-resident IQ4_NL table)
+            int heads = static_cast<int>(a->d / 128);
+            int head_dim = 128;
+            void* args[] = {&m, &heads, &head_dim, AceBuffer(a->table),
+                            AceBuffer(a->rows), AceBuffer(a->emb)};
+            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+            err = LaunchKernelAsync(dev, stream, _ace_get_ags_ple_embed_gather(),
+                                    ACE_DTYPE_FLOAT32,
+                                    static_cast<size_t>(m) * heads * head_dim, head_dim,
+                                    args, sizes, 6);
         } else {
             return Status::Error(StatusCode::kInvalidArgument, "per_layer_embedding: unknown kind");
         }

@@ -120,13 +120,36 @@ int main(int argc, char** argv) {
         const char* p = std::getenv("Q4_VERIFY_PROFILE");
         if (p) place.expert_profile = p;
         else place.expert_profile = "/home/bing/文档/Strata/Models/qwen4-35b-a3b/expert-profile-40x256.bin";
-        std::printf("hot_experts = %d/layer, profile = %s\n", place.hot_experts,
+        std::printf("hot_experts = %s/layer, profile = %s\n",
+                    place.hot_experts > 0 ? std::to_string(place.hot_experts).c_str() : "auto",
                     place.expert_profile.c_str());
     }
+    auto role_index = [&](const char* env) -> int {
+        const char* t = std::getenv(env);
+        if (!t || !*t) return -1;
+        std::string s(t);
+        size_t colon = s.find(':');
+        std::string kn = colon == std::string::npos ? s : s.substr(0, colon);
+        int idx = colon == std::string::npos ? 0 : std::atoi(s.c_str() + colon + 1);
+        if (kn == "rocm") kn = "hip";
+        for (size_t i = 0; i < place.devices.size(); ++i) {
+            if (agserve::core::DeviceKindName(place.devices[i]->kind) == kn &&
+                place.devices[i]->index == idx) {
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    };
+    place.ple_device = role_index("Q4_VERIFY_PLE_DEVICE");
+    place.cold_device = role_index("Q4_VERIFY_COLD_DEVICE");
 
     std::unique_ptr<Qwen4Model> model;
     auto st = LoadQwen4Runtime(path, place, &model, true);
     if (!st.ok()) { std::fprintf(stderr, "load failed: %s\n", st.ToString().c_str()); return 1; }
+    std::printf("roles: main=0, cold=%d, ple=%d, hot_cold=%s, ple_table=%s\n",
+                model->cold_device, model->ple_device,
+                model->hot_cold_experts ? "split" : "whole-main",
+                model->ple_table_dev ? "device" : "host");
 
     int block_size = 16;
     int n_qsa = 0;

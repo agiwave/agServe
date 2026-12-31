@@ -479,6 +479,11 @@ struct PerLayerEmbeddingArgs {
     BufferHandle seq_state_slot = nullptr;
     BufferHandle seq_tok_start = nullptr;
     BufferHandle seq_tok_count = nullptr;
+    // kind 3 (device-table gather): IQ4_NL table resident on the device,
+    // per-token row ids [m * 16] (I32) and the gathered [m, d] F32 output.
+    BufferHandle table = nullptr;
+    BufferHandle rows = nullptr;
+    BufferHandle emb = nullptr;
     int64_t m = 0;
     int64_t d = 2048;
     int64_t hc = 4;

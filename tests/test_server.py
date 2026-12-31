@@ -121,6 +121,9 @@ def main():
     ap.add_argument("--server", default=os.path.join(ROOT, "build/bin/agserve-server"))
     ap.add_argument("--model", default=os.path.join(ROOT, "models/qwen2.5-0.5b-instruct-q4_k_m.gguf"))
     ap.add_argument("--console", default=os.path.join(ROOT, "apps/console/dist"))
+    ap.add_argument("--device", default=os.environ.get("AGSERVE_TEST_DEVICE", "auto"),
+                    help="inference device spec (default: auto -> first non-CPU GPU; "
+                         "override with e.g. cuda:0, hip:0, cpu)")
     args = ap.parse_args()
 
     if not os.path.exists(args.server):
@@ -139,7 +142,7 @@ def main():
         "--port", str(port),
         "--model", args.model,
         "--model-id", model_id,
-        "--device", "cpu",
+        "--device", args.device,
         "--context", "512",
         "--kv-blocks", "48",
         "--kv-block-size", "16",
@@ -148,6 +151,7 @@ def main():
         "--models-dir", os.path.dirname(args.model),
     ]
     print("starting:", " ".join(cmd))
+    print(f"device: {args.device}")
     proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, start_new_session=True)
     logs = []
@@ -260,11 +264,11 @@ def main():
         status, ov = http_json("GET", base + "/api/admin/overview")
         check(status == 200 and ov.get("service", {}).get("name") == "agServe", "admin overview works")
         mods = [m.get("name") for m in (ov.get("modules") or [])]
-        expected_mods = {"attention", "embedding", "elementwise", "feed_forward", "gemm",
-                         "rmsnorm", "rope", "hyper_connection", "gated_deltanet",
+        expected_mods = {"attention", "dflash2", "embedding", "elementwise", "feed_forward",
+                         "gemm", "rmsnorm", "rope", "hyper_connection", "gated_deltanet",
                          "sparse_attention", "mixture_of_experts", "per_layer_embedding", "vision"}
         check(len(mods) == len(expected_mods) and expected_mods.issubset(set(mods)),
-              "overview lists 13 registered compute modules", str(mods))
+              "overview lists 14 registered compute modules", str(mods))
         check((ov.get("kv_cache") or {}).get("blocks") == 48, "overview reports paged KV configuration",
               str(ov.get("kv_cache")))
         req_stats = ov.get("requests") or {}
@@ -275,8 +279,13 @@ def main():
         status, mlist = http_json("GET", base + "/api/admin/models")
         minfo = ((mlist.get("models") or [{}])[0].get("info") or {})
         check(status == 200 and all(k in minfo for k in
-              ("draft", "spec_tokens", "dflash2_pack", "draft_conf", "vision_mmproj")),
+              ("draft", "spec_tokens", "dflash2_pack", "draft_conf", "vision_mmproj",
+               "ple_device", "cold_device", "hot_cold_experts")),
               "admin models info exposes per-model runtime options", str(minfo)[:300])
+        if args.device != "cpu":
+            devs = minfo.get("devices") or []
+            check(any((d.get("kind") or "") != "cpu" for d in devs),
+                  "test server is running on a GPU device", str(devs))
 
         status, rq = http_json("GET", base + "/api/admin/requests?limit=20")
         check(status == 200 and len(rq.get("recent") or []) >= 6, "admin requests records history")

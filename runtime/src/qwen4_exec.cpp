@@ -358,6 +358,11 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
         modules::EnableAsyncLaunch(want_async);
     }
     auto exec = std::unique_ptr<Qwen4Executor>(new Qwen4Executor(model, place, kv));
+    if (model.ple_device < 0 ||
+        static_cast<size_t>(model.ple_device) >= place.devices.size()) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid PLE device index");
+    }
+    exec->ple_dev_ = model.ple_device;
     exec->max_tokens_ = max_tokens;
     exec->max_seqs_ = max_seqs;
     // Speculative verify windows sample up to 32 rows of logits in one wave,
@@ -494,14 +499,20 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * cfg.inter, &w.sh_a)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * D, &w.sh_y)).ok()) return st;
 
-    if (!(st = F(static_cast<size_t>(M) * cfg.ple_dim, &w.ple_emb)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_key)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * D, &w.ple_val)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gv)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gvn)).ok()) return st;
+    // PLE workspace lives on the PLE device only (it may be a CPU or a second
+    // GPU in multi-device runs).
+    if (dev == exec->ple_dev_) {
+        if (!(st = F(static_cast<size_t>(M) * cfg.ple_dim, &w.ple_emb)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_key)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * D, &w.ple_val)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gv)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gvn)).ok()) return st;
+        if (!(st = I(static_cast<size_t>(M) * 16, &w.ple_rows)).ok()) return st;
+    }
 
-    // MTP scratch sized for batched prompt prefill (up to M rows).
-    if (model.has_mtp) {
+    // MTP scratch sized for batched prompt prefill (up to M rows); the MTP
+    // draft block always runs on the main device.
+    if (model.has_mtp && dev == 0) {
         if (!(st = F(static_cast<size_t>(HC), &w.mtp_r)).ok()) return st;
         if (!(st = F(static_cast<size_t>(M) * HC, &w.mtp_hn)).ok()) return st;
         if (!(st = F(static_cast<size_t>(M) * D, &w.mtp_en)).ok()) return st;
@@ -538,7 +549,7 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!st.ok()) return st;
     if (!(st = F(static_cast<size_t>(exec->max_logit_rows_) * cfg.vocab, &w.logits)).ok()) return st;
     if (!(st = F(static_cast<size_t>(exec->max_logit_rows_) * D, &w.head_in)).ok()) return st;
-    if (dev == 0 && place.mode == Qwen4Placement::Mode::kHotCold) {
+    if (dev == 0 && model.hot_cold_experts) {
         if (!(st = F(static_cast<size_t>(M) * cfg.top_k * D, &w.ye_other)).ok()) return st;
     }
     return Status::Ok();
@@ -571,8 +582,12 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
         if (!(st = s->Zero()).ok()) return st;
         w.idx_state.push_back(std::move(s));
     }
-    if (!(st = F(static_cast<size_t>(nb) * exec->ple_hist_stride_, &w.ple_hist)).ok()) return st;
-    if (!(st = w.ple_hist->Zero()).ok()) return st;
+    // PLE recurrent state lives on the PLE device (with the PLE weights).
+    Workspace& pw = exec->ws_[static_cast<size_t>(exec->ple_dev_)];
+    if (!(st = exec->Alloc(exec->ple_dev_,
+                           static_cast<size_t>(nb) * exec->ple_hist_stride_ * sizeof(float),
+                           &pw.ple_hist)).ok()) return st;
+    if (!(st = pw.ple_hist->Zero()).ok()) return st;
     if (model.has_mtp) {
         // Single-slot backups for speculative rollback (slot state is saved
         // before a verify window and restored on rejection).
@@ -588,7 +603,9 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
             if (!(st = F(static_cast<size_t>(exec->idx_state_stride_), &s)).ok()) return st;
             w.bak_idx_state.push_back(std::move(s));
         }
-        if (!(st = F(static_cast<size_t>(exec->ple_hist_stride_), &w.bak_ple_hist)).ok()) return st;
+        if (!(st = exec->Alloc(exec->ple_dev_,
+                               static_cast<size_t>(exec->ple_hist_stride_) * sizeof(float),
+                               &pw.bak_ple_hist)).ok()) return st;
         if (!(st = w.slot_resid->Zero()).ok()) return st;
         if (!(st = w.slot_resid_save->Zero()).ok()) return st;
     }
@@ -614,7 +631,8 @@ void Qwen4Executor::ResetSlot(int slot) {
     for (auto& b : w.gdn_state) if (b) zero_elems(*b, gdn_state_stride_, slot);
     for (auto& b : w.gdn_hist) if (b) zero_elems(*b, gdn_hist_stride_, slot);
     for (auto& b : w.idx_state) if (b) zero_elems(*b, idx_state_stride_, slot);
-    if (w.ple_hist) zero_elems(*w.ple_hist, ple_hist_stride_, slot);
+    Workspace& pw = ws_[static_cast<size_t>(ple_dev_)];
+    if (pw.ple_hist) zero_elems(*pw.ple_hist, ple_hist_stride_, slot);
 }
 
 Status Qwen4Executor::PreparePleEmbeddings(const std::vector<int32_t>& tokens,
@@ -622,12 +640,11 @@ Status Qwen4Executor::PreparePleEmbeddings(const std::vector<int32_t>& tokens,
                                            std::vector<Qwen4SlotState>& slots) {
     int m = static_cast<int>(tokens.size());
     const Qwen4Config& cfg = model_.cfg;
-    std::vector<float> emb(static_cast<size_t>(m) * cfg.ple_dim);
-    const uint8_t* base = model_.collection->Data(model_.ple_embeddings);
-    if (!base) return Status::Error(StatusCode::kInternal, "null PLE embedding table");
-    size_t row_bytes = (128 / 32) * 18;  // 72 bytes per 128-element head row
-    uint64_t max_row = model_.ple_embeddings.info->n_elements / 128;
-    uint32_t rows[16];
+    const int pdev = ple_dev_;
+    Workspace& pw = ws_[static_cast<size_t>(pdev)];
+    // Hash the n-gram rows (16 per token) on the host; the per-slot context
+    // advances identically regardless of where the table is gathered.
+    std::vector<int32_t> rows(static_cast<size_t>(m) * 16);
     std::vector<int32_t> one(1);
     for (int t = 0; t < m; ++t) {
         int slot = state_slots[static_cast<size_t>(t)];
@@ -636,51 +653,93 @@ Status Qwen4Executor::PreparePleEmbeddings(const std::vector<int32_t>& tokens,
         }
         auto& ctx = slots[static_cast<size_t>(slot)].ple_ctx;
         one[0] = tokens[static_cast<size_t>(t)];
-        PleHashRows(cfg, one, ctx, rows);
+        uint32_t r[16];
+        PleHashRows(cfg, one, ctx, r);
         for (int h = 0; h < 16; ++h) {
-            uint64_t row = rows[h];
+            rows[static_cast<size_t>(t) * 16 + static_cast<size_t>(h)] =
+                static_cast<int32_t>(r[h]);
+        }
+        ctx[0] = ctx[1];
+        ctx[1] = one[0];
+    }
+    if (model_.ple_table_dev) {
+        // Device-resident table: upload the row ids and gather/dequantize on
+        // the PLE device (kind 3 of the per_layer_embedding module).
+        if (!pw.ple_rows || pw.ple_rows->bytes() < rows.size() * sizeof(int32_t)) {
+            return Status::Error(StatusCode::kInternal, "Qwen4 PLE row buffer missing");
+        }
+        AGSERVE_RETURN_IF_ERROR(pw.ple_rows->Upload(rows.data(), rows.size() * sizeof(int32_t)));
+        core::PerLayerEmbeddingArgs args;
+        args.table = model_.ple_table_dev->handle();
+        args.rows = pw.ple_rows->handle();
+        args.emb = pw.ple_emb->handle();
+        args.m = m;
+        args.d = cfg.ple_dim;
+        args.hc = cfg.hc;
+        args.kind = 3;
+        return CallOp(pdev, OpCode::kPerLayerEmbedding, &args);
+    }
+    // Host-resident table (CPU PLE, or a GPU without room for the 11.5 GiB
+    // table): gather and dequantize the IQ4_NL rows on the host, then upload
+    // the [m, ple_dim] matrix to the PLE device.
+    std::vector<float> emb(static_cast<size_t>(m) * cfg.ple_dim);
+    const uint8_t* base = model_.collection->Data(model_.ple_embeddings);
+    if (!base) return Status::Error(StatusCode::kInternal, "null PLE embedding table");
+    const size_t row_bytes = static_cast<size_t>(model_.ple_table_row_bytes);
+    const uint64_t max_row = static_cast<uint64_t>(model_.ple_table_rows);
+    for (int t = 0; t < m; ++t) {
+        for (int h = 0; h < 16; ++h) {
+            uint64_t row = static_cast<uint64_t>(
+                static_cast<uint32_t>(rows[static_cast<size_t>(t) * 16 + static_cast<size_t>(h)]));
             if (row >= max_row) {
                 return Status::Error(StatusCode::kInternal, "PLE hash row out of range");
             }
             DequantIq4NlRow(base + static_cast<size_t>(row) * row_bytes,
                             &emb[static_cast<size_t>(t) * cfg.ple_dim + h * 128], 1, 128);
         }
-        ctx[0] = ctx[1];
-        ctx[1] = one[0];
     }
-    return ws_[0].ple_emb->Upload(emb.data(), emb.size() * sizeof(float));
+    return pw.ple_emb->Upload(emb.data(), emb.size() * sizeof(float));
 }
 
 Status Qwen4Executor::RunPle(int m, int n_batch_seqs, const Q4Layer& lw) {
     const Qwen4Config& cfg = model_.cfg;
-    Status st = RunGemm(m, cfg.hc_dim, cfg.ple_dim, lw.ple_key, *ws_[0].ple_emb, ws_[0].ple_key.get());
+    const int pdev = ple_dev_;
+    Workspace& pw = ws_[static_cast<size_t>(pdev)];
+    const size_t h_bytes = static_cast<size_t>(m) * cfg.hc_dim * sizeof(float);
+    // When PLE runs on another device, mirror the residual stream h to it
+    // (cross-device copies sync the source stream first) and copy the updated
+    // h back after conv_add.
+    if (pdev != 0) {
+        AGSERVE_RETURN_IF_ERROR(pw.h->CopyFrom(*ws_[0].h, h_bytes));
+    }
+    Status st = RunGemm(m, cfg.hc_dim, cfg.ple_dim, lw.ple_key, *pw.ple_emb, pw.ple_key.get());
     if (!st.ok()) return st;
-    st = RunGemm(m, cfg.hidden, cfg.ple_dim, lw.ple_value, *ws_[0].ple_emb, ws_[0].ple_val.get());
+    st = RunGemm(m, cfg.hidden, cfg.ple_dim, lw.ple_value, *pw.ple_emb, pw.ple_val.get());
     if (!st.ok()) return st;
     core::PerLayerEmbeddingArgs args;
-    args.ple_key = ws_[0].ple_key->handle();
-    args.h = ws_[0].h->handle();
-    args.ple_val = ws_[0].ple_val->handle();
+    args.ple_key = pw.ple_key->handle();
+    args.h = pw.h->handle();
+    args.ple_val = pw.ple_val->handle();
     const DeviceBuffer* ple_nk = nullptr;
     const DeviceBuffer* ple_nq = nullptr;
     const DeviceBuffer* ple_nc = nullptr;
     const DeviceBuffer* ple_conv = nullptr;
-    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_norm_key, &ple_nk));
-    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_norm_query, &ple_nq));
-    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_norm_conv, &ple_nc));
-    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, lw.ple_conv1d, &ple_conv));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(pdev, lw.ple_norm_key, &ple_nk));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(pdev, lw.ple_norm_query, &ple_nq));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(pdev, lw.ple_norm_conv, &ple_nc));
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(pdev, lw.ple_conv1d, &ple_conv));
     args.norm_key = ple_nk->handle();
     args.norm_query = ple_nq->handle();
     args.norm_conv = ple_nc->handle();
-    args.gv = ws_[0].ple_gv->handle();
-    args.gvn = ws_[0].ple_gvn->handle();
+    args.gv = pw.ple_gv->handle();
+    args.gvn = pw.ple_gvn->handle();
     args.conv_w = ple_conv->handle();
-    args.hist = ws_[0].ple_hist->handle();
-    args.token_state_slot = ws_[0].token_state_slot->handle();
-    args.token_local = ws_[0].token_local->handle();
-    args.seq_state_slot = ws_[0].seq_state_slot->handle();
-    args.seq_tok_start = ws_[0].seq_tok_start->handle();
-    args.seq_tok_count = ws_[0].seq_tok_count->handle();
+    args.hist = pw.ple_hist->handle();
+    args.token_state_slot = pw.token_state_slot->handle();
+    args.token_local = pw.token_local->handle();
+    args.seq_state_slot = pw.seq_state_slot->handle();
+    args.seq_tok_start = pw.seq_tok_start->handle();
+    args.seq_tok_count = pw.seq_tok_count->handle();
     args.m = m;
     args.d = cfg.hidden;
     args.hc = cfg.hc;
@@ -688,13 +747,18 @@ Status Qwen4Executor::RunPle(int m, int n_batch_seqs, const Q4Layer& lw) {
     args.n_batch_seqs = n_batch_seqs;
     args.eps = cfg.eps;
     args.kind = 0;
-    st = CallOp(0, OpCode::kPerLayerEmbedding, &args);
+    st = CallOp(pdev, OpCode::kPerLayerEmbedding, &args);
     if (!st.ok()) return st;
     args.kind = 1;
-    st = CallOp(0, OpCode::kPerLayerEmbedding, &args);
+    st = CallOp(pdev, OpCode::kPerLayerEmbedding, &args);
     if (!st.ok()) return st;
     args.kind = 2;
-    return CallOp(0, OpCode::kPerLayerEmbedding, &args);
+    st = CallOp(pdev, OpCode::kPerLayerEmbedding, &args);
+    if (!st.ok()) return st;
+    if (pdev != 0) {
+        AGSERVE_RETURN_IF_ERROR(ws_[0].h->CopyFrom(*pw.h, h_bytes));
+    }
+    return Status::Ok();
 }
 
 Status Qwen4Executor::RunMtpLayer(int m, int n_batch_seqs, const Q4Layer& lw) {
@@ -876,7 +940,11 @@ core::Status Qwen4Executor::SnapshotSlot(int slot) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 snapshot slot out of range");
     }
     Workspace& w = ws_[0];
-    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    Workspace& pw = ws_[static_cast<size_t>(ple_dev_)];
+    if (modules::AsyncLaunchEnabled()) {
+        modules::SyncFastStream(Dev(0).handle);
+        if (ple_dev_ != 0) modules::SyncFastStream(Dev(ple_dev_).handle);
+    }
     std::vector<std::unique_ptr<DeviceBuffer>> keep;
     auto copy_to_bak = [&](DeviceBuffer& src_buf, DeviceBuffer& bak, int64_t stride) -> Status {
         const size_t bytes = static_cast<size_t>(stride) * sizeof(float);
@@ -893,7 +961,7 @@ core::Status Qwen4Executor::SnapshotSlot(int slot) {
     for (size_t i = 0; i < w.idx_state.size(); ++i) {
         AGSERVE_RETURN_IF_ERROR(copy_to_bak(*w.idx_state[i], *w.bak_idx_state[i], idx_state_stride_));
     }
-    AGSERVE_RETURN_IF_ERROR(copy_to_bak(*w.ple_hist, *w.bak_ple_hist, ple_hist_stride_));
+    AGSERVE_RETURN_IF_ERROR(copy_to_bak(*pw.ple_hist, *pw.bak_ple_hist, ple_hist_stride_));
     {
         const size_t row_bytes = static_cast<size_t>(model_.cfg.hc_dim) * sizeof(float);
         auto src = w.slot_resid->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
@@ -905,7 +973,10 @@ core::Status Qwen4Executor::SnapshotSlot(int slot) {
         keep.push_back(std::move(src));
         keep.push_back(std::move(dst));
     }
-    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    if (modules::AsyncLaunchEnabled()) {
+        modules::SyncFastStream(Dev(0).handle);
+        if (ple_dev_ != 0) modules::SyncFastStream(Dev(ple_dev_).handle);
+    }
     return Status::Ok();
 }
 
@@ -915,7 +986,11 @@ core::Status Qwen4Executor::RestoreSlot(int slot) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 restore slot out of range");
     }
     Workspace& w = ws_[0];
-    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    Workspace& pw = ws_[static_cast<size_t>(ple_dev_)];
+    if (modules::AsyncLaunchEnabled()) {
+        modules::SyncFastStream(Dev(0).handle);
+        if (ple_dev_ != 0) modules::SyncFastStream(Dev(ple_dev_).handle);
+    }
     std::vector<std::unique_ptr<DeviceBuffer>> keep;
     auto copy_from_bak = [&](DeviceBuffer& dst_buf, DeviceBuffer& bak, int64_t stride) -> Status {
         const size_t bytes = static_cast<size_t>(stride) * sizeof(float);
@@ -932,7 +1007,7 @@ core::Status Qwen4Executor::RestoreSlot(int slot) {
     for (size_t i = 0; i < w.idx_state.size(); ++i) {
         AGSERVE_RETURN_IF_ERROR(copy_from_bak(*w.idx_state[i], *w.bak_idx_state[i], idx_state_stride_));
     }
-    AGSERVE_RETURN_IF_ERROR(copy_from_bak(*w.ple_hist, *w.bak_ple_hist, ple_hist_stride_));
+    AGSERVE_RETURN_IF_ERROR(copy_from_bak(*pw.ple_hist, *pw.bak_ple_hist, ple_hist_stride_));
     {
         const size_t row_bytes = static_cast<size_t>(model_.cfg.hc_dim) * sizeof(float);
         auto dst = w.slot_resid->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
@@ -944,7 +1019,10 @@ core::Status Qwen4Executor::RestoreSlot(int slot) {
         keep.push_back(std::move(dst));
         keep.push_back(std::move(src));
     }
-    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    if (modules::AsyncLaunchEnabled()) {
+        modules::SyncFastStream(Dev(0).handle);
+        if (ple_dev_ != 0) modules::SyncFastStream(Dev(ple_dev_).handle);
+    }
     return Status::Ok();
 }
 
@@ -1537,7 +1615,7 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
     // MoE quantizes its own activations into the shared gemm_xq/xs/xsum
     // buffers, so any cached activation quantization is stale afterwards.
     xq_valid_ = false;
-    const bool hot_cold = place_.mode == Qwen4Placement::Mode::kHotCold;
+    const bool hot_cold = lw.hot_cold;
     const int l = static_cast<int>(&lw - model_.layers.data());
     PhaseTiming& pt = Pt();
     const bool timing = TimingOn();
@@ -1613,7 +1691,9 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
         rargs.idx = ws_[0].moe_idx->handle();
         rargs.weights = ws_[0].moe_chunk_buf[0]->handle();
         rargs.sg = ws_[0].moe_chunk_buf[1]->handle();
-        rargs.perm = hot_cold ? model_.expert_perm[static_cast<size_t>(l)]->handle() : nullptr;
+        rargs.perm = (hot_cold && l < static_cast<int>(model_.expert_perm.size()))
+                         ? model_.expert_perm[static_cast<size_t>(l)]->handle()
+                         : nullptr;
         rargs.m = m;
         rargs.d = cfg.hidden;
         rargs.inter = cfg.inter;
@@ -1924,6 +2004,16 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_state_slot->Upload(seq_state_slots.data(), seq_state_slots.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_start->Upload(seq_tok_start.data(), seq_tok_start.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_count->Upload(seq_tok_count.data(), seq_tok_count.size() * sizeof(int32_t)));
+    if (ple_dev_ != 0) {
+        // PLE runs on its own device and needs the per-token / per-sequence
+        // slot metadata for conv_add and the history update.
+        Workspace& pw = ws_[static_cast<size_t>(ple_dev_)];
+        AGSERVE_RETURN_IF_ERROR(pw.token_state_slot->Upload(state_slots.data(), state_slots.size() * sizeof(int32_t)));
+        AGSERVE_RETURN_IF_ERROR(pw.token_local->Upload(token_locals.data(), token_locals.size() * sizeof(int32_t)));
+        AGSERVE_RETURN_IF_ERROR(pw.seq_state_slot->Upload(seq_state_slots.data(), seq_state_slots.size() * sizeof(int32_t)));
+        AGSERVE_RETURN_IF_ERROR(pw.seq_tok_start->Upload(seq_tok_start.data(), seq_tok_start.size() * sizeof(int32_t)));
+        AGSERVE_RETURN_IF_ERROR(pw.seq_tok_count->Upload(seq_tok_count.data(), seq_tok_count.size() * sizeof(int32_t)));
+    }
     // Per-token M-RoPE table base: a sequence slot carrying an M-RoPE table
     // selects `slot * max_positions`; plain text sequences keep -1 (1D RoPE).
     {

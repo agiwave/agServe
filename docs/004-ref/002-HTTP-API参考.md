@@ -98,7 +98,7 @@ POST /v1/chat/completions
 | GET | `/health`（别名 `/healthz`、`/readyz`） | 健康检查：`status`、`service`、`version`、`uptime_seconds`、`models_loaded`、`models[]` |
 | GET | `/metrics` | Prometheus 文本格式指标 |
 
-- 按模型推理配置（Qwen4）：`/api/admin/models/load` 支持在加载时覆盖 `vision_mmproj`（别名 `mmproj`，视觉投影器 GGUF）、`draft`（`mtp`/`dflash2`）、`spec`/`spec_tokens`（草稿 token 数 0–31）、`dflash2_pack`（`draft=dflash2` 时必填）、`draft_conf`（0–1，默认 0.35）；不传则继承服务启动参数。`draft` 非法、`draft=dflash2` 缺少 `dflash2_pack`、`spec` 越界或 `draft_conf` 越界会在加载前返回 400。模型列表/详情中的 `info` 会回显解析后的 `spec_tokens`、`draft`、`dflash2_pack`、`draft_conf`、`vision_mmproj`。加载/卸载/切换默认与 `devices`/`placement` 等配置在控制台「模型」页同样可操作。
+- 按模型推理配置（Qwen4）：`/api/admin/models/load` 支持在加载时覆盖 `vision_mmproj`（别名 `mmproj`，视觉投影器 GGUF）、`draft`（`mtp`/`dflash2`）、`spec`/`spec_tokens`（草稿 token 数 0–31）、`dflash2_pack`（`draft=dflash2` 时必填）、`draft_conf`（0–1，默认 0.35）、`ple_device`/`cold_device`（多设备角色，需在 `devices` 中）与 `hot_experts`（每层热专家数，0=按显存自动）；不传则继承服务启动参数。`draft` 非法、`draft=dflash2` 缺少 `dflash2_pack`、`spec` 越界或 `draft_conf` 越界会在加载前返回 400。模型列表/详情中的 `info` 会回显解析后的 `spec_tokens`、`draft`、`dflash2_pack`、`draft_conf`、`vision_mmproj`，以及 Qwen4 多设备角色的 `ple_device`、`cold_device`、`hot_cold_experts`。加载/卸载/切换默认与 `devices`/`placement` 等配置在控制台「模型」页同样可操作。
 
 Prometheus 指标（前缀 `agserve_`）：
 
@@ -139,4 +139,7 @@ Prometheus 指标（前缀 `agserve_`）：
 | `--draft MODE` | `mtp` | 草稿模式：`mtp`（MTP 层）或 `dflash2` |
 | `--dflash2-pack FILE` | 空 | DFlash2 DF2P v1 权重包（`--draft dflash2` 时必填） |
 | `--draft-conf F` | 0.35 | DFlash2 选择器置信度阈值 |
+| `--ple-device SPEC` | 最后一台设备 | Qwen4 PLE 角色设备（需在 `--device` 列表中，如 `hip:0`、`cpu`） |
+| `--cold-device SPEC` | `devices[1]` | Qwen4 冷专家角色设备（需在 `--device` 列表中） |
+| `--hot-experts N` | 0（自动） | Qwen4 每层热专家数；0 按主设备显存预算自动填充，显式值优先 |
 | `--verbose` / `--version` / `--help` | — | 诊断与信息 |

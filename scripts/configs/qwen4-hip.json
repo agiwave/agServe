@@ -1,15 +1,15 @@
 {
   "order": 1,
-  "label": "Qwen4-35B-A3B · MI50 hip:0（dflash2 + mmproj）",
+  "label": "Qwen4-35B-A3B · MI50 hip:0 全模型（dflash2 + mmproj）",
   "model": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
   "model_id": "qwen4",
-  "device": "hip:0",
-  "placement": "single",
   "vision_mmproj": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/mmproj-BF16.gguf",
   "draft": "dflash2",
   "dflash2_pack": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/dflash2/qwen4-35b-a3b-dflash2.gguf-q8_0-selq4.pack",
   "spec": 6,
   "draft_conf": 0.35,
   "host": "127.0.0.1",
-  "port": 8080
+  "port": 8080,
+  "device": "hip:0",
+  "placement": "single"
 }

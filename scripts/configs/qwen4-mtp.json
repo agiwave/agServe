@@ -1,5 +1,5 @@
 {
-  "order": 2,
+  "order": 5,
   "label": "Qwen4-35B-A3B · MI50 hip:0（MTP + mmproj）",
   "model": "/home/bing/文档/Strata/Models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
   "model_id": "qwen4",

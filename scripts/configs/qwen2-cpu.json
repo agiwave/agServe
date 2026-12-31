@@ -1,5 +1,5 @@
 {
-  "order": 3,
+  "order": 6,
   "label": "Qwen2.5-0.5B · CPU（基础文本）",
   "model": "models/qwen2.5-0.5b-instruct-q4_k_m.gguf",
   "model_id": "qwen2.5-0.5b-instruct-q4_k_m",

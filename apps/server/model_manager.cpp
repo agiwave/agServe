@@ -1,6 +1,7 @@
 #include "model_manager.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 
 #include "util.h"
@@ -282,6 +283,8 @@ Status ModelManager::LoadModel(const std::string& id_in, const std::string& path
     opts.model_path = path;
     if (!overrides.devices.empty()) opts.devices = overrides.devices;
     if (!overrides.placement.empty()) opts.placement = overrides.placement;
+    if (!overrides.ple_device.empty()) opts.ple_device = overrides.ple_device;
+    if (!overrides.cold_device.empty()) opts.cold_device = overrides.cold_device;
     if (overrides.context_length > 0) opts.context_length = overrides.context_length;
     if (overrides.kv_block_size > 0) opts.kv_block_size = overrides.kv_block_size;
     if (overrides.kv_blocks > 0) opts.kv_blocks = overrides.kv_blocks;
@@ -292,6 +295,54 @@ Status ModelManager::LoadModel(const std::string& id_in, const std::string& path
     if (!overrides.dflash2_pack.empty()) opts.dflash2_pack = overrides.dflash2_pack;
     if (overrides.spec_tokens >= 0) opts.spec_tokens = overrides.spec_tokens;
     if (overrides.draft_conf >= 0.0f) opts.dflash_conf = overrides.draft_conf;
+    // Default-on Qwen4 auxiliary components: when the caller did not configure
+    // them, pick up mmproj*.gguf and dflash2/*.pack sitting next to the model
+    // file. Set AGSERVE_NO_AUTO_AUX=1 to disable discovery.
+    if (std::getenv("AGSERVE_NO_AUTO_AUX") == nullptr) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path model_path(path);
+        const fs::path dir = model_path.parent_path();
+        if (opts.vision_mmproj.empty() && !dir.empty()) {
+            std::string preferred = JoinPath(dir.string(), "mmproj-BF16.gguf");
+            if (FileExists(preferred)) {
+                opts.vision_mmproj = preferred;
+            } else {
+                std::vector<std::string> cands;
+                for (const auto& ent : fs::directory_iterator(dir, ec)) {
+                    if (ec) break;
+                    if (!ent.is_regular_file(ec)) continue;
+                    std::string name = ent.path().filename().string();
+                    if (name.rfind("mmproj", 0) == 0 && EndsWith(name, ".gguf")) {
+                        cands.push_back(ent.path().string());
+                    }
+                }
+                std::sort(cands.begin(), cands.end());
+                if (!cands.empty()) opts.vision_mmproj = cands.front();
+            }
+        }
+        const bool draft_unset = overrides.draft.empty() && overrides.dflash2_pack.empty() &&
+                                 overrides.spec_tokens < 0;
+        if (draft_unset && opts.dflash2_pack.empty() && !dir.empty()) {
+            const fs::path ddir = dir / "dflash2";
+            std::vector<std::string> packs;
+            if (fs::is_directory(ddir, ec)) {
+                for (const auto& ent : fs::directory_iterator(ddir, ec)) {
+                    if (ec) break;
+                    if (!ent.is_regular_file(ec)) continue;
+                    if (EndsWith(ent.path().string(), ".pack")) {
+                        packs.push_back(ent.path().string());
+                    }
+                }
+            }
+            std::sort(packs.begin(), packs.end());
+            if (!packs.empty()) {
+                opts.dflash2_pack = packs.front();
+                opts.draft = "dflash2";
+                if (opts.spec_tokens <= 0) opts.spec_tokens = 6;
+            }
+        }
+    }
     if (opts.draft.empty()) opts.draft = "mtp";
     if (opts.draft != "mtp" && opts.draft != "dflash2") {
         return Status::Error(StatusCode::kInvalidArgument,
