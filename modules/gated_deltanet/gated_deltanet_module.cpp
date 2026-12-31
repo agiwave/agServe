@@ -34,6 +34,89 @@ ACE_KERNEL(ags_gdn_prep_conv,
     }
 )
 
+// Tiled prefill variant of ags_gdn_prep_conv (tap == 4, C % 4 == 0).
+// Each CTA stages a 16-token x 256-column window of qkv (with the 3-token
+// halo) in shared memory once, so every input row is loaded from global
+// memory once per window instead of four times per output element, and each
+// thread produces 16 outputs without per-element division / index lookups.
+ACE_KERNEL(ags_gdn_prep_conv_tile,
+    void ags_gdn_prep_conv_tile(int M, int C, ACE_T* qkv, ACE_T* conv_w, ACE_T* hist,
+                                int* token_state_slot, int* token_local, ACE_T* h) {
+        ACE_SHARED(float, qsh, 4864);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int nct = (C + 255) / 256;
+        int bm = bid / nct;
+        int bc = bid - bm * nct;
+        int b0 = bm * 16;
+        int c0 = bc * 256;
+        for (int idx = lid; idx < 1216; idx += 256) {
+            int r = idx >> 6;
+            int q = idx & 63;
+            int gr = b0 - 3 + r;
+            int gc = c0 + q * 4;
+            float a0 = 0.0f;
+            float a1 = 0.0f;
+            float a2 = 0.0f;
+            float a3 = 0.0f;
+            if (gr >= 0 && gr < M) {
+                if (gc + 3 < C) {
+                    k_vload4f_a(qkv, (gr * C + gc) >> 2, a0, a1, a2, a3);
+                } else {
+                    if (gc < C) a0 = k_to_float(qkv[gr * C + gc]);
+                    if (gc + 1 < C) a1 = k_to_float(qkv[gr * C + gc + 1]);
+                    if (gc + 2 < C) a2 = k_to_float(qkv[gr * C + gc + 2]);
+                }
+            }
+            int off = r * 256 + q * 4;
+            qsh[off] = a0;
+            qsh[off + 1] = a1;
+            qsh[off + 2] = a2;
+            qsh[off + 3] = a3;
+        }
+        BARRIER();
+        int c = c0 + lid;
+        if (c < C) {
+            float w0 = k_to_float(conv_w[c * 4 + 0]);
+            float w1 = k_to_float(conv_w[c * 4 + 1]);
+            float w2 = k_to_float(conv_w[c * 4 + 2]);
+            float w3 = k_to_float(conv_w[c * 4 + 3]);
+            for (int t = 0; t < 16; ++t) {
+                int gt = b0 + t;
+                if (gt < M) {
+                    int slot = (int)token_state_slot[gt];
+                    int local = (int)token_local[gt];
+                    float x0;
+                    if (local >= 3) {
+                        x0 = qsh[t * 256 + lid];
+                    } else {
+                        x0 = k_to_float(hist[slot * C * 3 + c * 3 + local]);
+                    }
+                    float x1;
+                    if (local >= 2) {
+                        x1 = qsh[(t + 1) * 256 + lid];
+                    } else {
+                        x1 = k_to_float(hist[slot * C * 3 + c * 3 + local + 1]);
+                    }
+                    float x2;
+                    if (local >= 1) {
+                        x2 = qsh[(t + 2) * 256 + lid];
+                    } else {
+                        x2 = k_to_float(hist[slot * C * 3 + c * 3 + local + 2]);
+                    }
+                    float x3 = qsh[(t + 3) * 256 + lid];
+                    float sum = 0.0f;
+                    sum += x0 * w0;
+                    sum += x1 * w1;
+                    sum += x2 * w2;
+                    sum += x3 * w3;
+                    h[gt * C + c] = k_from_float(sum / (1.0f + kexp(-sum)));
+                }
+            }
+        }
+    }
+)
+
 ACE_KERNEL(ags_gdn_prep_l2,
     void ags_gdn_prep_l2(int M, int C, int qk_heads, int s_dim, float eps, ACE_T* h) {
         ACE_SHARED(float, red, 128);
@@ -556,12 +639,25 @@ public:
         ace_error_t err = ACE_ERROR;
 
         if (a->kind == 0) {  // conv + silu
-            void* args[] = {&m, &c, &tap, AceBuffer(a->qkv), AceBuffer(a->conv_w),
-                            AceBuffer(a->hist), AceBuffer(a->token_state_slot),
-                            AceBuffer(a->token_local), AceBuffer(a->h)};
-            int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
-            err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_prep_conv(), ACE_DTYPE_FLOAT32,
-                                    static_cast<size_t>(m) * c, 256, args, sizes, 9);
+            if (tap == 4 && (c % 4) == 0 && m >= 16) {
+                int nct = (c + 255) / 256;
+                int nbm = (m + 15) / 16;
+                void* targs[] = {&m, &c, AceBuffer(a->qkv), AceBuffer(a->conv_w),
+                                 AceBuffer(a->hist), AceBuffer(a->token_state_slot),
+                                 AceBuffer(a->token_local), AceBuffer(a->h)};
+                int tsizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_prep_conv_tile(),
+                                        ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(nbm) * nct * 256, 256,
+                                        targs, tsizes, 8);
+            } else {
+                void* args[] = {&m, &c, &tap, AceBuffer(a->qkv), AceBuffer(a->conv_w),
+                                AceBuffer(a->hist), AceBuffer(a->token_state_slot),
+                                AceBuffer(a->token_local), AceBuffer(a->h)};
+                int sizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+                err = LaunchKernelAsync(dev, stream, _ace_get_ags_gdn_prep_conv(), ACE_DTYPE_FLOAT32,
+                                        static_cast<size_t>(m) * c, 256, args, sizes, 9);
+            }
         } else if (a->kind == 1) {  // l2 over q/k heads
             int qk_heads = 2 * hk;
             void* args[] = {&m, &c, &qk_heads, &s, &eps, AceBuffer(a->h)};

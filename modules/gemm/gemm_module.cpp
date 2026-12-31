@@ -475,6 +475,41 @@ ACE_KERNEL(ags_linear_reduce_plane,
     }
 )
 
+// Vectorized plane reduce for split-K partials when N is a multiple of 4:
+// four output elements per thread with 16B aligned loads/stores, including
+// the per-row bias. Layout matches ags_linear_reduce_plane.
+ACE_KERNEL(ags_linear_reduce_plane4,
+    void ags_linear_reduce_plane4(int M, int N, int split, ACE_T* partial, ACE_T* bias, ACE_T* Y) {
+        int total = M * N;
+        int n4 = total >> 2;
+        int gid = GID;
+        if (gid >= n4) return;
+        int base = gid * 4;
+        int row = base % N;
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        float s2 = 0.0f;
+        float s3 = 0.0f;
+        for (int sp = 0; sp < split; ++sp) {
+            float v0;
+            float v1;
+            float v2;
+            float v3;
+            k_vload4f_a(partial, (sp * total + base) >> 2, v0, v1, v2, v3);
+            s0 += v0;
+            s1 += v1;
+            s2 += v2;
+            s3 += v3;
+        }
+        float b0;
+        float b1;
+        float b2;
+        float b3;
+        k_vload4f_a(bias, row >> 2, b0, b1, b2, b3);
+        k_vstore4f_a(Y, gid, s0 + b0, s1 + b1, s2 + b2, s3 + b3);
+    }
+)
+
 // Q4_K GEMV via int8 dot-product (dp4a / sdot4). Weights stay in raw GGUF
 // Q4_K layout (no repack); the activation slice is quantized per 32-element
 // block to signed int8 inside the kernel, then nibble×int8 dot products are
@@ -1143,6 +1178,147 @@ ACE_KERNEL(ags_linear_f32_tiled,
             if (row0 + tr * 4 + 3 < N) Y[(m0 + tm * 4 + 3) * N + row0 + tr * 4 + 3] = k_from_float(a3_3 + k_to_float(bias[row0 + tr * 4 + 3]));
         }
         }
+)
+
+// Split-K variant of ags_linear_f32_tiled for small grids (e.g. the MoE
+// router at N=256). Each CTA handles one K slice and writes its partial to
+// partial[sp * M * N]; the bias is added by the reduce pass. Keeping this in
+// a separate kernel preserves the register footprint of the unsplit path.
+ACE_KERNEL(ags_linear_f32_tiled_ks,
+    void ags_linear_f32_tiled_ks(int M, int N, int K, int split, ACE_T* X, ACE_T* W,
+                                 ACE_T* partial) {
+        ACE_SHARED(float, xs, 2048);
+        ACE_SHARED(float, ws, 2048);
+        int bid = GID / BSIZE;
+        int lid = LID;
+        int nblk = (N + 63) / 64;
+        int sp = bid % split;
+        int tile = bid / split;
+        int mb = tile / nblk;
+        int rb = tile - mb * nblk;
+        int m0 = mb * 64;
+        int row0 = rb * 64;
+        int tm = lid % 16;
+        int tr = lid / 16;
+        float a0_0 = 0.0f;
+        float a0_1 = 0.0f;
+        float a0_2 = 0.0f;
+        float a0_3 = 0.0f;
+        float a1_0 = 0.0f;
+        float a1_1 = 0.0f;
+        float a1_2 = 0.0f;
+        float a1_3 = 0.0f;
+        float a2_0 = 0.0f;
+        float a2_1 = 0.0f;
+        float a2_2 = 0.0f;
+        float a2_3 = 0.0f;
+        float a3_0 = 0.0f;
+        float a3_1 = 0.0f;
+        float a3_2 = 0.0f;
+        float a3_3 = 0.0f;
+        int kper = K / split;
+        int k0_begin = sp * kper;
+        int k0_end = k0_begin + kper;
+        for (int k0 = k0_begin; k0 < k0_end; k0 += 32) {
+            for (int idx = lid; idx < 512; idx += 256) {
+                int mr = idx / 8;
+                int kc = idx - mr * 8;
+                int gm = m0 + mr;
+                int gk = k0 + kc * 4;
+                float b0 = 0.0f;
+                float b1 = 0.0f;
+                float b2 = 0.0f;
+                float b3 = 0.0f;
+                if (gm < M) {
+                    k_vload4f_a(X, (gm * K + gk) >> 2, b0, b1, b2, b3);
+                }
+                int kb = kc * 4;
+                int sw = ((kb >> 2) & 7) << 2;
+                int mp = mr ^ sw;
+                xs[kb * 64 + mp] = b0;
+                xs[(kb + 1) * 64 + mp] = b1;
+                xs[(kb + 2) * 64 + mp] = b2;
+                xs[(kb + 3) * 64 + mp] = b3;
+            }
+            for (int idx = lid; idx < 512; idx += 256) {
+                int nr = idx / 8;
+                int kc = idx - nr * 8;
+                int gr = row0 + nr;
+                int gk = k0 + kc * 4;
+                float b0 = 0.0f;
+                float b1 = 0.0f;
+                float b2 = 0.0f;
+                float b3 = 0.0f;
+                if (gr < N) {
+                    k_vload4f_a(W, (gr * K + gk) >> 2, b0, b1, b2, b3);
+                }
+                int kb = kc * 4;
+                int sw = ((kb >> 2) & 7) << 2;
+                int np = nr ^ sw;
+                ws[kb * 64 + np] = b0;
+                ws[(kb + 1) * 64 + np] = b1;
+                ws[(kb + 2) * 64 + np] = b2;
+                ws[(kb + 3) * 64 + np] = b3;
+            }
+            BARRIER();
+            ACE_LOOP_UNROLL
+            for (int kk = 0; kk < 32; ++kk) {
+                int sw = ((kk >> 2) & 7) << 2;
+                float x0;
+                float x1;
+                float x2;
+                float x3;
+                k_vload4f_a(xs, (kk * 64 + ((tm * 4) ^ sw)) >> 2, x0, x1, x2, x3);
+                float w0;
+                float w1;
+                float w2;
+                float w3;
+                k_vload4f_a(ws, (kk * 64 + ((tr * 4) ^ sw)) >> 2, w0, w1, w2, w3);
+                a0_0 = k_fma(x0, w0, a0_0);
+                a0_1 = k_fma(x0, w1, a0_1);
+                a0_2 = k_fma(x0, w2, a0_2);
+                a0_3 = k_fma(x0, w3, a0_3);
+                a1_0 = k_fma(x1, w0, a1_0);
+                a1_1 = k_fma(x1, w1, a1_1);
+                a1_2 = k_fma(x1, w2, a1_2);
+                a1_3 = k_fma(x1, w3, a1_3);
+                a2_0 = k_fma(x2, w0, a2_0);
+                a2_1 = k_fma(x2, w1, a2_1);
+                a2_2 = k_fma(x2, w2, a2_2);
+                a2_3 = k_fma(x2, w3, a2_3);
+                a3_0 = k_fma(x3, w0, a3_0);
+                a3_1 = k_fma(x3, w1, a3_1);
+                a3_2 = k_fma(x3, w2, a3_2);
+                a3_3 = k_fma(x3, w3, a3_3);
+            }
+            BARRIER();
+        }
+        int base = sp * M * N;
+        if (m0 + tm * 4 + 0 < M) {
+            if (row0 + tr * 4 + 0 < N) partial[base + (m0 + tm * 4 + 0) * N + row0 + tr * 4 + 0] = k_from_float(a0_0);
+            if (row0 + tr * 4 + 1 < N) partial[base + (m0 + tm * 4 + 0) * N + row0 + tr * 4 + 1] = k_from_float(a0_1);
+            if (row0 + tr * 4 + 2 < N) partial[base + (m0 + tm * 4 + 0) * N + row0 + tr * 4 + 2] = k_from_float(a0_2);
+            if (row0 + tr * 4 + 3 < N) partial[base + (m0 + tm * 4 + 0) * N + row0 + tr * 4 + 3] = k_from_float(a0_3);
+        }
+        if (m0 + tm * 4 + 1 < M) {
+            if (row0 + tr * 4 + 0 < N) partial[base + (m0 + tm * 4 + 1) * N + row0 + tr * 4 + 0] = k_from_float(a1_0);
+            if (row0 + tr * 4 + 1 < N) partial[base + (m0 + tm * 4 + 1) * N + row0 + tr * 4 + 1] = k_from_float(a1_1);
+            if (row0 + tr * 4 + 2 < N) partial[base + (m0 + tm * 4 + 1) * N + row0 + tr * 4 + 2] = k_from_float(a1_2);
+            if (row0 + tr * 4 + 3 < N) partial[base + (m0 + tm * 4 + 1) * N + row0 + tr * 4 + 3] = k_from_float(a1_3);
+        }
+        if (m0 + tm * 4 + 2 < M) {
+            if (row0 + tr * 4 + 0 < N) partial[base + (m0 + tm * 4 + 2) * N + row0 + tr * 4 + 0] = k_from_float(a2_0);
+            if (row0 + tr * 4 + 1 < N) partial[base + (m0 + tm * 4 + 2) * N + row0 + tr * 4 + 1] = k_from_float(a2_1);
+            if (row0 + tr * 4 + 2 < N) partial[base + (m0 + tm * 4 + 2) * N + row0 + tr * 4 + 2] = k_from_float(a2_2);
+            if (row0 + tr * 4 + 3 < N) partial[base + (m0 + tm * 4 + 2) * N + row0 + tr * 4 + 3] = k_from_float(a2_3);
+        }
+        if (m0 + tm * 4 + 3 < M) {
+            if (row0 + tr * 4 + 0 < N) partial[base + (m0 + tm * 4 + 3) * N + row0 + tr * 4 + 0] = k_from_float(a3_0);
+            if (row0 + tr * 4 + 1 < N) partial[base + (m0 + tm * 4 + 3) * N + row0 + tr * 4 + 1] = k_from_float(a3_1);
+            if (row0 + tr * 4 + 2 < N) partial[base + (m0 + tm * 4 + 3) * N + row0 + tr * 4 + 2] = k_from_float(a3_2);
+            if (row0 + tr * 4 + 3 < N) partial[base + (m0 + tm * 4 + 3) * N + row0 + tr * 4 + 3] = k_from_float(a3_3);
+        }
+    }
 )
 
 ACE_KERNEL(ags_linear_f32_narrow,
@@ -4314,6 +4490,39 @@ public:
                 int R = 64;
                 int nblk = (N + R - 1) / R;
                 int mblk = (M + Mt - 1) / Mt;
+                int ctas = nblk * mblk;
+                int sp = 1;
+                ace_device_props_t f32props = agserve::modules::DeviceProps(dev);
+                if (f32props.type != ACE_DEVICE_CPU && f32props.compute_units > 0 &&
+                    (N % 4) == 0 && ctas < f32props.compute_units * 2) {
+                    long long target = static_cast<long long>(f32props.compute_units) * 8;
+                    while (sp < 16 && static_cast<long long>(ctas) * sp < target) {
+                        int nsp = sp * 2;
+                        if ((K % (32 * nsp)) != 0) break;
+                        if (mn * nsp > args->scratch_elems) break;
+                        sp = nsp;
+                    }
+                }
+                if (sp > 1) {
+                    void* sargs[] = {&M, &N, &K, &sp, x, w, scratch};
+                    int ssizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream,
+                                            _ace_get_ags_linear_f32_tiled_ks(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(ctas) * sp * 256, 256,
+                                            sargs, ssizes, 7);
+                    if (err == ACE_OK) {
+                        void* rargs[] = {&M, &N, &sp, scratch, bias, y};
+                        int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
+                        err = LaunchKernelAsync(dev, call.stream,
+                                                _ace_get_ags_linear_reduce_plane4(),
+                                                ACE_DTYPE_FLOAT32,
+                                                static_cast<size_t>(mn >> 2), 256, rargs,
+                                                rsizes, 6);
+                    }
+                    return CheckAce(err, "f32 tiled splitk launch");
+                }
                 void* targs[] = {&M, &N, &K, &Mt, &R, x, w, bias, y};
                 int tsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                 0, 0, 0, 0};
@@ -4467,11 +4676,19 @@ public:
                         if (err == ACE_OK) {
                             void* rargs[] = {&M, &N, &sp, scratch, bias, y};
                             int rsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0};
-                            err = LaunchKernelAsync(dev, call.stream,
-                                                    _ace_get_ags_linear_reduce_plane(),
-                                                    ACE_DTYPE_FLOAT32,
-                                                    static_cast<size_t>(mn), 256, rargs, rsizes,
-                                                    6);
+                            if ((N % 4) == 0) {
+                                err = LaunchKernelAsync(dev, call.stream,
+                                                        _ace_get_ags_linear_reduce_plane4(),
+                                                        ACE_DTYPE_FLOAT32,
+                                                        static_cast<size_t>(mn >> 2), 256,
+                                                        rargs, rsizes, 6);
+                            } else {
+                                err = LaunchKernelAsync(dev, call.stream,
+                                                        _ace_get_ags_linear_reduce_plane(),
+                                                        ACE_DTYPE_FLOAT32,
+                                                        static_cast<size_t>(mn), 256, rargs,
+                                                        rsizes, 6);
+                            }
                         }
                         return CheckAce(err, "gemm dp4a tiled5 splitk launch");
                     }

@@ -428,7 +428,7 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     // size; cap the buffer so large max_tokens settings stay bounded.
     int64_t scratch_floats = 16384;
     if (M > 1) {
-        int64_t want = static_cast<int64_t>(M) * 1024;
+        int64_t want = static_cast<int64_t>(M) * 2048;
         if (want > 4 * 1024 * 1024) want = 4 * 1024 * 1024;
         if (want > scratch_floats) scratch_floats = want;
     }
@@ -1431,7 +1431,7 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                 AGSERVE_RETURN_IF_ERROR(RunGdn(gdn_ord_[static_cast<size_t>(l)], m, n_batch_seqs));
             }
         }
-        bool hc_fuse_on = (m == 1 && std::getenv("Q4_HC_NO_NORM_FUSE") == nullptr);
+        bool hc_fuse_on = (std::getenv("Q4_HC_NO_NORM_FUSE") == nullptr);
         {
             PhaseClock c(&pt.inject);
             AGSERVE_RETURN_IF_ERROR(RunHcInject(m, ws_[0].h.get(), *ws_[0].mixer_out,
