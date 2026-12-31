@@ -58,6 +58,7 @@ void PrintUsage(const char* prog) {
         "  --draft MODE             Drafting mode: mtp | dflash2 (default: mtp)\n"
         "  --dflash2-pack FILE      DFlash2 DF2P v1 pack file (required with --draft dflash2)\n"
         "  --draft-conf F           DFlash2 selector confidence threshold (default: 0.35)\n"
+        "  --vision-mmproj FILE     Qwen4 vision projector GGUF (enables image input)\n"
         "  --rope-mode N            -1 auto, 0 interleaved, 1 half-split\n"
         "\n"
         "Qwen4 placement & VRAM budget:\n"
@@ -204,6 +205,8 @@ int main(int argc, char** argv) {
             engine_opts.dflash2_pack = need("--dflash2-pack");
         } else if (arg == "--draft-conf") {
             engine_opts.dflash_conf = static_cast<float>(std::atof(need("--draft-conf")));
+        } else if (arg == "--vision-mmproj") {
+            engine_opts.vision_mmproj = need("--vision-mmproj");
         } else if (arg == "--rope-mode") {
             int64_t v = 0;
             if (!ParseInt(need("--rope-mode"), &v)) return 2;

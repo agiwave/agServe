@@ -84,6 +84,137 @@ bool ConstantTimeEquals(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
+int Base64Value(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+bool DecodeBase64(const std::string& in, std::vector<uint8_t>* out) {
+    out->clear();
+    int val = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
+        if (c == '=') break;
+        int v = Base64Value(c);
+        if (v < 0) return false;
+        val = (val << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out->push_back(static_cast<uint8_t>((val >> bits) & 0xFF));
+        }
+    }
+    return !out->empty();
+}
+
+bool DecodeImageUrl(const std::string& raw_url, std::vector<uint8_t>* out, std::string* error) {
+    const std::string url = TrimAscii(raw_url);
+    const std::string lower = ToLowerAscii(url);
+    if (StartsWith(lower, "data:")) {
+        const size_t comma = url.find(',');
+        if (comma == std::string::npos) {
+            if (error) *error = "malformed image data URL";
+            return false;
+        }
+        const std::string meta = ToLowerAscii(url.substr(0, comma));
+        if (meta.find(";base64") == std::string::npos) {
+            if (error) *error = "only base64 image data URLs are supported";
+            return false;
+        }
+        if (!DecodeBase64(url.substr(comma + 1), out)) {
+            if (error) *error = "invalid base64 image data";
+            return false;
+        }
+        return true;
+    }
+    if (StartsWith(lower, "http://") || StartsWith(lower, "https://")) {
+        if (error) *error = "remote image URLs are not supported; pass a base64 data URL";
+        return false;
+    }
+    if (error) *error = "unsupported image URL (expected a data:image/...;base64,... URL)";
+    return false;
+}
+
+// Parses OpenAI-style message content (string or array of text/image parts),
+// appending inline vision placeholders for each picture and collecting the
+// decoded picture bytes in order.
+bool ExtractContentWithImages(const Json& content, std::string* out,
+                              std::vector<std::vector<uint8_t>>* images,
+                              std::string* error) {
+    out->clear();
+    if (content.is_string()) {
+        *out = content.AsString();
+        return true;
+    }
+    if (content.is_null()) return true;
+    if (!content.is_array()) {
+        if (error) *error = "message content must be a string or an array of content parts";
+        return false;
+    }
+    std::string text;
+    for (const auto& part : content.Elements()) {
+        if (part.is_string()) {
+            text += part.AsString();
+            continue;
+        }
+        if (!part.is_object()) continue;
+        const std::string type = ToLowerAscii(part.Get("type").AsString());
+        if (type == "text" || type == "input_text" || type.empty()) {
+            if (part.Get("text").is_string()) {
+                text += part.Get("text").AsString();
+                continue;
+            }
+            if (part.Get("content").is_string()) {
+                text += part.Get("content").AsString();
+                continue;
+            }
+        }
+        if (type == "image_url" || type == "input_image" || type == "image") {
+            std::string url;
+            const Json& iu = part.Get("image_url");
+            if (iu.is_string()) {
+                url = iu.AsString();
+            } else if (iu.is_object() && iu.Get("url").is_string()) {
+                url = iu.Get("url").AsString();
+            }
+            if (url.empty() && part.Get("url").is_string()) {
+                url = part.Get("url").AsString();
+            }
+            if (url.empty()) {
+                const Json& src = part.Get("source");
+                if (src.is_object()) {
+                    if (src.Get("data").is_string()) {
+                        const std::string media = src.Get("media_type").StringOr("image/png");
+                        url = "data:" + media + ";base64," + src.Get("data").AsString();
+                    } else if (src.Get("url").is_string()) {
+                        url = src.Get("url").AsString();
+                    }
+                }
+            }
+            if (url.empty()) {
+                if (error) *error = "image content part is missing a URL";
+                return false;
+            }
+            std::vector<uint8_t> bytes;
+            std::string ierr;
+            if (!DecodeImageUrl(url, &bytes, &ierr)) {
+                if (error) *error = ierr;
+                return false;
+            }
+            images->push_back(std::move(bytes));
+            text += "<|vision_start|><|image_pad|><|vision_end|>";
+            continue;
+        }
+    }
+    *out = text;
+    return true;
+}
+
 }  // namespace
 
 bool IsAuthorized(const ApiContext& ctx, const HttpRequest& req) {
@@ -190,7 +321,8 @@ Json EngineInfoToJson(const agserve::runtime::EngineModelInfo& info) {
 GenerationOutcome RunGeneration(const std::shared_ptr<LoadedModel>& model,
                                 const std::string& prompt, const GenerationParams& params,
                                 const RunOptions& options, Metrics* metrics,
-                                HttpExchange* exchange) {
+                                HttpExchange* exchange,
+                                const std::vector<std::vector<uint8_t>>* images) {
     GenerationOutcome out;
     const int64_t started_ms = NowMillis();
     uint64_t metric_id = 0;
@@ -198,7 +330,8 @@ GenerationOutcome RunGeneration(const std::shared_ptr<LoadedModel>& model,
         metric_id = metrics->BeginRequest(options.api, options.api_model_id, options.stream,
                                           options.prompt_preview);
     }
-    auto task = model->Submit(prompt, params);
+    static const std::vector<std::vector<uint8_t>> kNoImages;
+    auto task = model->Submit(prompt, params, images ? *images : kNoImages);
     StopFilter stop_filter(options.stop);
 
     auto emit_text = [&](const std::string& text) -> bool {
@@ -297,7 +430,7 @@ GenerationOutcome RunGeneration(const std::shared_ptr<LoadedModel>& model,
             out.finish_reason = "cancelled";
         } else {
             out.failed = true;
-            out.error = "tokenization failed";
+            out.error = "request preprocessing failed";
             out.finish_reason = "error";
         }
     } else if (task->failed) {
@@ -395,7 +528,8 @@ bool ParseOpenAiMessages(const Json& messages, std::vector<ChatMessage>* out, st
         std::string raw_role = ToLowerAscii(TrimAscii(item.Get("role").StringOr("user")));
         std::string inner_error;
         std::string text;
-        if (!ExtractTextContent(item.Get("content"), &text, &inner_error)) {
+        std::vector<std::vector<uint8_t>> images;
+        if (!ExtractContentWithImages(item.Get("content"), &text, &images, &inner_error)) {
             if (error) *error = inner_error;
             return false;
         }
@@ -404,7 +538,11 @@ bool ParseOpenAiMessages(const Json& messages, std::vector<ChatMessage>* out, st
             if (error) *error = "unsupported message role: " + raw_role;
             return false;
         }
-        out->push_back({role, text});
+        ChatMessage msg;
+        msg.role = role;
+        msg.content = std::move(text);
+        msg.images = std::move(images);
+        out->push_back(std::move(msg));
     }
     return true;
 }
@@ -419,7 +557,7 @@ bool ParseAnthropicMessages(const Json& system, const Json& messages,
         } else if (!ExtractTextContent(system, &sys_text, error)) {
             return false;
         }
-        if (!sys_text.empty()) out->push_back({"system", sys_text});
+        if (!sys_text.empty()) out->push_back({"system", sys_text, {}});
     }
     if (!messages.is_array() || messages.Size() == 0) {
         if (error) *error = "messages must be a non-empty array";
@@ -437,7 +575,7 @@ bool ParseAnthropicMessages(const Json& system, const Json& messages,
         }
         std::string text;
         if (!ExtractTextContent(item.Get("content"), &text, error)) return false;
-        out->push_back({role, text});
+        out->push_back({role, text, {}});
     }
     return true;
 }

@@ -170,6 +170,12 @@ void HandleChatCompletions(ApiContext& ctx, HttpExchange& ex) {
     }
     OpenAiGenOptions opts;
     ParseOpenAiGen(body, &opts);
+    std::vector<std::vector<uint8_t>> images;
+    for (const auto& m : messages) {
+        for (const auto& img : m.images) images.push_back(img);
+    }
+    const std::vector<std::vector<uint8_t>>* images_ptr =
+        images.empty() ? nullptr : &images;
 
     const std::string id = NewId("chatcmpl-");
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
@@ -183,7 +189,8 @@ void HandleChatCompletions(ApiContext& ctx, HttpExchange& ex) {
     ro.stream = opts.stream;
 
     if (!opts.stream) {
-        GenerationOutcome out = RunGeneration(model, prompt, opts.params, ro, ctx.metrics, &ex);
+        GenerationOutcome out = RunGeneration(model, prompt, opts.params, ro, ctx.metrics, &ex,
+                                              images_ptr);
         if (out.failed) {
             SendOpenAiError(ex, 500, "generation failed: " + out.error, "server_error");
             return;
@@ -223,7 +230,8 @@ void HandleChatCompletions(ApiContext& ctx, HttpExchange& ex) {
         delta.Set("content", text);
         return WriteSseJson(ex, ChatChunk(id, created, model_id, delta, ""));
     };
-    GenerationOutcome out = RunGeneration(model, prompt, opts.params, ro, ctx.metrics, &ex);
+    GenerationOutcome out = RunGeneration(model, prompt, opts.params, ro, ctx.metrics, &ex,
+                                          images_ptr);
     if (out.failed) {
         if (!out.client_gone) {
             Json errj = Json::Object();

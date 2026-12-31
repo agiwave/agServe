@@ -26,7 +26,7 @@ created: 2026-12-29
 |---|---|---|
 | GET | `/v1/models` | 已加载模型列表（`{object:"list",data:[{id,object:"model",created,owned_by,context_length,architecture,placement}]}`） |
 | GET | `/v1/models/{id}` | 单个模型对象；不存在返回 404 |
-| POST | `/v1/chat/completions` | 对话补全；支持 `stream`、`stream_options.include_usage`、`stop`、`max_tokens`/`max_completion_tokens`、`n=1` |
+| POST | `/v1/chat/completions` | 对话补全；支持 `stream`、`stream_options.include_usage`、`stop`、`max_tokens`/`max_completion_tokens`、`n=1`；`content` 可为内容数组（`text` + 图像，见下） |
 | POST | `/v1/completions` | 文本补全；`prompt` 为字符串或单元素字符串数组，支持流式 |
 | POST | `/v1/embeddings` | 明确返回不支持错误（当前引擎聚焦文本生成） |
 
@@ -51,6 +51,7 @@ POST /v1/chat/completions
 
 - 非流式响应：`chat.completion`，包含 `choices[0].message.{role,content}`、`finish_reason`（`stop`/`length`/`stop_sequence`/`cancelled`）与 `usage.{prompt_tokens,completion_tokens,total_tokens}`。
 - 流式响应：`Content-Type: text/event-stream`，首条 chunk 带 `delta.role="assistant"`，随后每条 chunk 带 `delta.content`，结束 chunk 带 `finish_reason`，若开启 `include_usage` 会追加一条 `choices: []` 且带 `usage` 的 chunk，最后以 `data: [DONE]` 结束。
+- 多模态输入：`messages[].content` 可为数组，文本块用 `{"type":"text","text":"..."}`，图像块支持 OpenAI 的 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`（也兼容 `image_url` 直接为字符串）、`{"type":"input_image","image_url":"data:..."}` 以及 Anthropic 的 `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}`。图像必须是 base64 data URL；远程 `http(s)://` 地址返回 400 `remote image URLs are not supported; pass a base64 data URL`，base64 非法返回 400 `invalid base64 image data`。模型需以 `--vision-mmproj` 启动，否则请求被拒绝（`model was loaded without --vision-mmproj`）。每个图像块在 prompt 中插入 `<|vision_start|><|image_pad|><|vision_end|>`，由引擎展开为视觉 token；单请求最多 32 张图。
 - 错误格式：`{"error":{"message":"...","type":"invalid_request_error","code":null}}`。
 
 ## 3. Anthropic 兼容接口
@@ -131,4 +132,9 @@ Prometheus 指标（前缀 `agserve_`）：
 | `--web-root DIR` | 自动解析 | 控制台静态资源目录 |
 | `--max-body-bytes N` | 8388608 | HTTP 请求体上限 |
 | `--no-metrics-sampler` | 开 | 关闭指标历史采样线程 |
+| `--vision-mmproj FILE` | 空 | Qwen4 视觉投影器 GGUF（mmproj），加载后支持图像输入 |
+| `--spec N` | 0（dflash2 为 6） | Qwen4 投机解码每步草稿 token 数 |
+| `--draft MODE` | `mtp` | 草稿模式：`mtp`（MTP 层）或 `dflash2` |
+| `--dflash2-pack FILE` | 空 | DFlash2 DF2P v1 权重包（`--draft dflash2` 时必填） |
+| `--draft-conf F` | 0.35 | DFlash2 选择器置信度阈值 |
 | `--verbose` / `--version` / `--help` | — | 诊断与信息 |

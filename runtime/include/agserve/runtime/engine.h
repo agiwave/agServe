@@ -42,6 +42,8 @@ struct EngineOptions {
     std::string draft = "mtp";
     std::string dflash2_pack;
     float dflash_conf = 0.35f;
+    // Qwen4 multimodal: path to the clip vision projector (mmproj GGUF).
+    std::string vision_mmproj;
     bool verbose = false;
 };
 
@@ -50,6 +52,10 @@ struct GenerateRequest {
     // Optional pre-tokenized prompt. When non-empty it is used verbatim and
     // `prompt` is ignored (benchmarking / protocol-level callers).
     std::vector<int32_t> prompt_tokens;
+    // Optional raw encoded picture bytes (PNG/JPEG/...), in prompt order. The
+    // prompt must carry one <|image_pad|> placeholder (between vision_start /
+    // vision_end tokens) per picture.
+    std::vector<std::vector<uint8_t>> images;
 };
 
 struct GenerationConfig {

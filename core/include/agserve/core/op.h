@@ -28,6 +28,11 @@ enum class OpCode : int32_t {
     kDflashRoPE = 17,
     kDflashKVStore = 18,
     kDflashTapPack = 19,
+    kVisionLayerNorm = 20,
+    kVisionGelu = 21,
+    kVisionRoPE = 22,
+    kVisionAttention = 23,
+    kVisionEmbedOverride = 24,
 };
 
 inline const char* OpCodeName(OpCode op) {
@@ -51,6 +56,11 @@ inline const char* OpCodeName(OpCode op) {
         case OpCode::kDflashRoPE: return "dflash_rope";
         case OpCode::kDflashKVStore: return "dflash_kv_store";
         case OpCode::kDflashTapPack: return "dflash_tap_pack";
+        case OpCode::kVisionLayerNorm: return "vision_layer_norm";
+        case OpCode::kVisionGelu: return "vision_gelu";
+        case OpCode::kVisionRoPE: return "vision_rope";
+        case OpCode::kVisionAttention: return "vision_attention";
+        case OpCode::kVisionEmbedOverride: return "vision_embed_override";
         default: return "unknown";
     }
 }
@@ -316,6 +326,10 @@ struct SparseAttentionArgs {
     BufferHandle idx_q = nullptr;      // F32 [M, idx_heads, idx_dim]
     BufferHandle cos_table = nullptr;  // F32 [max_pos, n_rot/2]
     BufferHandle sin_table = nullptr;  // F32 [max_pos, n_rot/2]
+    // Optional M-RoPE table: I32 [cells][3] (t, h, w) indexed by
+    // mrope_base[t] + position; mrope_base[t] < 0 keeps the plain position.
+    BufferHandle mrope_table = nullptr;
+    BufferHandle mrope_base = nullptr;
     BufferHandle idx_mean = nullptr;   // F32 [M, idx_dim] scratch
     BufferHandle k_cache = nullptr;    // uint16 paged [block][kv_head][bs][D]
     BufferHandle v_cache = nullptr;
@@ -548,6 +562,56 @@ struct DflashTapPackArgs {
     int32_t dim = 0;
     int32_t src_rows = 0;
     int32_t src_row0 = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Vision encoder (Qwen3-VL style qwen3vl_merger tower) ops.
+// ---------------------------------------------------------------------------
+struct VisionLayerNormArgs {
+    BufferHandle x = nullptr;       // F32 [rows, dim]
+    BufferHandle y = nullptr;       // F32 [rows, dim]
+    BufferHandle weight = nullptr;  // F32 [dim]
+    BufferHandle bias = nullptr;    // F32 [dim]
+    int64_t rows = 0;
+    int64_t dim = 0;
+    float eps = 1e-6f;
+};
+
+struct VisionGeluArgs {
+    BufferHandle x = nullptr;  // F32 [n], in place
+    int64_t n = 0;
+};
+
+// Half-split 2D rotary applied in place to the Q and K thirds of the fused
+// qkv tensor [rows, 3*dim]. cos_tab/sin_tab: F32 [rows, head_dim/2].
+struct VisionRoPEArgs {
+    BufferHandle qkv = nullptr;
+    BufferHandle cos_tab = nullptr;
+    BufferHandle sin_tab = nullptr;
+    int64_t rows = 0;
+    int64_t dim = 0;
+    int32_t heads = 0;
+    int32_t head_dim = 0;
+};
+
+// Global bidirectional attention over a fused qkv tensor [rows, 3*dim];
+// out: F32 [rows, dim].
+struct VisionAttentionArgs {
+    BufferHandle qkv = nullptr;
+    BufferHandle out = nullptr;
+    int64_t rows = 0;
+    int32_t heads = 0;
+    int32_t head_dim = 0;
+    float scale = 0.0f;
+};
+
+// x[row, :] = override_data[rows_idx[row], :] when rows_idx[row] >= 0.
+struct VisionEmbedOverrideArgs {
+    BufferHandle x = nullptr;             // F32 [m, dim]
+    BufferHandle override_data = nullptr; // F32 [n_rows, dim]
+    BufferHandle rows_idx = nullptr;      // I32 [m]
+    int64_t m = 0;
+    int64_t dim = 0;
 };
 
 }  // namespace agserve::core

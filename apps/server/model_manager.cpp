@@ -76,11 +76,13 @@ int32_t LoadedModel::CountTokens(const std::string& text) const {
     return engine_->CountTokens(text);
 }
 
-std::shared_ptr<GenerationTask> LoadedModel::Submit(const std::string& prompt,
-                                                    const GenerationParams& params) {
+std::shared_ptr<GenerationTask> LoadedModel::Submit(
+    const std::string& prompt, const GenerationParams& params,
+    const std::vector<std::vector<uint8_t>>& images) {
     auto task = std::make_shared<GenerationTask>();
     task->prompt = prompt;
     task->params = params;
+    task->images = images;
     if (stop_.load()) {
         task->MarkFailed("model is shutting down");
         return task;
@@ -154,8 +156,11 @@ void LoadedModel::WorkerMain() {
             cfg.top_p = task->params.top_p;
             cfg.top_k = task->params.top_k;
             cfg.seed = task->params.seed;
+            GenerateRequest req;
+            req.prompt = task->prompt;
+            req.images = task->images;
             uint64_t eid = engine_->Submit(
-                GenerateRequest{task->prompt}, cfg,
+                req, cfg,
                 [this, task](const TokenEvent& ev) { OnEngineEvent(task, ev); });
             task->engine_request_id.store(eid);
             active_tasks_[eid] = task;

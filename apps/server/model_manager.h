@@ -37,6 +37,7 @@ struct TokenChunk {
 struct GenerationTask {
     std::string prompt;
     GenerationParams params;
+    std::vector<std::vector<uint8_t>> images;
 
     std::mutex mu;
     std::condition_variable cv;
@@ -68,8 +69,9 @@ public:
     agserve::runtime::EngineModelInfo Info() const;
     int32_t CountTokens(const std::string& text) const;
 
-    std::shared_ptr<GenerationTask> Submit(const std::string& prompt,
-                                           const GenerationParams& params);
+    std::shared_ptr<GenerationTask> Submit(
+        const std::string& prompt, const GenerationParams& params,
+        const std::vector<std::vector<uint8_t>>& images = {});
     void Cancel(const std::shared_ptr<GenerationTask>& task);
 
 private:

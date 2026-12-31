@@ -11,7 +11,8 @@
 ACE_KERNEL(ags_qsa_prep_qk,
     void ags_qsa_prep_qk(int M, int n_head, int kv_heads, int D, int n_rot,
                          float eps, ACE_T* q_full, ACE_T* k_raw, ACE_T* q_norm, ACE_T* k_norm,
-                         ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* q, ACE_T* k) {
+                         ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* q, ACE_T* k,
+                         int* mrope_table, int* mrope_base) {
         int gid = GID;
         int total_heads = n_head + kv_heads;
         if (gid >= M * total_heads) return;
@@ -49,8 +50,13 @@ ACE_KERNEL(ags_qsa_prep_qk,
             }
             float a = k_to_float(src[base + pair]) * scale * g0;
             float z = k_to_float(src[base + pair + n_rot / 2]) * scale * g1;
-            float c = k_to_float(cos_tab[positions[t] * (n_rot / 2) + pair]);
-            float s = k_to_float(sin_tab[positions[t] * (n_rot / 2) + pair]);
+            int mp = (int)positions[t];
+            if (mrope_table != 0) {
+                int mb = mrope_base[t];
+                if (mb >= 0) mp = mrope_table[(mb + mp) * 3 + (pair % 3)];
+            }
+            float c = k_to_float(cos_tab[mp * (n_rot / 2) + pair]);
+            float s = k_to_float(sin_tab[mp * (n_rot / 2) + pair]);
             float y;
             if (d < n_rot / 2) {
                 y = a * c - z * s;
@@ -83,7 +89,8 @@ ACE_KERNEL(ags_qsa_prep_qk,
 ACE_KERNEL(ags_qsa_prep_idx_q,
     void ags_qsa_prep_idx_q(int M, int idx_heads, int idx_dim, int n_rot,
                             float eps, ACE_T* idx_q_raw, ACE_T* idx_q_norm,
-                            ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* idx_q) {
+                            ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* idx_q,
+                            int* mrope_table, int* mrope_base) {
         ACE_SHARED(float, work, 128);
         int lid = LID;
         int bid = GID / BSIZE;
@@ -105,8 +112,13 @@ ACE_KERNEL(ags_qsa_prep_idx_q,
                 float a = k_to_float(idx_q_raw[base + pair]) * scale * k_to_float(idx_q_norm[pair]);
                 float z = k_to_float(idx_q_raw[base + pair + half_rot]) * scale *
                           k_to_float(idx_q_norm[pair + half_rot]);
-                float c = k_to_float(cos_tab[pos * half_rot + pair]);
-                float s = k_to_float(sin_tab[pos * half_rot + pair]);
+                int mp = pos;
+                if (mrope_table != 0) {
+                    int mb = mrope_base[t];
+                    if (mb >= 0) mp = mrope_table[(mb + mp) * 3 + (pair % 3)];
+                }
+                float c = k_to_float(cos_tab[mp * half_rot + pair]);
+                float s = k_to_float(sin_tab[mp * half_rot + pair]);
                 float y;
                 if (d < half_rot) {
                     y = a * c - z * s;
@@ -197,7 +209,7 @@ ACE_KERNEL(ags_qsa_index_final,
                              int pooled_offset, int pooled_stride, float eps,
                              ACE_T* mean_in, ACE_T* idx_k_norm, ACE_T* cos_tab,
                              ACE_T* sin_tab, int* token_state_slot, int* positions,
-                             ACE_T* state) {
+                             ACE_T* state, int* mrope_table, int* mrope_base) {
         ACE_SHARED(float, red, 128);
         int t = GID / BSIZE;
         int lid = LID;
@@ -235,8 +247,13 @@ ACE_KERNEL(ags_qsa_index_final,
                               k_to_float(idx_k_norm[pair]);
                     float z = k_to_float(mean_in[mean_base + pair + n_rot / 2]) * scale *
                               k_to_float(idx_k_norm[pair + n_rot / 2]);
-                    float c = k_to_float(cos_tab[rope_pos * (n_rot / 2) + pair]);
-                    float sn = k_to_float(sin_tab[rope_pos * (n_rot / 2) + pair]);
+                    int mp = rope_pos;
+                    if (mrope_table != 0) {
+                        int mb = mrope_base[t];
+                        if (mb >= 0) mp = mrope_table[(mb + mp) * 3 + (pair % 3)];
+                    }
+                    float c = k_to_float(cos_tab[mp * (n_rot / 2) + pair]);
+                    float sn = k_to_float(sin_tab[mp * (n_rot / 2) + pair]);
                     if (d < n_rot / 2) {
                         y = a * c - z * sn;
                     } else {
@@ -256,8 +273,13 @@ ACE_KERNEL(ags_qsa_index_final,
                               k_to_float(idx_k_norm[pair]);
                     float z = k_to_float(mean_in[mean_base + pair + n_rot / 2]) * scale *
                               k_to_float(idx_k_norm[pair + n_rot / 2]);
-                    float c = k_to_float(cos_tab[rope_pos * (n_rot / 2) + pair]);
-                    float sn = k_to_float(sin_tab[rope_pos * (n_rot / 2) + pair]);
+                    int mp = rope_pos;
+                    if (mrope_table != 0) {
+                        int mb = mrope_base[t];
+                        if (mb >= 0) mp = mrope_table[(mb + mp) * 3 + (pair % 3)];
+                    }
+                    float c = k_to_float(cos_tab[mp * (n_rot / 2) + pair]);
+                    float sn = k_to_float(sin_tab[mp * (n_rot / 2) + pair]);
                     if (d < n_rot / 2) {
                         y = a * c - z * sn;
                     } else {
@@ -777,7 +799,8 @@ ACE_KERNEL(ags_qsa_attend_scores,
 ACE_KERNEL(ags_qsa_prep_qk_wv,
     void ags_qsa_prep_qk_wv(int M, int n_head, int kv_heads, int D, int n_rot,
                             float eps, ACE_T* q_full, ACE_T* k_raw, ACE_T* q_norm, ACE_T* k_norm,
-                            ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* q, ACE_T* k) {
+                            ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* q, ACE_T* k,
+                            int* mrope_table, int* mrope_base) {
         ACE_SHARED(float, red, 64);
         int bid = GID / BSIZE;
         int lid = LID;
@@ -811,7 +834,6 @@ ACE_KERNEL(ags_qsa_prep_qk_wv,
         }
         float scale = krsqrt(red[0] / (float)D + eps);
         int hrot = n_rot >> 1;
-        int pos = (int)positions[t] * hrot;
         for (int pair = lid; pair < hrot; pair += bsz) {
             float x0;
             float x1;
@@ -830,8 +852,13 @@ ACE_KERNEL(ags_qsa_prep_qk_wv,
             }
             float a = x0 * scale * g0;
             float z = x1 * scale * g1;
-            float c = k_to_float(cos_tab[pos + pair]);
-            float s = k_to_float(sin_tab[pos + pair]);
+            int mp = (int)positions[t];
+            if (mrope_table != 0) {
+                int mb = mrope_base[t];
+                if (mb >= 0) mp = mrope_table[(mb + mp) * 3 + (pair % 3)];
+            }
+            float c = k_to_float(cos_tab[mp * hrot + pair]);
+            float s = k_to_float(sin_tab[mp * hrot + pair]);
             float y0 = a * c - z * s;
             float y1 = a * s + z * c;
             if (h < n_head) {
@@ -2228,23 +2255,25 @@ public:
                 void* args[] = {&m, &nh, &nkv, &d, &nrot, &eps, AceBuffer(a->q_full),
                                 AceBuffer(a->k_raw), AceBuffer(a->q_norm), AceBuffer(a->k_norm),
                                 AceBuffer(a->cos_table), AceBuffer(a->sin_table),
-                                AceBuffer(a->positions), AceBuffer(a->q), AceBuffer(a->k)};
+                                AceBuffer(a->positions), AceBuffer(a->q), AceBuffer(a->k),
+                                AceBuffer(a->mrope_table), AceBuffer(a->mrope_base)};
                 int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                               sizeof(float), 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                               sizeof(float), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                 int ws = (int)agserve::modules::DeviceProps(dev).warp_size;
                 int blk = (ws == 32) ? 32 : 64;
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_prep_qk_wv(), ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(m) * (nh + nkv) * blk, blk, args, sizes, 15);
+                                        static_cast<size_t>(m) * (nh + nkv) * blk, blk, args, sizes, 17);
                 break;
             }
             case 1: {  // prep_idx_q
                 void* args[] = {&m, &ih, &id, &nrot, &eps, AceBuffer(a->idx_q_raw),
                                 AceBuffer(a->idx_q_norm), AceBuffer(a->cos_table),
-                                AceBuffer(a->sin_table), AceBuffer(a->positions), AceBuffer(a->idx_q)};
+                                AceBuffer(a->sin_table), AceBuffer(a->positions), AceBuffer(a->idx_q),
+                                AceBuffer(a->mrope_table), AceBuffer(a->mrope_base)};
                 int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(float),
-                               0, 0, 0, 0, 0, 0};
+                               0, 0, 0, 0, 0, 0, 0, 0};
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_prep_idx_q(), ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(m) * ih * 128, 128, args, sizes, 11);
+                                        static_cast<size_t>(m) * ih * 128, 128, args, sizes, 13);
                 break;
             }
             case 2: {  // kv_append
@@ -2274,12 +2303,13 @@ public:
                                 AceBuffer(a->idx_mean), AceBuffer(a->idx_k_norm),
                                 AceBuffer(a->cos_table), AceBuffer(a->sin_table),
                                 AceBuffer(a->token_state_slot), AceBuffer(a->positions),
-                                AceBuffer(a->idx_state)};
+                                AceBuffer(a->idx_state), AceBuffer(a->mrope_table),
+                                AceBuffer(a->mrope_base)};
                 int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                sizeof(int), sizeof(int), sizeof(int), sizeof(float),
-                               0, 0, 0, 0, 0, 0, 0};
+                               0, 0, 0, 0, 0, 0, 0, 0, 0};
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_index_final(), ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(m) * 128, 128, args, sizes, 16);
+                                        static_cast<size_t>(m) * 128, 128, args, sizes, 18);
                 if (err == ACE_OK) {
                     void* fargs[] = {&nb, &id, &ib, &ss, &d_o, &po, &ps,
                                      AceBuffer(a->seq_state_slot),

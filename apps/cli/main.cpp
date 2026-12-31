@@ -44,6 +44,8 @@ void PrintUsage(const char* prog) {
         "  --draft <mode>           Drafting mode: mtp | dflash2 (default mtp)\n"
         "  --dflash2-pack <path>    DFlash2 DF2P v1 pack file\n"
         "  --draft-conf <f>         DFlash2 selector confidence threshold (default 0.35)\n"
+        "  --vision-mmproj <path>   Qwen4 vision projector GGUF (enables image input)\n"
+        "  --image <path>           Picture for a <|image_pad|> placeholder (repeatable)\n"
         "  --kv-block-size <n>      Paged KV block size (default 16)\n"
         "  --kv-blocks <n>          Paged KV block count (default 256)\n"
         "  --rope-mode <0|1>        RoPE layout override (default 0)\n"
@@ -83,6 +85,7 @@ int main(int argc, char** argv) {
     gen.temperature = 0.0f;
     std::string prompt;
     std::string system = "You are a helpful assistant.";
+    std::vector<std::string> image_paths;
     bool chat = false;
     bool info_only = false;
     bool modules_only = false;
@@ -134,6 +137,10 @@ int main(int argc, char** argv) {
             opts.dflash2_pack = next("--dflash2-pack");
         } else if (arg == "--draft-conf") {
             opts.dflash_conf = std::stof(next("--draft-conf"));
+        } else if (arg == "--vision-mmproj") {
+            opts.vision_mmproj = next("--vision-mmproj");
+        } else if (arg == "--image") {
+            image_paths.push_back(next("--image"));
         } else if (arg == "--kv-block-size") {
             opts.kv_block_size = std::stoi(next("--kv-block-size"));
         } else if (arg == "--kv-blocks") {
@@ -189,14 +196,49 @@ int main(int argc, char** argv) {
     }
 
     auto start = std::chrono::steady_clock::now();
-    auto result = engine->Generate(prompt, gen, nullptr);
-    auto end = std::chrono::steady_clock::now();
-    if (!result.ok()) {
-        std::fprintf(stderr, "generation failed: %s\n", result.status().ToString().c_str());
-        return 1;
+    std::string output;
+    if (image_paths.empty()) {
+        auto result = engine->Generate(prompt, gen, nullptr);
+        if (!result.ok()) {
+            std::fprintf(stderr, "generation failed: %s\n", result.status().ToString().c_str());
+            return 1;
+        }
+        output = result.value();
+    } else {
+        agserve::runtime::GenerateRequest req;
+        req.prompt = prompt;
+        for (const auto& path : image_paths) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) {
+                std::fprintf(stderr, "cannot open image: %s\n", path.c_str());
+                return 1;
+            }
+            std::stringstream ss;
+            ss << in.rdbuf();
+            std::string bytes = ss.str();
+            req.images.emplace_back(bytes.begin(), bytes.end());
+        }
+        uint64_t id = engine->Submit(req, gen, [&](const TokenEvent& ev) {
+            if (!ev.finished) output += ev.text;
+        });
+        auto st = engine->RunUntilIdle();
+        if (!st.ok()) {
+            std::fprintf(stderr, "generation failed: %s\n", st.ToString().c_str());
+            return 1;
+        }
+        GenerationStats stats;
+        std::string stored;
+        if (engine->CollectResult(id, &stored, &stats)) {
+            if (output.empty()) output = stored;
+            if (stats.finish_reason == -1) {
+                std::fprintf(stderr, "generation failed: request rejected (vision preprocessing)\n");
+                return 1;
+            }
+        }
     }
-    if (stream) std::printf("%s\n", result.value().c_str());
+    auto end = std::chrono::steady_clock::now();
+    if (stream) std::printf("%s\n", output.c_str());
     double sec = std::chrono::duration<double>(end - start).count();
-    std::fprintf(stderr, "generated %zu chars in %.2fs\n", result.value().size(), sec);
+    std::fprintf(stderr, "generated %zu chars in %.2fs\n", output.size(), sec);
     return 0;
 }

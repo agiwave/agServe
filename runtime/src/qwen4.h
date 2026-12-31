@@ -212,6 +212,8 @@ public:
         const Qwen4KvCache& kv);
 
     void ResetSlot(int slot);
+    core::Status SetMropeTable(int slot, const std::vector<int32_t>& table);
+    void ClearMropeSlot(int slot);
     core::Status ForwardBatch(
         const std::vector<int32_t>& tokens,
         const std::vector<int32_t>& positions,
@@ -221,7 +223,9 @@ public:
         const std::vector<int32_t>& block_table_host,
         int n_batch_seqs,
         std::vector<Qwen4SlotState>& slots,
-        std::vector<float>* logits_out);
+        std::vector<float>* logits_out,
+        const std::vector<int32_t>* embed_rows = nullptr,
+        const std::vector<float>* embed_data = nullptr);
 
     int32_t max_positions() const { return model_.cfg.max_positions; }
     bool has_mtp() const { return model_.has_mtp; }
@@ -349,6 +353,12 @@ private:
         std::unique_ptr<DeviceBuffer> bak_ple_hist;
         // DFlash2 tap capture buffer: [n_taps, max_tokens, hidden] F32.
         std::unique_ptr<DeviceBuffer> taps;
+        // Multimodal support: per-slot M-RoPE table [max_seqs][max_positions][3]
+        // and per-token table base offsets (I32 [max_tokens], <0 disables).
+        std::unique_ptr<DeviceBuffer> mrope_table, mrope_base;
+        // Per-token embedding overrides for image tokens (I32 [max_tokens]
+        // row indices, F32 [max_tokens][hidden] override rows).
+        std::unique_ptr<DeviceBuffer> embed_rows, embed_override;
     };
 
     const Qwen4Model& model_;
@@ -422,6 +432,8 @@ private:
     std::vector<int32_t> tap_layers_;
     std::vector<int32_t> layer_tap_slot_;
     int tap_count_ = 0;
+    std::vector<uint8_t> slot_has_mrope_;
+    bool wave_use_mrope_ = false;
     core::Status RunWave(int m, const std::vector<int32_t>& tokens,
                          const std::vector<int32_t>& positions,
                          const std::vector<int32_t>& seq_ids_wave,
@@ -432,7 +444,10 @@ private:
                          const std::vector<int32_t>& seq_tok_start,
                          const std::vector<int32_t>& seq_tok_count,
                          const std::vector<int32_t>& sample_rows_wave,
-                         std::vector<Qwen4SlotState>& slots);
+                         std::vector<Qwen4SlotState>& slots,
+                         const std::vector<int32_t>& embed_rows,
+                         const std::vector<float>& embed_override,
+                         int embed_row_count);
 };
 
 }  // namespace agserve::runtime

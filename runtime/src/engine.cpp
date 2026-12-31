@@ -29,6 +29,7 @@
 #include "qwen4.h"
 #include "sampler.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 namespace agserve::runtime {
 
@@ -159,6 +160,12 @@ struct Engine::Impl {
         double enqueue_time = 0.0;
         double first_token_time = 0.0;
         double end_time = 0.0;
+        // Multimodal prompt state: concatenated picture rows [total image
+        // tokens, hidden], per prompt token row index (-1 for text) and the
+        // per-slot M-RoPE table [max_positions][3] (empty for text prompts).
+        std::vector<float> image_emb;
+        std::vector<int32_t> embed_rows;
+        std::vector<int32_t> mrope_table;
     };
 
     EngineOptions opts;
@@ -171,6 +178,7 @@ struct Engine::Impl {
     std::unique_ptr<Qwen4KvCache> q4_kv;
     std::unique_ptr<Qwen4Executor> q4_exec;
     std::unique_ptr<Dflash2Drafter> dflash;
+    std::unique_ptr<VisionEncoder> vision;
     std::vector<Qwen4SlotState> q4_slots;
     std::vector<int> q4_free_slots;
     std::vector<Workspace> ws;
@@ -237,7 +245,9 @@ struct Engine::Impl {
                         const std::vector<int32_t>& sample_rows,
                         const std::vector<int32_t>& state_slots,
                         const std::vector<int32_t>& block_table_host, int n_batch_seqs,
-                        std::vector<float>* logits_out);
+                        std::vector<float>* logits_out,
+                        const std::vector<int32_t>* embed_rows = nullptr,
+                        const std::vector<float>* embed_data = nullptr);
 
     uint64_t Submit(const GenerateRequest& req, const GenerationConfig& cfg, TokenCallback cb);
     Status Step();
@@ -258,6 +268,9 @@ Status Engine::Impl::Init(const EngineOptions& options) {
     if (opts.spec_tokens > 31) opts.spec_tokens = 31;
     if (const char* draft_env = std::getenv("AGSERVE_DRAFT")) opts.draft = draft_env;
     if (const char* pack_env = std::getenv("AGSERVE_DFLASH2_PACK")) opts.dflash2_pack = pack_env;
+    if (const char* vision_env = std::getenv("AGSERVE_VISION_MMPROJ")) {
+        if (opts.vision_mmproj.empty()) opts.vision_mmproj = vision_env;
+    }
     if (const char* conf_env = std::getenv("AGSERVE_DRAFT_CONF")) {
         opts.dflash_conf = static_cast<float>(std::atof(conf_env));
     }
@@ -386,6 +399,21 @@ Status Engine::Impl::Init(const EngineOptions& options) {
                                               max_blocks_per_seq, kv_block_size, *q4_kv);
         if (!exec_res.ok()) return exec_res.status();
         q4_exec = std::move(exec_res.value());
+        if (!opts.vision_mmproj.empty()) {
+            auto vr = VisionEncoder::Create(opts.vision_mmproj, *devices[0]);
+            if (!vr.ok()) return vr.status();
+            vision = std::move(vr.value());
+            if (vision->config().out_dim != q4_model->cfg.hidden) {
+                return Status::Error(StatusCode::kInvalidArgument,
+                                     "vision projector output width does not match model hidden");
+            }
+            if (opts.verbose) {
+                std::fprintf(stderr,
+                             "[vision] loaded mmproj %s (depth=%d hidden=%d out=%d)\n",
+                             opts.vision_mmproj.c_str(), vision->config().depth,
+                             vision->config().hidden, vision->config().out_dim);
+            }
+        }
         if (opts.draft == "dflash2") {
             if (opts.dflash2_pack.empty()) {
                 return Status::Error(StatusCode::kInvalidArgument,
@@ -887,12 +915,16 @@ Status Engine::Impl::ForwardBatch(const std::vector<int32_t>& tokens,
                                   const std::vector<int32_t>& sample_rows,
                                   const std::vector<int32_t>& state_slots,
                                   const std::vector<int32_t>& block_table_host, int n_batch_seqs,
-                                  std::vector<float>* logits_out) {
+                                  std::vector<float>* logits_out,
+                                  const std::vector<int32_t>* embed_rows,
+                                  const std::vector<float>* embed_data) {
     if (q4_exec) {
         return q4_exec->ForwardBatch(tokens, positions, seq_ids_host, sample_rows,
                                      state_slots, block_table_host, n_batch_seqs,
-                                     q4_slots, logits_out);
+                                     q4_slots, logits_out, embed_rows, embed_data);
     }
+    (void)embed_rows;
+    (void)embed_data;
     (void)state_slots;
     (void)n_batch_seqs;
     const int m = static_cast<int>(tokens.size());
@@ -1091,6 +1123,98 @@ uint64_t Engine::Impl::Submit(const GenerateRequest& req, const GenerationConfig
         }
         prompt_ids = std::move(ids_result.value());
     }
+    if (!req.images.empty()) {
+        auto reject = [&](const std::string& why) -> uint64_t {
+            std::fprintf(stderr, "[vision] request rejected: %s\n", why.c_str());
+            state->finish_reason = -1;
+            state->finished = true;
+            state->enqueue_time = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+            active.push_back(std::move(state));
+            return active.back()->id;
+        };
+        if (!vision) {
+            return reject("model was loaded without --vision-mmproj");
+        }
+        if (req.images.size() > 32) return reject("too many pictures in one request");
+        const int D = hidden;
+        std::vector<int32_t> img_tokens;
+        std::vector<std::pair<int32_t, int32_t>> grids;
+        std::vector<float> emb;
+        for (const auto& bytes : req.images) {
+            VisionImage vi;
+            Status est = vision->EncodeImage(bytes.data(), bytes.size(), &vi);
+            if (!est.ok()) return reject(std::string("picture encode failed: ") + est.message());
+            if (static_cast<int64_t>(vi.rows.size()) !=
+                static_cast<int64_t>(vi.tokens()) * D) {
+                return reject("vision encoder returned an unexpected row count");
+            }
+            img_tokens.push_back(vi.tokens());
+            grids.emplace_back(vi.gh, vi.gw);
+            emb.insert(emb.end(), vi.rows.begin(), vi.rows.end());
+        }
+        const int32_t img_id = vision->config().image_token_id;
+        size_t pads = 0, runs = 0;
+        bool all_single = true;
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            if (prompt_ids[i] == img_id) {
+                ++pads;
+                if (i == 0 || prompt_ids[i - 1] != img_id) {
+                    ++runs;
+                } else {
+                    all_single = false;
+                }
+            }
+        }
+        if (runs != req.images.size()) {
+            return reject("prompt has " + std::to_string(runs) + " image placeholders for " +
+                          std::to_string(req.images.size()) + " pictures");
+        }
+        bool need_expand = false;
+        for (int t : img_tokens) {
+            if (t != 1) need_expand = true;
+        }
+        std::vector<int32_t> expanded;
+        if (pads == runs && all_single && need_expand) {
+            size_t k = 0;
+            for (int32_t id : prompt_ids) {
+                if (id == img_id) {
+                    for (int j = 0; j < img_tokens[k]; ++j) expanded.push_back(img_id);
+                    ++k;
+                } else {
+                    expanded.push_back(id);
+                }
+            }
+        } else {
+            expanded = prompt_ids;
+        }
+        if (static_cast<int>(expanded.size()) >= max_positions) {
+            return reject("multimodal prompt exceeds the context length");
+        }
+        std::vector<int32_t> table;
+        Status mst = BuildQwenMropeTable(expanded, grids, img_id, max_positions, &table);
+        if (!mst.ok()) return reject(mst.message());
+        state->embed_rows.assign(expanded.size(), -1);
+        int row_base = 0;
+        size_t k = 0;
+        for (size_t i = 0; i < expanded.size();) {
+            if (expanded[i] != img_id) {
+                ++i;
+                continue;
+            }
+            const int t = img_tokens[k];
+            for (int j = 0; j < t; ++j) {
+                state->embed_rows[i + static_cast<size_t>(j)] = row_base + j;
+            }
+            row_base += t;
+            i += static_cast<size_t>(t);
+            ++k;
+        }
+        state->image_emb = std::move(emb);
+        state->mrope_table = std::move(table);
+        prompt_ids = std::move(expanded);
+    }
     state->prompt = std::move(prompt_ids);
     if (state->prompt.empty() && model->tokenizer.bos_id() >= 0) {
         state->prompt.push_back(model->tokenizer.bos_id());
@@ -1154,6 +1278,7 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
     seq.blocks.clear();
     if (q4_exec && seq.q4_slot >= 0) {
         q4_exec->ResetSlot(seq.q4_slot);
+        q4_exec->ClearMropeSlot(seq.q4_slot);
         if (dflash) dflash->ResetSlot(seq.q4_slot);
         q4_slots[static_cast<size_t>(seq.q4_slot)] = Qwen4SlotState{};
         q4_slots[static_cast<size_t>(seq.q4_slot)].in_use = false;
@@ -1508,9 +1633,13 @@ Status Engine::Impl::Step() {
     std::vector<int32_t> seq_ids;
     std::vector<int32_t> state_slots;
     std::vector<int32_t> sample_rows;
+    std::vector<int32_t> wave_embed_rows;
+    std::vector<float> wave_embed_data;
+    bool wave_has_embed = false;
     std::vector<Chosen> chosen;
     std::vector<SequenceState*> spec_cands;
     int n_batch_seqs = 0;
+    Status slot_err = Status::Ok();
     auto acquire_q4_slot = [&](SequenceState& seq) -> bool {
         if (!q4_exec) return true;
         if (seq.q4_slot >= 0) return true;
@@ -1518,9 +1647,14 @@ Status Engine::Impl::Step() {
         seq.q4_slot = q4_free_slots.back();
         q4_free_slots.pop_back();
         q4_exec->ResetSlot(seq.q4_slot);
+        q4_exec->ClearMropeSlot(seq.q4_slot);
         if (dflash) dflash->ResetSlot(seq.q4_slot);
         q4_slots[static_cast<size_t>(seq.q4_slot)] = Qwen4SlotState{};
         q4_slots[static_cast<size_t>(seq.q4_slot)].in_use = true;
+        if (!seq.mrope_table.empty()) {
+            slot_err = q4_exec->SetMropeTable(seq.q4_slot, seq.mrope_table);
+            if (!slot_err.ok()) return false;
+        }
         return true;
     };
 
@@ -1562,6 +1696,7 @@ Status Engine::Impl::Step() {
                 break;
             }
             if (!acquire_q4_slot(seq)) {
+                if (!slot_err.ok()) return slot_err;
                 if (chosen.empty()) continue;
                 break;
             }
@@ -1569,10 +1704,30 @@ Status Engine::Impl::Step() {
             bool sample = (seq.prompt_filled + take == static_cast<int>(seq.prompt.size()));
             const int tok_start = static_cast<int>(tokens.size());
             for (int i = 0; i < take; ++i) {
-                tokens.push_back(seq.prompt[static_cast<size_t>(seq.prompt_filled + i)]);
+                const int p = seq.prompt_filled + i;
+                tokens.push_back(seq.prompt[static_cast<size_t>(p)]);
                 positions.push_back(seq.kv_len + i);
                 seq_ids.push_back(slot);
                 state_slots.push_back(seq.q4_slot);
+                int32_t erow = -1;
+                if (static_cast<size_t>(p) < seq.embed_rows.size()) {
+                    erow = seq.embed_rows[static_cast<size_t>(p)];
+                }
+                if (erow >= 0) {
+                    const size_t off = static_cast<size_t>(erow) * static_cast<size_t>(hidden);
+                    if (off + static_cast<size_t>(hidden) <= seq.image_emb.size()) {
+                        const int32_t compact = static_cast<int32_t>(wave_embed_data.size() / hidden);
+                        wave_embed_data.insert(wave_embed_data.end(),
+                                               seq.image_emb.begin() + off,
+                                               seq.image_emb.begin() + off + hidden);
+                        wave_embed_rows.push_back(compact);
+                        wave_has_embed = true;
+                    } else {
+                        wave_embed_rows.push_back(-1);
+                    }
+                } else {
+                    wave_embed_rows.push_back(-1);
+                }
             }
             Chosen c;
             c.seq = &seq;
@@ -1605,18 +1760,25 @@ Status Engine::Impl::Step() {
             bool greedy = (seq.cfg.temperature <= 0.0f || seq.cfg.top_k == 1);
             if (opts.spec_tokens > 0 && q4_exec && greedy &&
                 (dflash || q4_exec->has_mtp())) {
-                if (!acquire_q4_slot(seq)) continue;
+                if (!acquire_q4_slot(seq)) {
+                    if (!slot_err.ok()) return slot_err;
+                    continue;
+                }
                 spec_cands.push_back(&seq);
                 budget -= 1;
                 continue;
             }
             if (!EnsureBlocks(seq, pos + 1)) continue;
-            if (!acquire_q4_slot(seq)) continue;
+            if (!acquire_q4_slot(seq)) {
+                if (!slot_err.ok()) return slot_err;
+                continue;
+            }
             int slot = n_batch_seqs++;
             tokens.push_back(seq.pending_token);
             positions.push_back(pos);
             seq_ids.push_back(slot);
             state_slots.push_back(seq.q4_slot);
+            wave_embed_rows.push_back(-1);
             Chosen c;
             c.seq = &seq;
             c.sample = true;
@@ -1669,7 +1831,9 @@ Status Engine::Impl::Step() {
 
         std::vector<float> logits;
         Status st = ForwardBatch(tokens, positions, seq_ids, sample_rows, state_slots,
-                                 block_table_host, n_batch_seqs, &logits);
+                                 block_table_host, n_batch_seqs, &logits,
+                                 wave_has_embed ? &wave_embed_rows : nullptr,
+                                 wave_has_embed ? &wave_embed_data : nullptr);
         if (!st.ok()) return st;
 
         // DFlash2 context: record target block-input taps for every processed
@@ -1821,7 +1985,7 @@ bool Engine::CollectResult(uint64_t request_id, std::string* text, GenerationSta
 core::Result<std::string> Engine::Generate(const std::string& prompt, const GenerationConfig& config,
                                            GenerationStats* stats) {
     std::string output;
-    uint64_t id = Submit(GenerateRequest{prompt, {}}, config, [&](const TokenEvent& ev) {
+    uint64_t id = Submit(GenerateRequest{prompt, {}, {}}, config, [&](const TokenEvent& ev) {
         output += ev.text;
     });
     Status st = RunUntilIdle();
@@ -1832,7 +1996,8 @@ core::Result<std::string> Engine::Generate(const std::string& prompt, const Gene
         if (stats) *stats = collected;
         if (output.empty()) output = stored;
         if (collected.finish_reason == -1) {
-            return Status::Error(StatusCode::kInvalidArgument, "tokenization failed");
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "request preprocessing failed");
         }
     } else if (stats) {
         *stats = GenerationStats{};

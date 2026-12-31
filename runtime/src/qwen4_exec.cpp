@@ -286,6 +286,38 @@ Status Qwen4Executor::OutputLogits(int rows, const DeviceBuffer& x, DeviceBuffer
     return RunGemm(rows, model_.cfg.vocab, model_.cfg.hidden, model_.output, x, logits);
 }
 
+Status Qwen4Executor::SetMropeTable(int slot, const std::vector<int32_t>& table) {
+    if (ws_.empty() || !ws_[0].mrope_table) {
+        return Status::Error(StatusCode::kFailedPrecondition, "Qwen4 mrope workspace missing");
+    }
+    if (slot < 0 || slot >= max_seqs_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 mrope slot out of range");
+    }
+    const size_t cells = static_cast<size_t>(model_.cfg.max_positions) * 3;
+    if (table.size() != cells) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 mrope table size mismatch");
+    }
+    const size_t bytes = cells * sizeof(int32_t);
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    auto view = ws_[0].mrope_table->View(static_cast<size_t>(slot) * bytes, bytes);
+    if (!view) return Status::Error(StatusCode::kInternal, "Qwen4 mrope table view failed");
+    Status st = view->Upload(table.data(), bytes);
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    if (!st.ok()) return st;
+    if (slot_has_mrope_.size() < static_cast<size_t>(max_seqs_)) {
+        slot_has_mrope_.resize(static_cast<size_t>(max_seqs_), 0);
+    }
+    slot_has_mrope_[static_cast<size_t>(slot)] = 1;
+    return Status::Ok();
+}
+
+void Qwen4Executor::ClearMropeSlot(int slot) {
+    if (slot < 0 || slot >= max_seqs_) return;
+    if (slot_has_mrope_.size() > static_cast<size_t>(slot)) {
+        slot_has_mrope_[static_cast<size_t>(slot)] = 0;
+    }
+}
+
 Status Qwen4Executor::EnableTapCapture(const std::vector<int32_t>& tap_layers) {
     tap_layers_ = tap_layers;
     layer_tap_slot_.assign(static_cast<size_t>(model_.cfg.n_layers), -1);
@@ -385,6 +417,11 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     Status st;
     if (!(st = I(M, &w.tokens)).ok()) return st;
     if (!(st = I(M, &w.positions)).ok()) return st;
+    if (!(st = I(M, &w.mrope_base)).ok()) return st;
+    if (!(st = I(M, &w.embed_rows)).ok()) return st;
+    if (!(st = F(static_cast<size_t>(M) * D, &w.embed_override)).ok()) return st;
+    if (!(st = I(static_cast<size_t>(nb) * static_cast<size_t>(cfg.max_positions) * 3,
+                 &w.mrope_table)).ok()) return st;
     if (!(st = I(M, &w.seq_ids)).ok()) return st;
     if (!(st = I(static_cast<size_t>(M) * std::max(1, max_blocks_per_seq), &w.block_table)).ok()) return st;
     if (!(st = I(M, &w.token_state_slot)).ok()) return st;
@@ -514,6 +551,7 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     // Persistent recurrent state: one contiguous buffer per layer on the main
     // device, slots indexed by `slot * stride` to match the compute kernels.
     Workspace& w = exec->ws_[0];
+    exec->slot_has_mrope_.assign(static_cast<size_t>(max_seqs), 0);
     Status st;
     auto F = [&](size_t elems, std::unique_ptr<DeviceBuffer>* dst) -> Status {
         return exec->Alloc(0, elems * sizeof(float), dst);
@@ -746,6 +784,16 @@ Status Qwen4Executor::RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
     AGSERVE_RETURN_IF_ERROR(w.seq_tok_count->Upload(&one, sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(w.block_table->Upload(
         block_table_host.data(), block_table_host.size() * sizeof(int32_t)));
+    {
+        int32_t mb = -1;
+        if (state_slot >= 0 &&
+            state_slot < static_cast<int>(slot_has_mrope_.size()) &&
+            slot_has_mrope_[static_cast<size_t>(state_slot)]) {
+            mb = state_slot * cfg.max_positions;
+        }
+        wave_use_mrope_ = (mb >= 0);
+        AGSERVE_RETURN_IF_ERROR(w.mrope_base->Upload(&mb, sizeof(int32_t)));
+    }
 
     AGSERVE_RETURN_IF_ERROR(RunMtpLayer(1, 1, lw));
 
@@ -1052,6 +1100,16 @@ core::Status Qwen4Executor::MtpPrefill(int32_t state_slot, int wave_row_start,
     AGSERVE_RETURN_IF_ERROR(w.seq_tok_count->Upload(&count, sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(w.block_table->Upload(
         block_table_host.data(), block_table_host.size() * sizeof(int32_t)));
+    {
+        bool use_mrope = state_slot >= 0 &&
+                         state_slot < static_cast<int>(slot_has_mrope_.size()) &&
+                         slot_has_mrope_[static_cast<size_t>(state_slot)];
+        wave_use_mrope_ = use_mrope;
+        std::vector<int32_t> mb(static_cast<size_t>(m),
+                                use_mrope ? state_slot * cfg.max_positions : -1);
+        AGSERVE_RETURN_IF_ERROR(
+            w.mrope_base->Upload(mb.data(), mb.size() * sizeof(int32_t)));
+    }
 
     AGSERVE_RETURN_IF_ERROR(RunMtpLayer(m, 1, lw));
     if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
@@ -1438,6 +1496,8 @@ Status Qwen4Executor::RunQsa(int qsa_ord, int m, int n_batch_seqs) {
     a.idx_q = ws_[0].idx_q->handle();
     a.cos_table = model_.rope_cos->handle();
     a.sin_table = model_.rope_sin->handle();
+    a.mrope_table = ws_[0].mrope_table->handle();
+    a.mrope_base = ws_[0].mrope_base->handle();
     a.idx_mean = ws_[0].idx_mean->handle();
     const auto& layers = kv_.Layers();
     a.k_cache = layers[static_cast<size_t>(qsa_ord) * 2]->handle();
@@ -1840,7 +1900,10 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
                               const std::vector<int32_t>& seq_tok_start,
                               const std::vector<int32_t>& seq_tok_count,
                               const std::vector<int32_t>& sample_rows_wave,
-                              std::vector<Qwen4SlotState>& slots) {
+                              std::vector<Qwen4SlotState>& slots,
+                              const std::vector<int32_t>& embed_rows,
+                              const std::vector<float>& embed_override,
+                              int embed_row_count) {
     const Qwen4Config& cfg = model_.cfg;
     const bool timing = TimingOn();
     // Accumulate into the shared singleton so RunMoe's sub-phase clocks (which
@@ -1861,12 +1924,51 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_state_slot->Upload(seq_state_slots.data(), seq_state_slots.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_start->Upload(seq_tok_start.data(), seq_tok_start.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(ws_[0].seq_tok_count->Upload(seq_tok_count.data(), seq_tok_count.size() * sizeof(int32_t)));
+    // Per-token M-RoPE table base: a sequence slot carrying an M-RoPE table
+    // selects `slot * max_positions`; plain text sequences keep -1 (1D RoPE).
+    {
+        std::vector<int32_t> mrope_base(static_cast<size_t>(m), -1);
+        bool use_mrope = false;
+        if (!slot_has_mrope_.empty()) {
+            for (int t = 0; t < m; ++t) {
+                int slot = state_slots[static_cast<size_t>(t)];
+                if (slot >= 0 && slot < static_cast<int>(slot_has_mrope_.size()) &&
+                    slot_has_mrope_[static_cast<size_t>(slot)]) {
+                    mrope_base[static_cast<size_t>(t)] = slot * cfg.max_positions;
+                    use_mrope = true;
+                }
+            }
+        }
+        wave_use_mrope_ = use_mrope;
+        AGSERVE_RETURN_IF_ERROR(
+            ws_[0].mrope_base->Upload(mrope_base.data(),
+                                      mrope_base.size() * sizeof(int32_t)));
+    }
     }  // phase: upload
 
     {
         PhaseClock c(&pt.embed);
     AGSERVE_RETURN_IF_ERROR(PreparePleEmbeddings(tokens, state_slots, slots));
     AGSERVE_RETURN_IF_ERROR(RunEmbed(m, *ws_[0].tokens, ws_[0].x.get()));
+    if (embed_row_count > 0) {
+        if (static_cast<int>(embed_rows.size()) != m) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "Qwen4 embed row index size mismatch");
+        }
+        AGSERVE_RETURN_IF_ERROR(
+            ws_[0].embed_rows->Upload(embed_rows.data(),
+                                      embed_rows.size() * sizeof(int32_t)));
+        AGSERVE_RETURN_IF_ERROR(
+            ws_[0].embed_override->Upload(embed_override.data(),
+                                          embed_override.size() * sizeof(float)));
+        core::VisionEmbedOverrideArgs oa;
+        oa.x = ws_[0].x->handle();
+        oa.override_data = ws_[0].embed_override->handle();
+        oa.rows_idx = ws_[0].embed_rows->handle();
+        oa.m = m;
+        oa.dim = cfg.hidden;
+        AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kVisionEmbedOverride, &oa));
+    }
     }  // phase: embed
     core::HyperConnectionArgs rep;
     rep.m = m;
@@ -2049,12 +2151,23 @@ Status Qwen4Executor::ForwardBatch(
     const std::vector<int32_t>& block_table_host,
     int n_batch_seqs,
     std::vector<Qwen4SlotState>& slots,
-    std::vector<float>* logits_out) {
+    std::vector<float>* logits_out,
+    const std::vector<int32_t>* embed_rows,
+    const std::vector<float>* embed_data) {
     const int m = static_cast<int>(tokens.size());
     if (m == 0 || n_batch_seqs <= 0 || m > max_tokens_ || n_batch_seqs > max_seqs_) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 invalid ForwardBatch size");
     }
     const Qwen4Config& cfg = model_.cfg;
+    if (embed_rows != nullptr && embed_data != nullptr) {
+        if (embed_rows->size() != tokens.size()) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "Qwen4 embed row index size mismatch");
+        }
+    } else {
+        embed_rows = nullptr;
+        embed_data = nullptr;
+    }
     // Partition tokens by batch-local sequence, preserving chronological order.
     // A single wave now carries every token of the batch: sequences are packed
     // contiguously (seq_id q owns rows [seq_start[q], seq_start[q]+count[q])),
@@ -2079,6 +2192,12 @@ Status Qwen4Executor::ForwardBatch(
     std::vector<int32_t> seq_count(static_cast<size_t>(nb_active));
     std::vector<int32_t> w_bt(static_cast<size_t>(nb_active) * max_blocks_per_seq_);
     std::vector<int> tok_to_row(static_cast<size_t>(m), -1);
+    std::vector<int32_t> w_embed_rows;
+    std::vector<float> w_embed_override;
+    int embed_row_count = 0;
+    if (embed_rows) {
+        w_embed_rows.reserve(static_cast<size_t>(m));
+    }
     w_tok.reserve(static_cast<size_t>(m));
     w_pos.reserve(static_cast<size_t>(m));
     w_slot.reserve(static_cast<size_t>(m));
@@ -2099,6 +2218,22 @@ Status Qwen4Executor::ForwardBatch(
             w_slot.push_back(state_slots[static_cast<size_t>(t)]);
             w_seq_ids.push_back(static_cast<int32_t>(q));
             w_local.push_back(static_cast<int32_t>(k));
+            if (embed_rows) {
+                const int32_t src_row = (*embed_rows)[static_cast<size_t>(t)];
+                if (src_row >= 0) {
+                    const size_t off = static_cast<size_t>(src_row) * cfg.hidden;
+                    if (off + static_cast<size_t>(cfg.hidden) > embed_data->size()) {
+                        return Status::Error(StatusCode::kInvalidArgument,
+                                             "Qwen4 embed override row out of range");
+                    }
+                    w_embed_rows.push_back(embed_row_count++);
+                    w_embed_override.insert(w_embed_override.end(),
+                                            embed_data->begin() + off,
+                                            embed_data->begin() + off + cfg.hidden);
+                } else {
+                    w_embed_rows.push_back(-1);
+                }
+            }
         }
         const int* bt = &block_table_host[static_cast<size_t>(s) * max_blocks_per_seq_];
         std::memcpy(&w_bt[static_cast<size_t>(q) * max_blocks_per_seq_], bt,
@@ -2128,7 +2263,8 @@ Status Qwen4Executor::ForwardBatch(
         w_bt.data(), w_bt.size() * sizeof(int32_t)));
     AGSERVE_RETURN_IF_ERROR(RunWave(m, w_tok, w_pos, w_seq_ids, w_local, w_slot,
                                     nb_active, seq_slots, seq_start, seq_count,
-                                    sample_rows_wave, slots));
+                                    sample_rows_wave, slots, w_embed_rows,
+                                    w_embed_override, embed_row_count));
 
     // Remember each sequence's last-token target residual for MTP drafting.
     if (model_.has_mtp) {

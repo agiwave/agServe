@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -8,6 +9,9 @@ namespace agserve::server {
 struct ChatMessage {
     std::string role;  // normalized: system | user | assistant
     std::string content;
+    // Raw encoded picture bytes referenced by inline vision placeholders in
+    // `content`, in placeholder order (empty for text-only messages).
+    std::vector<std::vector<uint8_t>> images;
 };
 
 std::string NormalizeRole(const std::string& role);

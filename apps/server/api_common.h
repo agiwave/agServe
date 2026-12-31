@@ -77,7 +77,8 @@ void SendOllamaError(HttpExchange& ex, int status, const std::string& message);
 GenerationOutcome RunGeneration(const std::shared_ptr<LoadedModel>& model,
                                 const std::string& prompt, const GenerationParams& params,
                                 const RunOptions& options, Metrics* metrics,
-                                HttpExchange* exchange);
+                                HttpExchange* exchange,
+                                const std::vector<std::vector<uint8_t>>* images = nullptr);
 
 Json EngineInfoToJson(const agserve::runtime::EngineModelInfo& info);
 std::string MakePromptPreview(const std::string& prompt, size_t max_bytes = 160);
