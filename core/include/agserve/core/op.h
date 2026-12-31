@@ -73,6 +73,11 @@ struct GemmArgs {
     BufferHandle xq = nullptr;
     BufferHandle xs = nullptr;
     BufferHandle xsum = nullptr;
+    // Optional decode epilogue on first output (row < n): 1 applies SiLU(v / ep_div).
+    // When the module cannot fuse it into the main kernel, it applies it via a
+    // follow-up kernel before returning so callers never need a second launch.
+    int32_t ep_act = 0;
+    int32_t ep_div = 1;
 };
 
 // RMSNorm over the last dimension: y[r, j] = x[r, j] * weight[j] / rms(x[r]).

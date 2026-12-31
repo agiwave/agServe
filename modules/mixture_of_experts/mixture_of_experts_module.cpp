@@ -32,6 +32,9 @@ ACE_KERNEL(ags_moe_router,
         ACE_SHARED(float, work, 256);
         ACE_SHARED(int, k_idx, 64);
         ACE_SHARED(float, k_val, 64);
+        ACE_SHARED(int, s_pos, 512);
+        ACE_SHARED(int, t_idx, 64);
+        ACE_SHARED(float, t_val, 64);
         int t = GID / BSIZE;
         if (t >= M) return;
         float mx = k_to_float(logits[t * E]);
@@ -55,41 +58,93 @@ ACE_KERNEL(ags_moe_router,
         float sum = work[0];
         float inv = 1.0f / sum;
         BARRIER();
-        if (LID == 0) {
-            int nk = 0;
-            for (int e = 0; e < E; ++e) {
+        if (E <= 512 && top_k <= 64) {
+            // Parallel rank: expert e's slot is the number of experts ahead in
+            // (prob desc, expert index asc) order. NaN probs never satisfy > or
+            // == and never enter the top-k, matching strict < insertion.
+            for (int e = LID; e < E; e += BSIZE) {
                 float pe = probs[e];
-                if (pe != pe) continue;
-                if (nk < top_k || pe > k_val[nk - 1]) {
-                    int pos = nk < top_k ? nk : top_k - 1;
-                    while (pos > 0 && k_val[pos - 1] < pe) {
-                        k_val[pos] = k_val[pos - 1];
-                        k_idx[pos] = k_idx[pos - 1];
-                        --pos;
+                int rk = E + 1;
+                if (pe == pe) {
+                    rk = 0;
+                    for (int j = 0; j < E; ++j) {
+                        float pj = probs[j];
+                        if (pj > pe) rk += 1;
+                        else if (pj == pe && j < e) rk += 1;
                     }
-                    k_val[pos] = pe;
-                    k_idx[pos] = e;
-                    if (nk < top_k) ++nk;
+                }
+                s_pos[e] = rk;
+            }
+            for (int k = LID; k < top_k; k += BSIZE) {
+                t_idx[k] = 0;
+                t_val[k] = 0.0f;
+            }
+            BARRIER();
+            for (int e = LID; e < E; e += BSIZE) {
+                int rk = s_pos[e];
+                if (rk < top_k) {
+                    t_idx[rk] = e;
+                    t_val[rk] = probs[e] * inv;
                 }
             }
-            float chosen_sum = 0.0f;
-            for (int k = 0; k < top_k; ++k) {
-                float pe = k < nk ? k_val[k] * inv : 0.0f;
-                k_val[k] = pe;
-                chosen_sum += pe;
-            }
-            if (chosen_sum < 6.103515625e-5f) chosen_sum = 6.103515625e-5f;
-            float inv_chosen = 1.0f / chosen_sum;
-            for (int k = 0; k < top_k; ++k) {
-                int e = k_idx[k];
+            BARRIER();
+            float cs = 0.0f;
+            for (int k = LID; k < top_k; k += BSIZE) cs += t_val[k];
+            k_reduce_sum(cs, work);
+            BARRIER();
+            float sum_c = work[0];
+            if (sum_c < 6.103515625e-5f) sum_c = 6.103515625e-5f;
+            float inv_chosen = 1.0f / sum_c;
+            for (int k = LID; k < top_k; k += BSIZE) {
+                int e = t_idx[k];
+                float pe = t_val[k] * inv_chosen;
                 int slot = e;
-                if (has_perm != 0 && k < nk) slot = perm[e];
+                if (has_perm != 0) slot = perm[e];
                 idx[t * top_k + k] = slot;
-                float pe = (k < nk) ? k_val[k] * inv_chosen : 0.0f;
                 weights[t * top_k + k] = k_from_float(pe);
             }
-            float s = k_to_float(shared_logits[t]);
-            sg[t] = k_from_float(1.0f / (1.0f + kexp(-s)));
+        } else {
+            if (LID == 0) {
+                int nk = 0;
+                for (int e = 0; e < E; ++e) {
+                    float pe = probs[e];
+                    if (pe != pe) continue;
+                    if (nk < top_k || pe > k_val[nk - 1]) {
+                        int pos = nk < top_k ? nk : top_k - 1;
+                        while (pos > 0 && k_val[pos - 1] < pe) {
+                            k_val[pos] = k_val[pos - 1];
+                            k_idx[pos] = k_idx[pos - 1];
+                            --pos;
+                        }
+                        k_val[pos] = pe;
+                        k_idx[pos] = e;
+                        if (nk < top_k) ++nk;
+                    }
+                }
+                float chosen_sum = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    float pe = k < nk ? k_val[k] * inv : 0.0f;
+                    k_val[k] = pe;
+                    chosen_sum += pe;
+                }
+                if (chosen_sum < 6.103515625e-5f) chosen_sum = 6.103515625e-5f;
+                float inv_chosen = 1.0f / chosen_sum;
+                for (int k = 0; k < top_k; ++k) {
+                    int e = k_idx[k];
+                    int slot = e;
+                    if (has_perm != 0 && k < nk) slot = perm[e];
+                    idx[t * top_k + k] = slot;
+                    float pe = (k < nk) ? k_val[k] * inv_chosen : 0.0f;
+                    weights[t * top_k + k] = k_from_float(pe);
+                }
+                float s = k_to_float(shared_logits[t]);
+                sg[t] = k_from_float(1.0f / (1.0f + kexp(-s)));
+            }
+
+        }
+        if (LID == 0) {
+            float ssg = k_to_float(shared_logits[t]);
+            sg[t] = k_from_float(1.0f / (1.0f + kexp(-ssg)));
         }
         // Restore the full normalized distribution in logits[] so downstream
         // consumers (if any) still see softmax probabilities.

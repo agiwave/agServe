@@ -617,6 +617,8 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
         ga.k = cfg.hc_dim;
         ga.scratch_elems = 16384;
         ga.format = down.format;
+        ga.ep_act = 1;
+        ga.ep_div = cfg.hc;
         st = CallOp(0, OpCode::kGemm, &ga);
         if (!st.ok()) return st;
     } else {
@@ -627,17 +629,19 @@ Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down
             if (!st.ok()) return st;
         }
     }
-    args.kind = 2;
-    args.a = nullptr;
-    args.out = ws_[0].t->handle();
-    auto ht1 = std::chrono::steady_clock::now();
-    st = CallOp(0, OpCode::kHyperConnection, &args);
-    if (std::getenv("Q4_HC_TIMING")) {
-        double ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - ht1).count();
-        std::fprintf(stderr, "[hc-m=%d] kind=2 %.3fms\n", m, ms);
+    if (!fuse_pair) {
+        args.kind = 2;
+        args.a = nullptr;
+        args.out = ws_[0].t->handle();
+        auto ht1 = std::chrono::steady_clock::now();
+        st = CallOp(0, OpCode::kHyperConnection, &args);
+        if (std::getenv("Q4_HC_TIMING")) {
+            double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - ht1).count();
+            std::fprintf(stderr, "[hc-m=%d] kind=2 %.3fms\n", m, ms);
+        }
+        if (!st.ok()) return st;
     }
-    if (!st.ok()) return st;
     st = RunGemm(m, cfg.hc_dim, cfg.hc_rank, up, *ws_[0].t, ws_[0].u.get());
     if (!st.ok()) return st;
     args.kind = 3;
@@ -834,10 +838,42 @@ Status Qwen4Executor::RunMoe(int m, const Q4Layer& lw) {
     const bool timing = TimingOn();
     {
         PhaseClock c(&pt.moe_router);
-        Status st = RunGemm(m, cfg.n_experts, cfg.hidden, lw.router, *ws_[0].y, ws_[0].router_logits.get());
-        if (!st.ok()) return st;
-        st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_[0].y, ws_[0].shared_logits.get());
-        if (!st.ok()) return st;
+        if (m == 1 && std::getenv("Q4_F32_NO_VEC1") == nullptr && lw.router.format == core::QuantFormat::kF32 &&
+            lw.shared_logit_vec.format == core::QuantFormat::kF32 &&
+            lw.router.device == lw.shared_logit_vec.device) {
+            int dev = lw.router.device;
+            const DeviceBuffer* rb = nullptr;
+            const DeviceBuffer* sb = nullptr;
+            Status st = WeightBuffer(dev, lw.router, &rb);
+            if (!st.ok()) return st;
+            st = WeightBuffer(dev, lw.shared_logit_vec, &sb);
+            if (!st.ok()) return st;
+            Workspace& wsd = ws_[static_cast<size_t>(dev)];
+            core::GemmArgs ga;
+            ga.x = ws_[0].y->handle();
+            ga.weight = rb->handle();
+            ga.weight2 = sb->handle();
+            ga.bias = wsd.zero_bias->handle();
+            ga.y = ws_[0].router_logits->handle();
+            ga.y2 = ws_[0].shared_logits->handle();
+            ga.scratch = wsd.scratch->handle();
+            ga.xq = wsd.gemm_xq->handle();
+            ga.xs = wsd.gemm_xs->handle();
+            ga.xsum = wsd.gemm_xsum->handle();
+            ga.m = 1;
+            ga.n = cfg.n_experts;
+            ga.n2 = 1;
+            ga.k = cfg.hidden;
+            ga.scratch_elems = 16384;
+            ga.format = lw.router.format;
+            Status gst = CallOp(dev, OpCode::kGemm, &ga);
+            if (!gst.ok()) return gst;
+        } else {
+            Status st = RunGemm(m, cfg.n_experts, cfg.hidden, lw.router, *ws_[0].y, ws_[0].router_logits.get());
+            if (!st.ok()) return st;
+            st = RunGemm(m, 1, cfg.hidden, lw.shared_logit_vec, *ws_[0].y, ws_[0].shared_logits.get());
+            if (!st.ok()) return st;
+        }
     }
 
     // Expert GEMVs run on token chunks of at most kMoeMaxChunkM tokens: a

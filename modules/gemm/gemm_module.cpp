@@ -2478,16 +2478,92 @@ void ags_linear_q8_0_dp4a_tiled5(int M, int N, int K, unsigned int* Xq, float* X
 }
 )
 
+ACE_KERNEL(ags_gemm_apply_down_act,
+void ags_gemm_apply_down_act(int total, int div, ACE_T* t) {
+    int gid = GID;
+    if (gid >= total) return;
+    float v = k_to_float(t[gid]) / (float)div;
+    t[gid] = k_from_float(v / (1.0f + kexp(-v)));
+}
+)
+
+ACE_KERNEL(ags_linear_f32_vec1,
+void ags_linear_f32_vec1(int N1, int N2, int K, ACE_T* X, ACE_T* W1, ACE_T* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
+    ACE_SHARED(ACE_T, Xsh, 512);
+    ACE_SHARED(float, part, 256);
+    int lid = LID;
+    int row = GID / BSIZE;
+    int ntot = N1 + N2;
+    int rs = row;
+    if (rs >= ntot) rs = ntot - 1;
+    int wrow = rs;
+    if (rs >= N1) wrow = rs - N1;
+    int k4 = K >> 2;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 512) {
+        int k1 = k0 + 512;
+        if (k1 > K) k1 = K;
+        int kv4 = (k1 - k0) >> 2;
+        for (int v = lid; v < kv4; v += 256) {
+            float x0; float x1; float x2; float x3;
+            k_vload4f(X, (k0 >> 2) + v, x0, x1, x2, x3);
+            Xsh[v * 4] = x0;
+            Xsh[v * 4 + 1] = x1;
+            Xsh[v * 4 + 2] = x2;
+            Xsh[v * 4 + 3] = x3;
+        }
+        BARRIER();
+        if (row < ntot) {
+            int kbase = (k0 >> 2) + lid;
+            int kend = k1 >> 2;
+            int wbase = wrow * k4;
+            for (int kv = kbase; kv < kend; kv += 256) {
+                float x0; float x1; float x2; float x3;
+                k_vload4f(Xsh, kv - (k0 >> 2), x0, x1, x2, x3);
+                float w0; float w1; float w2; float w3;
+                if (rs < N1) {
+                    k_vload4f(W1, wbase + kv, w0, w1, w2, w3);
+                } else {
+                    k_vload4f(W2, wbase + kv, w0, w1, w2, w3);
+                }
+                a0 += w0 * x0;
+                a1 += w1 * x1;
+                a2 += w2 * x2;
+                a3 += w3 * x3;
+            }
+        }
+        BARRIER();
+    }
+    part[lid] = (a0 + a1) + (a2 + a3);
+    BARRIER();
+    if (lid == 0 && row < ntot) {
+        float s = 0.0f;
+        for (int l = 0; l < 256; ++l) s += part[l];
+        float outv = s + k_to_float(bias[wrow]);
+        if (rs < N1) Y1[wrow] = k_from_float(outv);
+        else Y2[wrow] = k_from_float(outv);
+    }
+}
+)
+
 ACE_KERNEL(ags_linear_q8_0_f32m_l8,
-void ags_linear_q8_0_f32m_l8(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+void ags_linear_q8_0_f32m_l8(int N1, int N2, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
     ACE_SHARED(float, Xsh, 2112);
     ACE_SHARED(float, part, 256);
     int lid = LID;
     int bid = GID / BSIZE;
     int nb = K >> 5;
+    int ntot = N1 + N2;
     int rg = lid / 8;
     int ln = lid - rg * 8;
     int row = bid * 32 + rg;
+    int rs = row;
+    if (rs >= ntot) rs = ntot - 1;
+    int wrow = rs;
+    if (rs >= N1) wrow = rs - N1;
     float acc = 0.0f;
     for (int c0 = 0; c0 < nb; c0 += 64) {
         int c1 = c0 + 64;
@@ -2569,28 +2645,37 @@ void ags_linear_q8_0_f32m_l8(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* b
             Xsh[dst + 31] = f31;
         }
         BARRIER();
-        if (row < N) {
+        if (row < ntot) {
             for (int blk = c0 + ln; blk < c1; blk += 8) {
-            int base = (row * nb + blk) * 34;
-            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int base = (wrow * nb + blk) * 34;
+            int hb = 0;
+            unsigned int v0_0 = 0;
+            unsigned int v0_1 = 0;
+            unsigned int v0_2 = 0;
+            unsigned int v0_3 = 0;
+            unsigned int v1_0 = 0;
+            unsigned int v1_1 = 0;
+            unsigned int v1_2 = 0;
+            unsigned int v1_3 = 0;
+            unsigned int v2_0 = 0;
+            unsigned int v2_1 = 0;
+            unsigned int v2_2 = 0;
+            unsigned int v2_3 = 0;
+            if (rs < N1) {
+                hb = (int)W1[base] | ((int)W1[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            } else {
+                hb = (int)W2[base] | ((int)W2[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
             float dw = k_f16_to_f32((unsigned short)hb);
             int qb = base + 2;
-            int v0 = qb >> 4;
-            unsigned int v0_0;
-            unsigned int v0_1;
-            unsigned int v0_2;
-            unsigned int v0_3;
-            k_vload4u_a(Wq, v0 + 0, v0_0, v0_1, v0_2, v0_3);
-            unsigned int v1_0;
-            unsigned int v1_1;
-            unsigned int v1_2;
-            unsigned int v1_3;
-            k_vload4u_a(Wq, v0 + 1, v1_0, v1_1, v1_2, v1_3);
-            unsigned int v2_0;
-            unsigned int v2_1;
-            unsigned int v2_2;
-            unsigned int v2_3;
-            k_vload4u_a(Wq, v0 + 2, v2_0, v2_1, v2_2, v2_3);
             unsigned int w0 = 0;
             unsigned int w1 = 0;
             unsigned int w2 = 0;
@@ -2724,24 +2809,35 @@ void ags_linear_q8_0_f32m_l8(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* b
     }
     part[lid] = acc;
     BARRIER();
-    if (ln == 0 && row < N) {
+    if (ln == 0 && row < ntot) {
         float sum = 0.0f;
         for (int l = 0; l < 8; ++l) sum += part[rg * 8 + l];
-        Y[row] = k_from_float(sum + k_to_float(bias[row]));
+        float outv = sum + k_to_float(bias[wrow]);
+        if (ep_act != 0 && rs < N1) {
+            float vv = outv / (float)ep_div;
+            outv = vv / (1.0f + kexp(-vv));
+        }
+        if (rs < N1) Y1[wrow] = k_from_float(outv);
+        else Y2[wrow] = k_from_float(outv);
     }
 }
 )
 
 ACE_KERNEL(ags_linear_q8_0_f32m_l16,
-void ags_linear_q8_0_f32m_l16(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+void ags_linear_q8_0_f32m_l16(int N1, int N2, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
     ACE_SHARED(float, Xsh, 2112);
     ACE_SHARED(float, part, 256);
     int lid = LID;
     int bid = GID / BSIZE;
     int nb = K >> 5;
+    int ntot = N1 + N2;
     int rg = lid / 16;
     int ln = lid - rg * 16;
     int row = bid * 16 + rg;
+    int rs = row;
+    if (rs >= ntot) rs = ntot - 1;
+    int wrow = rs;
+    if (rs >= N1) wrow = rs - N1;
     float acc = 0.0f;
     for (int c0 = 0; c0 < nb; c0 += 64) {
         int c1 = c0 + 64;
@@ -2823,28 +2919,37 @@ void ags_linear_q8_0_f32m_l16(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* 
             Xsh[dst + 31] = f31;
         }
         BARRIER();
-        if (row < N) {
+        if (row < ntot) {
             for (int blk = c0 + ln; blk < c1; blk += 16) {
-            int base = (row * nb + blk) * 34;
-            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int base = (wrow * nb + blk) * 34;
+            int hb = 0;
+            unsigned int v0_0 = 0;
+            unsigned int v0_1 = 0;
+            unsigned int v0_2 = 0;
+            unsigned int v0_3 = 0;
+            unsigned int v1_0 = 0;
+            unsigned int v1_1 = 0;
+            unsigned int v1_2 = 0;
+            unsigned int v1_3 = 0;
+            unsigned int v2_0 = 0;
+            unsigned int v2_1 = 0;
+            unsigned int v2_2 = 0;
+            unsigned int v2_3 = 0;
+            if (rs < N1) {
+                hb = (int)W1[base] | ((int)W1[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            } else {
+                hb = (int)W2[base] | ((int)W2[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
             float dw = k_f16_to_f32((unsigned short)hb);
             int qb = base + 2;
-            int v0 = qb >> 4;
-            unsigned int v0_0;
-            unsigned int v0_1;
-            unsigned int v0_2;
-            unsigned int v0_3;
-            k_vload4u_a(Wq, v0 + 0, v0_0, v0_1, v0_2, v0_3);
-            unsigned int v1_0;
-            unsigned int v1_1;
-            unsigned int v1_2;
-            unsigned int v1_3;
-            k_vload4u_a(Wq, v0 + 1, v1_0, v1_1, v1_2, v1_3);
-            unsigned int v2_0;
-            unsigned int v2_1;
-            unsigned int v2_2;
-            unsigned int v2_3;
-            k_vload4u_a(Wq, v0 + 2, v2_0, v2_1, v2_2, v2_3);
             unsigned int w0 = 0;
             unsigned int w1 = 0;
             unsigned int w2 = 0;
@@ -2978,24 +3083,35 @@ void ags_linear_q8_0_f32m_l16(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* 
     }
     part[lid] = acc;
     BARRIER();
-    if (ln == 0 && row < N) {
+    if (ln == 0 && row < ntot) {
         float sum = 0.0f;
         for (int l = 0; l < 16; ++l) sum += part[rg * 16 + l];
-        Y[row] = k_from_float(sum + k_to_float(bias[row]));
+        float outv = sum + k_to_float(bias[wrow]);
+        if (ep_act != 0 && rs < N1) {
+            float vv = outv / (float)ep_div;
+            outv = vv / (1.0f + kexp(-vv));
+        }
+        if (rs < N1) Y1[wrow] = k_from_float(outv);
+        else Y2[wrow] = k_from_float(outv);
     }
 }
 )
 
 ACE_KERNEL(ags_linear_q8_0_f32m_l32,
-void ags_linear_q8_0_f32m_l32(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* bias, ACE_T* Y) {
+void ags_linear_q8_0_f32m_l32(int N1, int N2, int K, int ep_act, int ep_div, ACE_T* X, unsigned char* W1, unsigned char* W2, ACE_T* bias, ACE_T* Y1, ACE_T* Y2) {
     ACE_SHARED(float, Xsh, 2112);
     ACE_SHARED(float, part, 256);
     int lid = LID;
     int bid = GID / BSIZE;
     int nb = K >> 5;
+    int ntot = N1 + N2;
     int rg = lid / 32;
     int ln = lid - rg * 32;
     int row = bid * 8 + rg;
+    int rs = row;
+    if (rs >= ntot) rs = ntot - 1;
+    int wrow = rs;
+    if (rs >= N1) wrow = rs - N1;
     float acc = 0.0f;
     for (int c0 = 0; c0 < nb; c0 += 64) {
         int c1 = c0 + 64;
@@ -3077,28 +3193,37 @@ void ags_linear_q8_0_f32m_l32(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* 
             Xsh[dst + 31] = f31;
         }
         BARRIER();
-        if (row < N) {
+        if (row < ntot) {
             for (int blk = c0 + ln; blk < c1; blk += 32) {
-            int base = (row * nb + blk) * 34;
-            int hb = (int)Wq[base] | ((int)Wq[base + 1] << 8);
+            int base = (wrow * nb + blk) * 34;
+            int hb = 0;
+            unsigned int v0_0 = 0;
+            unsigned int v0_1 = 0;
+            unsigned int v0_2 = 0;
+            unsigned int v0_3 = 0;
+            unsigned int v1_0 = 0;
+            unsigned int v1_1 = 0;
+            unsigned int v1_2 = 0;
+            unsigned int v1_3 = 0;
+            unsigned int v2_0 = 0;
+            unsigned int v2_1 = 0;
+            unsigned int v2_2 = 0;
+            unsigned int v2_3 = 0;
+            if (rs < N1) {
+                hb = (int)W1[base] | ((int)W1[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W1, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W1, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W1, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            } else {
+                hb = (int)W2[base] | ((int)W2[base + 1] << 8);
+                int v0 = (base + 2) >> 4;
+                k_vload4u_a(W2, v0 + 0, v0_0, v0_1, v0_2, v0_3);
+                k_vload4u_a(W2, v0 + 1, v1_0, v1_1, v1_2, v1_3);
+                k_vload4u_a(W2, v0 + 2, v2_0, v2_1, v2_2, v2_3);
+            }
             float dw = k_f16_to_f32((unsigned short)hb);
             int qb = base + 2;
-            int v0 = qb >> 4;
-            unsigned int v0_0;
-            unsigned int v0_1;
-            unsigned int v0_2;
-            unsigned int v0_3;
-            k_vload4u_a(Wq, v0 + 0, v0_0, v0_1, v0_2, v0_3);
-            unsigned int v1_0;
-            unsigned int v1_1;
-            unsigned int v1_2;
-            unsigned int v1_3;
-            k_vload4u_a(Wq, v0 + 1, v1_0, v1_1, v1_2, v1_3);
-            unsigned int v2_0;
-            unsigned int v2_1;
-            unsigned int v2_2;
-            unsigned int v2_3;
-            k_vload4u_a(Wq, v0 + 2, v2_0, v2_1, v2_2, v2_3);
             unsigned int w0 = 0;
             unsigned int w1 = 0;
             unsigned int w2 = 0;
@@ -3232,10 +3357,16 @@ void ags_linear_q8_0_f32m_l32(int N, int K, ACE_T* X, unsigned char* Wq, ACE_T* 
     }
     part[lid] = acc;
     BARRIER();
-    if (ln == 0 && row < N) {
+    if (ln == 0 && row < ntot) {
         float sum = 0.0f;
         for (int l = 0; l < 32; ++l) sum += part[rg * 32 + l];
-        Y[row] = k_from_float(sum + k_to_float(bias[row]));
+        float outv = sum + k_to_float(bias[wrow]);
+        if (ep_act != 0 && rs < N1) {
+            float vv = outv / (float)ep_div;
+            outv = vv / (1.0f + kexp(-vv));
+        }
+        if (rs < N1) Y1[wrow] = k_from_float(outv);
+        else Y2[wrow] = k_from_float(outv);
     }
 }
 )
@@ -3312,6 +3443,27 @@ public:
 
         ace_error_t err = ACE_ERROR;
         if (args->format == QuantFormat::kF32) {
+            if (M == 1 && K <= 8192 && (K % 4) == 0) {
+                static const bool no_f32_vec1 = std::getenv("Q4_F32_NO_VEC1") != nullptr;
+                if (!no_f32_vec1) {
+                    int N1v = N;
+                    int N2v = 0;
+                    ace_buffer_t w2v = w;
+                    ace_buffer_t y2v = y;
+                    if (args->n2 > 0 && args->weight2 && args->y2) {
+                        N2v = static_cast<int>(args->n2);
+                        w2v = AceBuffer(args->weight2);
+                        y2v = AceBuffer(args->y2);
+                    }
+                    void* vargs[] = {&N1v, &N2v, &K, x, w, w2v, bias, y, y2v};
+                    int vsizes[] = {sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_f32_vec1(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(N1v + N2v) * 256, 256,
+                                            vargs, vsizes, 9);
+                    return CheckAce(err, "f32 vec1 launch");
+                }
+            }
             if (M == 1 && K <= 8192) {
                 int R = 1;
                 int lanes = 256;
@@ -3508,20 +3660,33 @@ public:
             }
             if (fmt == 0 && args->m == 1 && K >= 32 && K <= 8192 && (K % 32) == 0) {
                 static const bool no_q8_f32m = std::getenv("Q4_Q8_NO_F32M_GEMV") != nullptr;
-                if (!no_q8_f32m && args->n2 == 0) {
-                    // Exact-float decode GEMV: 32-float activation chunk staged into
-                    // stride-33 LDS (bank-conflict-free scalar reads), coalesced
-                    // 16B funnel-shifted Q8_0 weight loads, single-pass LDS reduction.
+                if (!no_q8_f32m && (args->n2 == 0 || (args->weight2 && args->y2))) {
+                    // Exact-float decode GEMV (optionally fused pair sharing X):
+                    // stride-33 LDS activation tiles (bank-conflict-free scalar
+                    // reads), coalesced 16B funnel-shifted Q8_0 weight loads,
+                    // optional SiLU epilogue on first output.
+                    int N1q = N;
+                    int N2q = (args->n2 > 0) ? static_cast<int>(args->n2) : 0;
+                    int ep_act_q = args->ep_act;
+                    int ep_div_q = args->ep_div > 0 ? args->ep_div : 1;
+                    ace_buffer_t w2q = w;
+                    ace_buffer_t y2q = y;
+                    if (N2q > 0) {
+                        w2q = AceBuffer(args->weight2);
+                        y2q = AceBuffer(args->y2);
+                    }
                     int lanes_sel = (K <= 256) ? 8 : ((K <= 512) ? 16 : 32);
                     int R_sel = 256 / lanes_sel;
-                    int nb_q = (N + R_sel - 1) / R_sel;
-                    void* sargs[] = {&N, &K, x, w, bias, y};
-                    int ssizes[] = {sizeof(int), sizeof(int), 0, 0, 0, 0};
+                    int ntot_q = N1q + N2q;
+                    int nb_q = (ntot_q + R_sel - 1) / R_sel;
+                    void* sargs[] = {&N1q, &N2q, &K, &ep_act_q, &ep_div_q, x, w, w2q, bias, y, y2q};
+                    int ssizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    0, 0, 0, 0, 0, 0};
                     ace_kernel_t kfn = _ace_get_ags_linear_q8_0_f32m_l32();
                     if (lanes_sel == 8) kfn = _ace_get_ags_linear_q8_0_f32m_l8();
                     else if (lanes_sel == 16) kfn = _ace_get_ags_linear_q8_0_f32m_l16();
                     err = LaunchKernelAsync(dev, call.stream, kfn, ACE_DTYPE_FLOAT32,
-                                            static_cast<size_t>(nb_q) * 256, 256, sargs, ssizes, 6);
+                                            static_cast<size_t>(nb_q) * 256, 256, sargs, ssizes, 11);
                     return CheckAce(err, "q8_0 f32m launch");
                 }
                 // Fused pair of Q8_0 GEMVs sharing x/k (e.g. HC down+inject).
@@ -3542,6 +3707,15 @@ public:
                                             ACE_DTYPE_FLOAT32,
                                             static_cast<size_t>(g1b + g2b) * 256, 256,
                                             pargs, psizes, 12);
+                    if (err == ACE_OK && args->ep_act != 0) {
+                        int tot_da = M * N;
+                        int dv_da = args->ep_div > 0 ? args->ep_div : 1;
+                        void* da_args[] = {&tot_da, &dv_da, y};
+                        int da_sizes[] = {sizeof(int), sizeof(int), 0};
+                        err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_gemm_apply_down_act(),
+                                                ACE_DTYPE_FLOAT32, static_cast<size_t>(tot_da), 256,
+                                                da_args, da_sizes, 3);
+                    }
                     return CheckAce(err, "gemm pair launch");
                 }
                 int R = ags_q8_0_merged_r(N, K);
@@ -3561,6 +3735,15 @@ public:
                     err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_linear_reduce(),
                                             ACE_DTYPE_FLOAT32, static_cast<size_t>(mn), 256,
                                             rargs, rsizes, 6);
+                }
+                if (err == ACE_OK && args->ep_act != 0) {
+                    int tot_da = M * N;
+                    int dv_da = args->ep_div > 0 ? args->ep_div : 1;
+                    void* da_args[] = {&tot_da, &dv_da, y};
+                    int da_sizes[] = {sizeof(int), sizeof(int), 0};
+                    err = LaunchKernelAsync(dev, call.stream, _ace_get_ags_gemm_apply_down_act(),
+                                            ACE_DTYPE_FLOAT32, static_cast<size_t>(tot_da), 256,
+                                            da_args, da_sizes, 3);
                 }
                 return CheckAce(err, "gemm launch");
             }
