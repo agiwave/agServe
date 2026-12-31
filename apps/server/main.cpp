@@ -54,6 +54,7 @@ void PrintUsage(const char* prog) {
         "  --kv-block-size N        Tokens per KV block (default: 16)\n"
         "  --max-sequences N        Max concurrent sequences (default: 8)\n"
         "  --max-batch-tokens N     Max tokens per scheduler step (default: 128)\n"
+        "  --spec N                 Qwen4 MTP speculative draft tokens per step (default: 0)\n"
         "  --rope-mode N            -1 auto, 0 interleaved, 1 half-split\n"
         "\n"
         "Qwen4 placement & VRAM budget:\n"
@@ -190,6 +191,10 @@ int main(int argc, char** argv) {
             int64_t v = 0;
             if (!ParseInt(need("--max-batch-tokens"), &v)) return 2;
             engine_opts.max_batch_tokens = static_cast<int32_t>(v);
+        } else if (arg == "--spec") {
+            int64_t v = 0;
+            if (!ParseInt(need("--spec"), &v) || v < 0) return 2;
+            engine_opts.spec_tokens = static_cast<int32_t>(v);
         } else if (arg == "--rope-mode") {
             int64_t v = 0;
             if (!ParseInt(need("--rope-mode"), &v)) return 2;

@@ -3,6 +3,7 @@
 #include <ace.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -64,6 +65,18 @@ std::string PopValidUtf8(std::string* pending, bool flush) {
     }
     pending->erase(0, i);
     return out;
+}
+
+int32_t ArgmaxRow(const float* row, int vocab) {
+    int32_t best = 0;
+    float bv = row[0];
+    for (int i = 1; i < vocab; ++i) {
+        if (row[i] > bv) {
+            bv = row[i];
+            best = i;
+        }
+    }
+    return best;
 }
 
 bool ParseDeviceToken(const std::string& token, core::DeviceKind* kind, int* index) {
@@ -226,6 +239,8 @@ struct Engine::Impl {
 
     uint64_t Submit(const GenerateRequest& req, const GenerationConfig& cfg, TokenCallback cb);
     Status Step();
+    Status StepSpeculative(SequenceState& seq, int max_drafts);
+    bool AppendGeneratedToken(SequenceState& seq, int32_t tok);
     Status RunUntilIdle();
     bool EnsureBlocks(SequenceState& seq, int end_pos);
     void FinishSequence(SequenceState& seq);
@@ -233,6 +248,11 @@ struct Engine::Impl {
 
 Status Engine::Impl::Init(const EngineOptions& options) {
     opts = options;
+    if (const char* spec_env = std::getenv("AGSERVE_SPEC")) {
+        opts.spec_tokens = std::atoi(spec_env);
+    }
+    if (opts.spec_tokens < 0) opts.spec_tokens = 0;
+    if (opts.spec_tokens > 31) opts.spec_tokens = 31;
     AceRuntime& rt = AceRuntime::Instance();
     if (rt.devices().empty()) {
         return Status::Error(StatusCode::kBackendError, "AgCompute reported no devices");
@@ -1113,6 +1133,191 @@ void Engine::Impl::FinishSequence(SequenceState& seq) {
     completed_stats[seq.id] = stats;
 }
 
+bool Engine::Impl::AppendGeneratedToken(SequenceState& seq, int32_t tok) {
+    if (seq.first_token_time == 0.0) {
+        seq.first_token_time =
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+    }
+    seq.generated.push_back(tok);
+    std::string bytes = model->tokenizer.DecodeToken(tok, true);
+    if (!bytes.empty()) {
+        seq.pending_bytes += bytes;
+        std::string emit = PopValidUtf8(&seq.pending_bytes, false);
+        if (!emit.empty()) {
+            seq.output_text += emit;
+            if (seq.callback) {
+                TokenEvent ev;
+                ev.request_id = seq.id;
+                ev.token_id = tok;
+                ev.text = emit;
+                ev.finished = false;
+                seq.callback(ev);
+            }
+        }
+    }
+    if (model->tokenizer.eos_id() >= 0 && tok == model->tokenizer.eos_id()) {
+        seq.finish_reason = 1;
+        return true;
+    }
+    if (static_cast<int32_t>(seq.generated.size()) >= seq.max_new_tokens) {
+        seq.finish_reason = 0;
+        return true;
+    }
+    if (seq.kv_len >= max_positions) {
+        seq.finish_reason = 0;
+        return true;
+    }
+    return false;
+}
+
+Status Engine::Impl::StepSpeculative(SequenceState& seq, int max_drafts) {
+    if (!q4_exec || !q4_exec->has_mtp()) return Status::Ok();
+    const int slot = seq.q4_slot;
+    if (slot < 0) return Status::Ok();
+    const int pos = seq.kv_len;
+    if (pos >= max_positions) {
+        seq.finished = true;
+        seq.finish_reason = 0;
+        FinishSequence(seq);
+        return Status::Ok();
+    }
+    int W = max_drafts;
+    if (W > 31) W = 31;
+    if (W > max_tokens - 1) W = max_tokens - 1;
+    if (W < 0) W = 0;
+    if (pos + 1 + W > max_positions) W = max_positions - pos - 1;
+    if (W < 0) W = 0;
+    // Ensure KV blocks cover the whole verify window; shrink the window if the
+    // cache is nearly full.
+    while (W > 0 && !EnsureBlocks(seq, pos + 1 + W)) --W;
+    if (!EnsureBlocks(seq, pos + 1)) {
+        seq.finished = true;
+        seq.finish_reason = 0;
+        FinishSequence(seq);
+        return Status::Ok();
+    }
+    std::vector<int32_t> bt(static_cast<size_t>(max_blocks_per_seq), 0);
+    for (size_t b = 0; b < seq.blocks.size() && b < static_cast<size_t>(max_blocks_per_seq); ++b) {
+        bt[b] = seq.blocks[b];
+    }
+    const int32_t t0 = seq.pending_token;
+    const std::array<int32_t, 2> saved_ple = q4_slots[static_cast<size_t>(slot)].ple_ctx;
+    AGSERVE_RETURN_IF_ERROR(q4_exec->SnapshotSlot(slot));
+
+    // Draft W tokens with the MTP block.
+    std::vector<int32_t> drafts;
+    drafts.reserve(static_cast<size_t>(W));
+    std::vector<float> lg;
+    for (int i = 0; i < W; ++i) {
+        const int32_t tok = (i == 0) ? t0 : drafts[static_cast<size_t>(i - 1)];
+        const int32_t p = pos - 1 + i;
+        if (i == 0) {
+            AGSERVE_RETURN_IF_ERROR(q4_exec->MtpDraftSlot(tok, p, slot, bt, false, &lg));
+        } else {
+            AGSERVE_RETURN_IF_ERROR(q4_exec->MtpDraftChain(tok, p, slot, bt, &lg));
+        }
+        drafts.push_back(ArgmaxRow(lg.data(), vocab));
+    }
+
+    // Verify the whole window in one target forward pass.
+    std::vector<int32_t> vtoks;
+    vtoks.reserve(static_cast<size_t>(W + 1));
+    vtoks.push_back(t0);
+    for (int32_t d : drafts) vtoks.push_back(d);
+    std::vector<int32_t> vpos(static_cast<size_t>(W + 1));
+    std::vector<int32_t> vseq(static_cast<size_t>(W + 1), 0);
+    std::vector<int32_t> vslots(static_cast<size_t>(W + 1), slot);
+    std::vector<int32_t> vsample(static_cast<size_t>(W + 1));
+    for (int j = 0; j <= W; ++j) {
+        vpos[static_cast<size_t>(j)] = pos + j;
+        vsample[static_cast<size_t>(j)] = j;
+    }
+    std::vector<float> vlogits;
+    AGSERVE_RETURN_IF_ERROR(q4_exec->ForwardBatch(vtoks, vpos, vseq, vsample, vslots, bt, 1,
+                                                  q4_slots, &vlogits));
+
+    int a = 0;
+    int32_t new_tok = -1;
+    for (int i = 0; i < W; ++i) {
+        const int32_t tgt =
+            ArgmaxRow(&vlogits[static_cast<size_t>(i) * static_cast<size_t>(vocab)], vocab);
+        if (tgt == drafts[static_cast<size_t>(i)]) {
+            ++a;
+        } else {
+            new_tok = tgt;
+            break;
+        }
+    }
+    if (new_tok < 0) {
+        new_tok = ArgmaxRow(&vlogits[static_cast<size_t>(W) * static_cast<size_t>(vocab)], vocab);
+    }
+
+    if (std::getenv("AGSERVE_SPEC_STATS")) {
+        std::fprintf(stderr, "[spec] pos=%d W=%d accepted=%d new=%d\n", pos, W, a, new_tok);
+    }
+
+    if (a < W) {
+        // Rejected suffix: roll the recurrent state back and replay only the
+        // accepted prefix so target + MTP states match the accepted tokens.
+        AGSERVE_RETURN_IF_ERROR(q4_exec->RestoreSlot(slot));
+        q4_slots[static_cast<size_t>(slot)].ple_ctx = saved_ple;
+        std::vector<int32_t> rtoks;
+        rtoks.reserve(static_cast<size_t>(a + 1));
+        rtoks.push_back(t0);
+        for (int i = 0; i < a; ++i) rtoks.push_back(drafts[static_cast<size_t>(i)]);
+        std::vector<int32_t> rpos(static_cast<size_t>(a + 1));
+        std::vector<int32_t> rseq(static_cast<size_t>(a + 1), 0);
+        std::vector<int32_t> rslots(static_cast<size_t>(a + 1), slot);
+        for (int j = 0; j <= a; ++j) rpos[static_cast<size_t>(j)] = pos + j;
+        std::vector<float> dummy;
+        std::vector<int32_t> no_sample;
+        AGSERVE_RETURN_IF_ERROR(q4_exec->ForwardBatch(rtoks, rpos, rseq, no_sample, rslots, bt,
+                                                      1, q4_slots, &dummy));
+        AGSERVE_RETURN_IF_ERROR(
+            q4_exec->MtpDraftSlot(t0, pos - 1, slot, bt, true, &lg, false));
+        for (int j = 0; j < a; ++j) {
+            AGSERVE_RETURN_IF_ERROR(q4_exec->MtpDraftChain(
+                drafts[static_cast<size_t>(j)], pos + j, slot, bt, &lg, false));
+        }
+    } else if (W >= 1) {
+        // Full acceptance: one extra MTP step covers position pos + W - 1.
+        AGSERVE_RETURN_IF_ERROR(q4_exec->MtpDraft(
+            drafts[static_cast<size_t>(W - 1)], pos + W - 1, slot, bt, W - 1, &lg, false));
+    } else {
+        // W == 0: only the pending token was verified.
+        AGSERVE_RETURN_IF_ERROR(
+            q4_exec->MtpDraftSlot(t0, pos - 1, slot, bt, true, &lg, false));
+    }
+
+    seq.kv_len = pos + a + 1;
+    seq.has_pending_token = false;
+    seq.pending_token = -1;
+    bool done = false;
+    for (int i = 0; i < a && !done; ++i) {
+        const int32_t tok = drafts[static_cast<size_t>(i)];
+        if (AppendGeneratedToken(seq, tok)) {
+            done = true;
+        } else {
+            seq.pending_token = tok;
+            seq.has_pending_token = true;
+        }
+    }
+    if (!done) {
+        if (AppendGeneratedToken(seq, new_tok)) {
+            done = true;
+        } else {
+            seq.pending_token = new_tok;
+            seq.has_pending_token = true;
+        }
+    }
+    if (done) {
+        seq.finished = true;
+        FinishSequence(seq);
+    }
+    return Status::Ok();
+}
+
 Status Engine::Impl::Step() {
     {
         std::lock_guard<std::mutex> lock(cancel_mu);
@@ -1131,6 +1336,9 @@ Status Engine::Impl::Step() {
         bool sample = false;
         int sample_row = -1;
         bool is_prefill = false;
+        int tok_start = -1;
+        int tok_count = 0;
+        int prefill_pos0 = 0;
     };
     int budget = max_tokens;
     std::vector<int32_t> tokens;
@@ -1139,6 +1347,7 @@ Status Engine::Impl::Step() {
     std::vector<int32_t> state_slots;
     std::vector<int32_t> sample_rows;
     std::vector<Chosen> chosen;
+    std::vector<SequenceState*> spec_cands;
     int n_batch_seqs = 0;
     auto acquire_q4_slot = [&](SequenceState& seq) -> bool {
         if (!q4_exec) return true;
@@ -1195,6 +1404,7 @@ Status Engine::Impl::Step() {
             }
             int slot = n_batch_seqs++;
             bool sample = (seq.prompt_filled + take == static_cast<int>(seq.prompt.size()));
+            const int tok_start = static_cast<int>(tokens.size());
             for (int i = 0; i < take; ++i) {
                 tokens.push_back(seq.prompt[static_cast<size_t>(seq.prompt_filled + i)]);
                 positions.push_back(seq.kv_len + i);
@@ -1205,6 +1415,9 @@ Status Engine::Impl::Step() {
             c.seq = &seq;
             c.sample = sample;
             c.is_prefill = true;
+            c.tok_start = tok_start;
+            c.tok_count = take;
+            c.prefill_pos0 = seq.kv_len;
             if (sample) {
                 c.sample_row = static_cast<int>(tokens.size()) - 1;
                 sample_rows.push_back(c.sample_row);
@@ -1224,6 +1437,13 @@ Status Engine::Impl::Step() {
             if (pos >= max_positions) {
                 seq.finished = true;
                 seq.finish_reason = 0;
+                continue;
+            }
+            bool greedy = (seq.cfg.temperature <= 0.0f || seq.cfg.top_k == 1);
+            if (opts.spec_tokens > 0 && q4_exec && q4_exec->has_mtp() && greedy) {
+                if (!acquire_q4_slot(seq)) continue;
+                spec_cands.push_back(&seq);
+                budget -= 1;
                 continue;
             }
             if (!EnsureBlocks(seq, pos + 1)) continue;
@@ -1260,86 +1480,108 @@ Status Engine::Impl::Step() {
                                 }),
                  active.end());
 
-    if (chosen.empty()) {
+    if (chosen.empty() && spec_cands.empty()) {
         if (active.empty()) return Status::Ok();
         return Status::Error(StatusCode::kOutOfMemory,
                              "scheduler could not schedule any request (KV cache full)");
     }
 
-    std::vector<int32_t> block_table_host(static_cast<size_t>(n_batch_seqs) * max_blocks_per_seq, 0);
-    // chosen order matches batch-local slot assignment.
-    std::vector<SequenceState*> slot_seqs(static_cast<size_t>(n_batch_seqs), nullptr);
-    {
-        // Reconstruct slot association in the same order as assignment: chosen
-        // entries were pushed in slot order.
-        int slot = 0;
-        for (const auto& c : chosen) slot_seqs[static_cast<size_t>(slot++)] = c.seq;
-        for (int s = 0; s < n_batch_seqs; ++s) {
-            const auto& blocks = slot_seqs[static_cast<size_t>(s)]->blocks;
-            for (size_t b = 0; b < blocks.size() && static_cast<int>(b) < max_blocks_per_seq; ++b) {
-                block_table_host[static_cast<size_t>(s) * max_blocks_per_seq + b] = blocks[b];
-            }
-        }
-    }
-
-    std::vector<float> logits;
-    Status st = ForwardBatch(tokens, positions, seq_ids, sample_rows, state_slots,
-                             block_table_host, n_batch_seqs, &logits);
-    if (!st.ok()) return st;
-
-    int sample_idx = 0;
-    for (auto& c : chosen) {
-        if (!c.sample) continue;
-        SequenceState& seq = *c.seq;
-        const float* row = &logits[static_cast<size_t>(sample_idx) * vocab];
-        sample_idx++;
-        SamplerConfig sc;
-        sc.temperature = seq.cfg.temperature;
-        sc.top_p = seq.cfg.top_p;
-        sc.top_k = seq.cfg.top_k;
-        sc.seed = seq.cfg.seed;
-        int32_t tok = seq.sampler->Sample(row, vocab, sc);
-        if (seq.first_token_time == 0.0) {
-            seq.first_token_time =
-                std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-                    .count();
-        }
-        seq.generated.push_back(tok);
-        std::string bytes = model->tokenizer.DecodeToken(tok, true);
-        if (!bytes.empty()) {
-            seq.pending_bytes += bytes;
-            std::string emit = PopValidUtf8(&seq.pending_bytes, false);
-            if (!emit.empty()) {
-                seq.output_text += emit;
-                if (seq.callback) {
-                    TokenEvent ev;
-                    ev.request_id = seq.id;
-                    ev.token_id = tok;
-                    ev.text = emit;
-                    ev.finished = false;
-                    seq.callback(ev);
+    if (!chosen.empty()) {
+        std::vector<int32_t> block_table_host(static_cast<size_t>(n_batch_seqs) * max_blocks_per_seq, 0);
+        // chosen order matches batch-local slot assignment.
+        std::vector<SequenceState*> slot_seqs(static_cast<size_t>(n_batch_seqs), nullptr);
+        {
+            // Reconstruct slot association in the same order as assignment: chosen
+            // entries were pushed in slot order.
+            int slot = 0;
+            for (const auto& c : chosen) slot_seqs[static_cast<size_t>(slot++)] = c.seq;
+            for (int s = 0; s < n_batch_seqs; ++s) {
+                const auto& blocks = slot_seqs[static_cast<size_t>(s)]->blocks;
+                for (size_t b = 0; b < blocks.size() && static_cast<int>(b) < max_blocks_per_seq; ++b) {
+                    block_table_host[static_cast<size_t>(s) * max_blocks_per_seq + b] = blocks[b];
                 }
             }
         }
-        bool done = false;
-        if (model->tokenizer.eos_id() >= 0 && tok == model->tokenizer.eos_id()) {
-            done = true;
-            seq.finish_reason = 1;
-        } else if (static_cast<int32_t>(seq.generated.size()) >= seq.max_new_tokens) {
-            done = true;
-            seq.finish_reason = 0;
-        } else if (seq.kv_len >= max_positions) {
-            done = true;
-            seq.finish_reason = 0;
+
+        std::vector<float> logits;
+        Status st = ForwardBatch(tokens, positions, seq_ids, sample_rows, state_slots,
+                                 block_table_host, n_batch_seqs, &logits);
+        if (!st.ok()) return st;
+
+        // MTP prompt prefill: advance the MTP layer KV/indexer state over the
+        // prefill chunk using the target residuals captured in the wave. The
+        // last prompt token's MTP position is written on the first decode step
+        // once the sampled token is known.
+        if (q4_exec && q4_exec->has_mtp()) {
+            bool any_mtp = false;
+            for (const auto& c : chosen) {
+                if (!c.is_prefill) continue;
+                const int L = static_cast<int>(c.seq->prompt.size());
+                for (int i = 0; i < c.tok_count; ++i) {
+                    if (c.prefill_pos0 + i + 1 < L) {
+                        any_mtp = true;
+                        break;
+                    }
+                }
+                if (any_mtp) break;
+            }
+            if (any_mtp) {
+                st = q4_exec->MtpSaveWaveHidden(static_cast<int>(tokens.size()));
+                if (!st.ok()) return st;
+                for (const auto& c : chosen) {
+                    if (!c.is_prefill) continue;
+                    const int L = static_cast<int>(c.seq->prompt.size());
+                    std::vector<int32_t> tnext;
+                    std::vector<int32_t> posv;
+                    for (int i = 0; i < c.tok_count; ++i) {
+                        const int p = c.prefill_pos0 + i;
+                        if (p + 1 < L) {
+                            tnext.push_back(c.seq->prompt[static_cast<size_t>(p + 1)]);
+                            posv.push_back(p);
+                        }
+                    }
+                    if (tnext.empty()) continue;
+                    std::vector<int32_t> bt(static_cast<size_t>(max_blocks_per_seq), 0);
+                    for (size_t b = 0;
+                         b < c.seq->blocks.size() && b < static_cast<size_t>(max_blocks_per_seq); ++b) {
+                        bt[b] = c.seq->blocks[b];
+                    }
+                    st = q4_exec->MtpPrefill(c.seq->q4_slot, c.tok_start, tnext, posv, bt);
+                    if (!st.ok()) return st;
+                }
+            }
         }
-        if (done) {
-            seq.finished = true;
-            FinishSequence(seq);
-        } else {
-            seq.pending_token = tok;
-            seq.has_pending_token = true;
+
+        int sample_idx = 0;
+        for (auto& c : chosen) {
+            if (!c.sample) continue;
+            SequenceState& seq = *c.seq;
+            const float* row = &logits[static_cast<size_t>(sample_idx) * vocab];
+            sample_idx++;
+            SamplerConfig sc;
+            sc.temperature = seq.cfg.temperature;
+            sc.top_p = seq.cfg.top_p;
+            sc.top_k = seq.cfg.top_k;
+            sc.seed = seq.cfg.seed;
+            int32_t tok = seq.sampler->Sample(row, vocab, sc);
+            if (AppendGeneratedToken(seq, tok)) {
+                seq.finished = true;
+                FinishSequence(seq);
+            } else {
+                seq.pending_token = tok;
+                seq.has_pending_token = true;
+            }
         }
     }
+
+    // Speculative decode for greedy Qwen4 sequences with an MTP block.
+    for (SequenceState* sp : spec_cands) {
+        SequenceState& seq = *sp;
+        if (seq.finished) continue;
+        Status sst = StepSpeculative(seq, opts.spec_tokens);
+        if (!sst.ok()) return sst;
+    }
+
     active.erase(std::remove_if(active.begin(), active.end(),
                                 [](const std::unique_ptr<SequenceState>& p) {
                                     return p->finished;

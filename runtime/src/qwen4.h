@@ -233,12 +233,37 @@ public:
     // sequence block table used for the MTP layer's own KV cache.
     core::Status MtpDraft(int32_t token, int32_t pos, int32_t state_slot,
                           const std::vector<int32_t>& block_table_host,
-                          int row_in_h, std::vector<float>* logits_out);
+                          int row_in_h, std::vector<float>* logits_out,
+                          bool compute_logits = true);
     // Same, but takes the residual from the MTP layer's own residual buffer
     // left by the previous MtpDraft call (chained drafts).
     core::Status MtpDraftChain(int32_t token, int32_t pos, int32_t state_slot,
                                const std::vector<int32_t>& block_table_host,
-                               std::vector<float>* logits_out);
+                               std::vector<float>* logits_out,
+                               bool compute_logits = true);
+    // Draft using the per-slot saved residual of the sequence's last processed
+    // target token (captured by ForwardBatch). `saved_residual` selects the
+    // snapshot copy taken by SnapshotSlot instead of the live one.
+    core::Status MtpDraftSlot(int32_t token, int32_t pos, int32_t state_slot,
+                              const std::vector<int32_t>& block_table_host,
+                              bool saved_residual, std::vector<float>* logits_out,
+                              bool compute_logits = true);
+    // Snapshot/restore all persistent per-slot recurrent state (GDN
+    // state/history, QSA indexer state, PLE history) plus the saved target
+    // residual. Used to roll back speculative verify windows.
+    core::Status SnapshotSlot(int slot);
+    core::Status RestoreSlot(int slot);
+    // Saves the last ForwardBatch hidden rows (target residual per token) so
+    // that batched MTP prompt prefills can read them after w.h is reused.
+    core::Status MtpSaveWaveHidden(int m);
+    // Batched MTP prompt prefill: consumes `m` target residual rows from the
+    // saved wave hidden starting at `wave_row_start` and advances the MTP
+    // layer KV/indexer state at `positions[0..m)` using `tokens_next[0..m)`
+    // (the prompt tokens at positions + 1). Produces no logits.
+    core::Status MtpPrefill(int32_t state_slot, int wave_row_start,
+                            const std::vector<int32_t>& tokens_next,
+                            const std::vector<int32_t>& positions,
+                            const std::vector<int32_t>& block_table_host);
 
 private:
     Qwen4Executor(const Qwen4Model& model, const Qwen4Placement& place, const Qwen4KvCache& kv)
@@ -295,11 +320,20 @@ private:
         std::vector<std::unique_ptr<DeviceBuffer>> gdn_hist;   // 30 layers
         std::vector<std::unique_ptr<DeviceBuffer>> idx_state;  // QSA layers (+MTP)
         std::unique_ptr<DeviceBuffer> ple_hist;
-        // MTP single-row scratch: residual copy, flat norm, embedding norm,
-        // embedding projection, and the layer's own residual (kept across
-        // chained draft steps).
+        // MTP scratch: residual copy, flat norm, embedding norm, embedding
+        // projection, stream-gather/GEMM buffers, gather indices, wave hidden
+        // save for prompt prefill, and the layer's own residual (kept across
+        // chained draft steps). Sized for up to max_tokens rows.
         std::unique_ptr<DeviceBuffer> mtp_r, mtp_hn, mtp_en, mtp_e2, mtp_h2;
+        std::unique_ptr<DeviceBuffer> mtp_h2a, mtp_gx, mtp_gidx, mtp_hsave;
         std::unique_ptr<DeviceBuffer> mtp_out;
+        // Speculative decoding: per-slot target residual of the last processed
+        // token, snapshot copy, and single-slot recurrent state backups.
+        std::unique_ptr<DeviceBuffer> slot_resid, slot_resid_save;
+        std::vector<std::unique_ptr<DeviceBuffer>> bak_gdn_state;
+        std::vector<std::unique_ptr<DeviceBuffer>> bak_gdn_hist;
+        std::vector<std::unique_ptr<DeviceBuffer>> bak_idx_state;
+        std::unique_ptr<DeviceBuffer> bak_ple_hist;
     };
 
     const Qwen4Model& model_;
@@ -307,6 +341,7 @@ private:
     const Qwen4KvCache& kv_;
     int max_tokens_ = 0;
     int max_seqs_ = 0;
+    int max_logit_rows_ = 0;
     int max_blocks_per_seq_ = 0;
     int block_size_ = 16;
     int width_cap_ = 2051;
@@ -363,7 +398,11 @@ private:
     core::Status RunPle(int m, int n_batch_seqs, const Q4Layer& lw);
     core::Status RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
                             const std::vector<int32_t>& block_table_host,
-                            const DeviceBuffer* r_row, std::vector<float>* logits_out);
+                            const DeviceBuffer* r_row, bool compute_logits,
+                            std::vector<float>* logits_out);
+    // Runs the single MTP transformer layer (QSA + MoE) on ws_[0].h rows
+    // [0, m) with the metadata already uploaded by the caller.
+    core::Status RunMtpLayer(int m, int n_batch_seqs, const Q4Layer& lw);
     int mtp_qsa_ord_ = -1;
     core::Status RunWave(int m, const std::vector<int32_t>& tokens,
                          const std::vector<int32_t>& positions,

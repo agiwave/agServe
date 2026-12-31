@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "agserve/core/backend/ace_bridge.h"
@@ -299,6 +300,9 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     auto exec = std::unique_ptr<Qwen4Executor>(new Qwen4Executor(model, place, kv));
     exec->max_tokens_ = max_tokens;
     exec->max_seqs_ = max_seqs;
+    // Speculative verify windows sample up to 32 rows of logits in one wave,
+    // independent of the concurrent-sequence limit.
+    exec->max_logit_rows_ = std::max(max_seqs, 32);
     exec->max_blocks_per_seq_ = max_blocks_per_seq;
     exec->block_size_ = kv_block_size;
     const Qwen4Config& cfg = model.cfg;
@@ -431,14 +435,20 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gv)).ok()) return st;
     if (!(st = F(static_cast<size_t>(M) * HC, &w.ple_gvn)).ok()) return st;
 
-    // MTP draft single-row scratch (one row: 4 streams x hidden, norms, proj).
+    // MTP scratch sized for batched prompt prefill (up to M rows).
     if (model.has_mtp) {
         if (!(st = F(static_cast<size_t>(HC), &w.mtp_r)).ok()) return st;
-        if (!(st = F(static_cast<size_t>(HC), &w.mtp_hn)).ok()) return st;
-        if (!(st = F(static_cast<size_t>(D), &w.mtp_en)).ok()) return st;
-        if (!(st = F(static_cast<size_t>(D), &w.mtp_e2)).ok()) return st;
-        if (!(st = F(static_cast<size_t>(D), &w.mtp_h2)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.mtp_hn)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * D, &w.mtp_en)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * D, &w.mtp_e2)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.mtp_h2)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.mtp_h2a)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.mtp_gx)).ok()) return st;
+        if (!(st = I(static_cast<size_t>(M) * cfg.hc, &w.mtp_gidx)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(M) * HC, &w.mtp_hsave)).ok()) return st;
         if (!(st = F(static_cast<size_t>(HC), &w.mtp_out)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(nb) * HC, &w.slot_resid)).ok()) return st;
+        if (!(st = F(static_cast<size_t>(nb) * HC, &w.slot_resid_save)).ok()) return st;
     }
 
     // Split-K partials for dense GEMMs only need a few times the GEMM output
@@ -461,8 +471,8 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     if (!(st = F(cfg.vocab, &w.zero_bias)).ok()) return st;
     st = w.zero_bias->Zero();
     if (!st.ok()) return st;
-    if (!(st = F(static_cast<size_t>(nb) * cfg.vocab, &w.logits)).ok()) return st;
-    if (!(st = F(static_cast<size_t>(nb) * D, &w.head_in)).ok()) return st;
+    if (!(st = F(static_cast<size_t>(exec->max_logit_rows_) * cfg.vocab, &w.logits)).ok()) return st;
+    if (!(st = F(static_cast<size_t>(exec->max_logit_rows_) * D, &w.head_in)).ok()) return st;
     if (dev == 0 && place.mode == Qwen4Placement::Mode::kHotCold) {
         if (!(st = F(static_cast<size_t>(M) * cfg.top_k * D, &w.ye_other)).ok()) return st;
     }
@@ -497,6 +507,25 @@ core::Result<std::unique_ptr<Qwen4Executor>> Qwen4Executor::Create(
     }
     if (!(st = F(static_cast<size_t>(nb) * exec->ple_hist_stride_, &w.ple_hist)).ok()) return st;
     if (!(st = w.ple_hist->Zero()).ok()) return st;
+    if (model.has_mtp) {
+        // Single-slot backups for speculative rollback (slot state is saved
+        // before a verify window and restored on rejection).
+        for (size_t l = 0; l < exec->gdn_layers_.size(); ++l) {
+            std::unique_ptr<DeviceBuffer> s, h;
+            if (!(st = F(static_cast<size_t>(exec->gdn_state_stride_), &s)).ok()) return st;
+            if (!(st = F(static_cast<size_t>(exec->gdn_hist_stride_), &h)).ok()) return st;
+            w.bak_gdn_state.push_back(std::move(s));
+            w.bak_gdn_hist.push_back(std::move(h));
+        }
+        for (size_t l = 0; l < exec->qsa_layers_.size(); ++l) {
+            std::unique_ptr<DeviceBuffer> s;
+            if (!(st = F(static_cast<size_t>(exec->idx_state_stride_), &s)).ok()) return st;
+            w.bak_idx_state.push_back(std::move(s));
+        }
+        if (!(st = F(static_cast<size_t>(exec->ple_hist_stride_), &w.bak_ple_hist)).ok()) return st;
+        if (!(st = w.slot_resid->Zero()).ok()) return st;
+        if (!(st = w.slot_resid_save->Zero()).ok()) return st;
+    }
     return std::unique_ptr<Qwen4Executor>(std::move(exec));
 }
 
@@ -602,15 +631,30 @@ Status Qwen4Executor::RunPle(int m, int n_batch_seqs, const Q4Layer& lw) {
     return CallOp(0, OpCode::kPerLayerEmbedding, &args);
 }
 
+Status Qwen4Executor::RunMtpLayer(int m, int n_batch_seqs, const Q4Layer& lw) {
+    Workspace& w = ws_[0];
+    // Attention sub-layer + QSA + inject.
+    AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_attn_norm, lw.hc_attn_down,
+                                     lw.hc_attn_inject, lw.hc_attn_up, w.y.get()));
+    AGSERVE_RETURN_IF_ERROR(RunQsa(mtp_qsa_ord_, m, n_batch_seqs));
+    AGSERVE_RETURN_IF_ERROR(RunHcInject(m, w.h.get(), *w.mixer_out));
+    // FFN sub-layer + MoE + inject.
+    AGSERVE_RETURN_IF_ERROR(RunHcSub(m, lw.hc_ffn_norm, lw.hc_ffn_down,
+                                     lw.hc_ffn_inject, lw.hc_ffn_up, w.y.get()));
+    AGSERVE_RETURN_IF_ERROR(RunMoe(m, lw));
+    return RunHcInject(m, w.h.get(), *w.mixer_out);
+}
+
 Status Qwen4Executor::RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
                                  const std::vector<int32_t>& block_table_host,
-                                 const DeviceBuffer* r_row, std::vector<float>* logits_out) {
+                                 const DeviceBuffer* r_row, bool compute_logits,
+                                 std::vector<float>* logits_out) {
     const Qwen4Config& cfg = model_.cfg;
     if (!model_.has_mtp || mtp_qsa_ord_ < 0 ||
         model_.layers.size() <= static_cast<size_t>(cfg.n_layers)) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP block not loaded");
     }
-    if (r_row == nullptr || logits_out == nullptr) {
+    if (r_row == nullptr || (compute_logits && logits_out == nullptr)) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP null argument");
     }
     const Q4Layer& lw = model_.layers[static_cast<size_t>(cfg.n_layers)];
@@ -675,23 +719,18 @@ Status Qwen4Executor::RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
     AGSERVE_RETURN_IF_ERROR(w.block_table->Upload(
         block_table_host.data(), block_table_host.size() * sizeof(int32_t)));
 
-    // Attention sub-layer + QSA + inject.
-    AGSERVE_RETURN_IF_ERROR(RunHcSub(1, lw.hc_attn_norm, lw.hc_attn_down,
-                                     lw.hc_attn_inject, lw.hc_attn_up, w.y.get()));
-    AGSERVE_RETURN_IF_ERROR(RunQsa(mtp_qsa_ord_, 1, 1));
-    AGSERVE_RETURN_IF_ERROR(RunHcInject(1, w.h.get(), *w.mixer_out));
-
-    // FFN sub-layer + MoE + inject.
-    AGSERVE_RETURN_IF_ERROR(RunHcSub(1, lw.hc_ffn_norm, lw.hc_ffn_down,
-                                     lw.hc_ffn_inject, lw.hc_ffn_up, w.y.get()));
-    AGSERVE_RETURN_IF_ERROR(RunMoe(1, lw));
-    AGSERVE_RETURN_IF_ERROR(RunHcInject(1, w.h.get(), *w.mixer_out));
+    AGSERVE_RETURN_IF_ERROR(RunMtpLayer(1, 1, lw));
 
     // Keep the MTP residual for chained draft steps.
     {
         auto hrow = w.h->View(0, static_cast<size_t>(HC) * sizeof(float));
         if (!hrow) return Status::Error(StatusCode::kInternal, "Qwen4 MTP residual view failed");
         AGSERVE_RETURN_IF_ERROR(w.mtp_out->CopyFrom(*hrow, static_cast<size_t>(HC) * sizeof(float)));
+    }
+
+    if (!compute_logits) {
+        if (logits_out) logits_out->clear();
+        return Status::Ok();
     }
 
     // logits = lm_head(final hyper_connection_mixer(Rm))
@@ -707,7 +746,8 @@ Status Qwen4Executor::RunMtpStep(int32_t token, int32_t pos, int32_t state_slot,
 
 core::Status Qwen4Executor::MtpDraft(int32_t token, int32_t pos, int32_t state_slot,
                                      const std::vector<int32_t>& block_table_host,
-                                     int row_in_h, std::vector<float>* logits_out) {
+                                     int row_in_h, std::vector<float>* logits_out,
+                                     bool compute_logits) {
     const int HC = model_.cfg.hc_dim;
     if (row_in_h < 0 || row_in_h >= max_tokens_) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP row out of range");
@@ -719,16 +759,275 @@ core::Status Qwen4Executor::MtpDraft(int32_t token, int32_t pos, int32_t state_s
     // Copy the target residual out before the MTP step overwrites ws_[0].h.
     Status st = ws_[0].mtp_r->CopyFrom(*row, static_cast<size_t>(HC) * sizeof(float));
     if (!st.ok()) return st;
-    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_r.get(), logits_out);
+    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_r.get(),
+                      compute_logits, logits_out);
 }
 
 core::Status Qwen4Executor::MtpDraftChain(int32_t token, int32_t pos, int32_t state_slot,
                                           const std::vector<int32_t>& block_table_host,
-                                          std::vector<float>* logits_out) {
+                                          std::vector<float>* logits_out,
+                                          bool compute_logits) {
     if (!ws_[0].mtp_out) {
         return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP not allocated");
     }
-    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_out.get(), logits_out);
+    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_out.get(),
+                      compute_logits, logits_out);
+}
+
+core::Status Qwen4Executor::MtpDraftSlot(int32_t token, int32_t pos, int32_t state_slot,
+                                         const std::vector<int32_t>& block_table_host,
+                                         bool saved_residual, std::vector<float>* logits_out,
+                                         bool compute_logits) {
+    if (!model_.has_mtp) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP not loaded");
+    }
+    if (state_slot < 0 || state_slot >= max_seqs_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP slot out of range");
+    }
+    const size_t row_bytes = static_cast<size_t>(model_.cfg.hc_dim) * sizeof(float);
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    DeviceBuffer* base = saved_residual ? ws_[0].slot_resid_save.get() : ws_[0].slot_resid.get();
+    auto row = base->View(static_cast<size_t>(state_slot) * row_bytes, row_bytes);
+    if (!row) return Status::Error(StatusCode::kInternal, "Qwen4 MTP slot residual view failed");
+    AGSERVE_RETURN_IF_ERROR(ws_[0].mtp_r->CopyFrom(*row, row_bytes));
+    return RunMtpStep(token, pos, state_slot, block_table_host, ws_[0].mtp_r.get(),
+                      compute_logits, logits_out);
+}
+
+core::Status Qwen4Executor::SnapshotSlot(int slot) {
+    if (!model_.has_mtp) return Status::Ok();
+    if (slot < 0 || slot >= max_seqs_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 snapshot slot out of range");
+    }
+    Workspace& w = ws_[0];
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    std::vector<std::unique_ptr<DeviceBuffer>> keep;
+    auto copy_to_bak = [&](DeviceBuffer& src_buf, DeviceBuffer& bak, int64_t stride) -> Status {
+        const size_t bytes = static_cast<size_t>(stride) * sizeof(float);
+        auto src = src_buf.View(static_cast<size_t>(slot) * bytes, bytes);
+        if (!src) return Status::Error(StatusCode::kInternal, "Qwen4 snapshot view failed");
+        Status st = bak.CopyFrom(*src, bytes);
+        keep.push_back(std::move(src));
+        return st;
+    };
+    for (size_t i = 0; i < w.gdn_state.size(); ++i) {
+        AGSERVE_RETURN_IF_ERROR(copy_to_bak(*w.gdn_state[i], *w.bak_gdn_state[i], gdn_state_stride_));
+        AGSERVE_RETURN_IF_ERROR(copy_to_bak(*w.gdn_hist[i], *w.bak_gdn_hist[i], gdn_hist_stride_));
+    }
+    for (size_t i = 0; i < w.idx_state.size(); ++i) {
+        AGSERVE_RETURN_IF_ERROR(copy_to_bak(*w.idx_state[i], *w.bak_idx_state[i], idx_state_stride_));
+    }
+    AGSERVE_RETURN_IF_ERROR(copy_to_bak(*w.ple_hist, *w.bak_ple_hist, ple_hist_stride_));
+    {
+        const size_t row_bytes = static_cast<size_t>(model_.cfg.hc_dim) * sizeof(float);
+        auto src = w.slot_resid->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
+        auto dst = w.slot_resid_save->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
+        if (!src || !dst) {
+            return Status::Error(StatusCode::kInternal, "Qwen4 snapshot residual view failed");
+        }
+        AGSERVE_RETURN_IF_ERROR(dst->CopyFrom(*src, row_bytes));
+        keep.push_back(std::move(src));
+        keep.push_back(std::move(dst));
+    }
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    return Status::Ok();
+}
+
+core::Status Qwen4Executor::RestoreSlot(int slot) {
+    if (!model_.has_mtp) return Status::Ok();
+    if (slot < 0 || slot >= max_seqs_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 restore slot out of range");
+    }
+    Workspace& w = ws_[0];
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    std::vector<std::unique_ptr<DeviceBuffer>> keep;
+    auto copy_from_bak = [&](DeviceBuffer& dst_buf, DeviceBuffer& bak, int64_t stride) -> Status {
+        const size_t bytes = static_cast<size_t>(stride) * sizeof(float);
+        auto dst = dst_buf.View(static_cast<size_t>(slot) * bytes, bytes);
+        if (!dst) return Status::Error(StatusCode::kInternal, "Qwen4 restore view failed");
+        Status st = dst->CopyFrom(bak, bytes);
+        keep.push_back(std::move(dst));
+        return st;
+    };
+    for (size_t i = 0; i < w.gdn_state.size(); ++i) {
+        AGSERVE_RETURN_IF_ERROR(copy_from_bak(*w.gdn_state[i], *w.bak_gdn_state[i], gdn_state_stride_));
+        AGSERVE_RETURN_IF_ERROR(copy_from_bak(*w.gdn_hist[i], *w.bak_gdn_hist[i], gdn_hist_stride_));
+    }
+    for (size_t i = 0; i < w.idx_state.size(); ++i) {
+        AGSERVE_RETURN_IF_ERROR(copy_from_bak(*w.idx_state[i], *w.bak_idx_state[i], idx_state_stride_));
+    }
+    AGSERVE_RETURN_IF_ERROR(copy_from_bak(*w.ple_hist, *w.bak_ple_hist, ple_hist_stride_));
+    {
+        const size_t row_bytes = static_cast<size_t>(model_.cfg.hc_dim) * sizeof(float);
+        auto dst = w.slot_resid->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
+        auto src = w.slot_resid_save->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
+        if (!dst || !src) {
+            return Status::Error(StatusCode::kInternal, "Qwen4 restore residual view failed");
+        }
+        AGSERVE_RETURN_IF_ERROR(dst->CopyFrom(*src, row_bytes));
+        keep.push_back(std::move(dst));
+        keep.push_back(std::move(src));
+    }
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    return Status::Ok();
+}
+
+core::Status Qwen4Executor::MtpSaveWaveHidden(int m) {
+    if (!model_.has_mtp) return Status::Ok();
+    if (m <= 0 || m > max_tokens_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP wave rows out of range");
+    }
+    const size_t bytes = static_cast<size_t>(m) * model_.cfg.hc_dim * sizeof(float);
+    auto src = ws_[0].h->View(0, bytes);
+    if (!src) return Status::Error(StatusCode::kInternal, "Qwen4 MTP wave view failed");
+    Status st = ws_[0].mtp_hsave->CopyFrom(*src, bytes);
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    return st;
+}
+
+core::Status Qwen4Executor::MtpPrefill(int32_t state_slot, int wave_row_start,
+                                       const std::vector<int32_t>& tokens_next,
+                                       const std::vector<int32_t>& positions,
+                                       const std::vector<int32_t>& block_table_host) {
+    const Qwen4Config& cfg = model_.cfg;
+    const int m = static_cast<int>(tokens_next.size());
+    if (m == 0) return Status::Ok();
+    if (!model_.has_mtp || mtp_qsa_ord_ < 0 ||
+        model_.layers.size() <= static_cast<size_t>(cfg.n_layers)) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP block not loaded");
+    }
+    if (static_cast<int>(positions.size()) != m) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP prefill position mismatch");
+    }
+    if (state_slot < 0 || state_slot >= max_seqs_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP prefill slot out of range");
+    }
+    if (m > max_tokens_ || wave_row_start < 0 || wave_row_start + m > max_tokens_) {
+        return Status::Error(StatusCode::kInvalidArgument, "Qwen4 MTP prefill rows out of range");
+    }
+    const int D = cfg.hidden;
+    const int HC = cfg.hc_dim;
+    const int hc = cfg.hc;
+    const Q4Layer& lw = model_.layers[static_cast<size_t>(cfg.n_layers)];
+    Workspace& w = ws_[0];
+    std::vector<std::unique_ptr<DeviceBuffer>> keep;
+
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+
+    // R rows for this chunk come from the saved wave hidden buffer.
+    {
+        const size_t row_bytes = static_cast<size_t>(HC) * sizeof(float);
+        auto src = w.mtp_hsave->View(static_cast<size_t>(wave_row_start) * row_bytes,
+                                     static_cast<size_t>(m) * row_bytes);
+        auto dst = w.h->View(0, static_cast<size_t>(m) * row_bytes);
+        if (!src || !dst) {
+            return Status::Error(StatusCode::kInternal, "Qwen4 MTP prefill residual view failed");
+        }
+        AGSERVE_RETURN_IF_ERROR(dst->CopyFrom(*src, static_cast<size_t>(m) * row_bytes));
+        keep.push_back(std::move(src));
+        keep.push_back(std::move(dst));
+    }
+
+    // en = RMSNorm(embed[tokens_next]; mtp_enorm)
+    AGSERVE_RETURN_IF_ERROR(
+        w.tokens->Upload(tokens_next.data(), tokens_next.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(RunEmbed(m, *w.tokens, w.x.get()));
+    const DeviceBuffer* en_w = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, model_.mtp_enorm, &en_w));
+    core::RMSNormArgs rn;
+    rn.x = w.x->handle();
+    rn.weight = en_w->handle();
+    rn.y = w.mtp_en->handle();
+    rn.rows = m;
+    rn.dim = D;
+    rn.eps = cfg.eps;
+    AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kRMSNorm, &rn));
+
+    // hn = RMSNorm over the flat hc_dim residual per row.
+    const DeviceBuffer* hn_w = nullptr;
+    AGSERVE_RETURN_IF_ERROR(WeightBuffer(0, model_.mtp_hnorm, &hn_w));
+    rn.x = w.h->handle();
+    rn.weight = hn_w->handle();
+    rn.y = w.mtp_hn->handle();
+    rn.rows = m;
+    rn.dim = HC;
+    AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kRMSNorm, &rn));
+
+    // e2 = fc_embedding @ en  [m, D]
+    AGSERVE_RETURN_IF_ERROR(RunGemm(m, D, D, model_.mtp_fc_emb, *w.mtp_en, w.mtp_e2.get()));
+
+    // Gather hn streams into stream-major layout [hc*m, D] so one GEMM applies
+    // fc_hidden to every stream row.
+    std::vector<int32_t> idx(static_cast<size_t>(hc) * m);
+    for (int c = 0; c < hc; ++c) {
+        for (int t = 0; t < m; ++t) idx[static_cast<size_t>(c) * m + t] = t * hc + c;
+    }
+    AGSERVE_RETURN_IF_ERROR(w.mtp_gidx->Upload(idx.data(), idx.size() * sizeof(int32_t)));
+    {
+        core::GatherRowsArgs ga;
+        ga.src = w.mtp_hn->handle();
+        ga.idx = w.mtp_gidx->handle();
+        ga.dst = w.mtp_gx->handle();
+        ga.n_rows = static_cast<int64_t>(hc) * m;
+        ga.dim = D;
+        AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kGatherRows, &ga));
+    }
+
+    // h2 = fc_hidden @ gx  [hc*m, D], then add e2 to each stream.
+    AGSERVE_RETURN_IF_ERROR(RunGemm(hc * m, D, D, model_.mtp_fc_hid, *w.mtp_gx, w.mtp_h2.get()));
+    for (int c = 0; c < hc; ++c) {
+        const size_t off = static_cast<size_t>(c) * m * D * sizeof(float);
+        const size_t bytes = static_cast<size_t>(m) * D * sizeof(float);
+        auto a = w.mtp_h2->View(off, bytes);
+        auto out = w.mtp_h2a->View(off, bytes);
+        if (!a || !out) {
+            return Status::Error(StatusCode::kInternal, "Qwen4 MTP prefill stream view failed");
+        }
+        core::AddArgs ad;
+        ad.a = a->handle();
+        ad.b = w.mtp_e2->handle();
+        ad.out = out->handle();
+        ad.n = static_cast<int64_t>(m) * D;
+        AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kAdd, &ad));
+        keep.push_back(std::move(a));
+        keep.push_back(std::move(out));
+    }
+
+    // Gather back to token-major [m, HC] in w.h.
+    for (int c = 0; c < hc; ++c) {
+        for (int t = 0; t < m; ++t) idx[static_cast<size_t>(t) * hc + c] = c * m + t;
+    }
+    AGSERVE_RETURN_IF_ERROR(w.mtp_gidx->Upload(idx.data(), idx.size() * sizeof(int32_t)));
+    {
+        core::GatherRowsArgs ga;
+        ga.src = w.mtp_h2a->handle();
+        ga.idx = w.mtp_gidx->handle();
+        ga.dst = w.h->handle();
+        ga.n_rows = static_cast<int64_t>(m) * hc;
+        ga.dim = D;
+        AGSERVE_RETURN_IF_ERROR(CallOp(0, OpCode::kGatherRows, &ga));
+    }
+
+    // Batch metadata for the MTP QSA layer (one sequence, m tokens in order).
+    std::vector<int32_t> seq_ids(static_cast<size_t>(m), 0);
+    std::vector<int32_t> token_slots(static_cast<size_t>(m), state_slot);
+    std::vector<int32_t> locals(static_cast<size_t>(m));
+    std::iota(locals.begin(), locals.end(), 0);
+    AGSERVE_RETURN_IF_ERROR(w.positions->Upload(positions.data(), positions.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.seq_ids->Upload(seq_ids.data(), seq_ids.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(
+        w.token_state_slot->Upload(token_slots.data(), token_slots.size() * sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.token_local->Upload(locals.data(), locals.size() * sizeof(int32_t)));
+    int32_t ss = state_slot, zero = 0, count = m;
+    AGSERVE_RETURN_IF_ERROR(w.seq_state_slot->Upload(&ss, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.seq_tok_start->Upload(&zero, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.seq_tok_count->Upload(&count, sizeof(int32_t)));
+    AGSERVE_RETURN_IF_ERROR(w.block_table->Upload(
+        block_table_host.data(), block_table_host.size() * sizeof(int32_t)));
+
+    AGSERVE_RETURN_IF_ERROR(RunMtpLayer(m, 1, lw));
+    if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    return Status::Ok();
 }
 
 Status Qwen4Executor::RunHcSub(int m, const Q4Tensor& norm, const Q4Tensor& down,
@@ -1625,9 +1924,9 @@ Status Qwen4Executor::RunWave(int m, const std::vector<int32_t>& tokens,
     if (!sample_rows_wave.empty()) {
         PhaseClock c(&pt.head);
         const int s = static_cast<int>(sample_rows_wave.size());
-        if (s > max_seqs_) {
+        if (s > max_logit_rows_) {
             return Status::Error(StatusCode::kInvalidArgument,
-                                 "Qwen4 wave has more sampled rows than sequence slots");
+                                 "Qwen4 wave has too many sampled rows");
         }
         AGSERVE_RETURN_IF_ERROR(RunHcSub(m, model_.output_hc_norm, model_.output_hc_down,
                                          empty, model_.output_hc_up, ws_[0].y.get(), head_norm_done));
@@ -1776,9 +2075,9 @@ Status Qwen4Executor::ForwardBatch(
         sample_wave_pos[static_cast<size_t>(i)] = wave_samples++;
         sample_rows_wave.push_back(row);
     }
-    if (wave_samples > max_seqs_) {
+    if (wave_samples > max_logit_rows_) {
         return Status::Error(StatusCode::kInvalidArgument,
-                             "Qwen4 sample_rows exceeds max_sequences");
+                             "Qwen4 sample_rows exceeds logits row capacity");
     }
 
     AGSERVE_RETURN_IF_ERROR(ws_[0].block_table->Upload(
@@ -1786,6 +2085,27 @@ Status Qwen4Executor::ForwardBatch(
     AGSERVE_RETURN_IF_ERROR(RunWave(m, w_tok, w_pos, w_seq_ids, w_local, w_slot,
                                     nb_active, seq_slots, seq_start, seq_count,
                                     sample_rows_wave, slots));
+
+    // Remember each sequence's last-token target residual for MTP drafting.
+    if (model_.has_mtp) {
+        if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+        const size_t row_bytes = static_cast<size_t>(cfg.hc_dim) * sizeof(float);
+        std::vector<std::unique_ptr<DeviceBuffer>> keep;
+        for (int q = 0; q < nb_active; ++q) {
+            int slot = seq_slots[static_cast<size_t>(q)];
+            if (slot < 0 || slot >= max_seqs_) continue;
+            int last_row = seq_start[static_cast<size_t>(q)] + seq_count[static_cast<size_t>(q)] - 1;
+            auto src = ws_[0].h->View(static_cast<size_t>(last_row) * row_bytes, row_bytes);
+            auto dst = ws_[0].slot_resid->View(static_cast<size_t>(slot) * row_bytes, row_bytes);
+            if (!src || !dst) {
+                return Status::Error(StatusCode::kInternal, "Qwen4 slot residual view failed");
+            }
+            AGSERVE_RETURN_IF_ERROR(dst->CopyFrom(*src, row_bytes));
+            keep.push_back(std::move(src));
+            keep.push_back(std::move(dst));
+        }
+        if (modules::AsyncLaunchEnabled()) modules::SyncFastStream(Dev(0).handle);
+    }
 
     if (wave_samples > 0) {
         std::vector<float> buf(static_cast<size_t>(wave_samples) * cfg.vocab);

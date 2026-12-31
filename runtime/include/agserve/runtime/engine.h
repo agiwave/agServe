@@ -33,6 +33,9 @@ struct EngineOptions {
     int32_t kv_block_size = 16;
     int32_t kv_blocks = 0;        // 0 => auto (256)
     int32_t rope_mode = -1;       // -1 = auto by architecture, 0 = interleaved, 1 = half-split
+    // Qwen4 MTP speculative decoding: max draft tokens per decode step.
+    // 0 disables; greedy requests (temperature <= 0 or top_k == 1) use it.
+    int32_t spec_tokens = 0;
     bool verbose = false;
 };
 
