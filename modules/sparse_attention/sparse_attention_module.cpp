@@ -84,35 +84,40 @@ ACE_KERNEL(ags_qsa_prep_idx_q,
     void ags_qsa_prep_idx_q(int M, int idx_heads, int idx_dim, int n_rot,
                             float eps, ACE_T* idx_q_raw, ACE_T* idx_q_norm,
                             ACE_T* cos_tab, ACE_T* sin_tab, int* positions, ACE_T* idx_q) {
-        int gid = GID;
-        if (gid >= M * idx_heads) return;
-        int t = gid / idx_heads;
-        int h = gid - t * idx_heads;
-        int base = t * idx_heads * idx_dim + h * idx_dim;
+        ACE_SHARED(float, work, 128);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        if (bid >= M * idx_heads) return;
+        int t = bid / idx_heads;
+        int base = bid * idx_dim;
         float ss = 0.0f;
-        for (int d = 0; d < idx_dim; ++d) {
+        for (int d = lid; d < idx_dim; d += BSIZE) {
             float v = k_to_float(idx_q_raw[base + d]);
             ss += v * v;
         }
-        float scale = krsqrt(ss / (float)idx_dim + eps);
-        for (int d = 0; d < n_rot; ++d) {
-            int pair = d % (n_rot / 2);
-            float a = k_to_float(idx_q_raw[base + pair]) * scale * k_to_float(idx_q_norm[pair]);
-            float z = k_to_float(idx_q_raw[base + pair + n_rot / 2]) * scale *
-                      k_to_float(idx_q_norm[pair + n_rot / 2]);
-            float c = k_to_float(cos_tab[positions[t] * (n_rot / 2) + pair]);
-            float s = k_to_float(sin_tab[positions[t] * (n_rot / 2) + pair]);
-            float y;
-            if (d < n_rot / 2) {
-                y = a * c - z * s;
+        k_reduce_sum(ss, work);
+        float scale = krsqrt(work[0] / (float)idx_dim + eps);
+        int half_rot = n_rot / 2;
+        int pos = (int)positions[t];
+        for (int d = lid; d < idx_dim; d += BSIZE) {
+            if (d < n_rot) {
+                int pair = d % half_rot;
+                float a = k_to_float(idx_q_raw[base + pair]) * scale * k_to_float(idx_q_norm[pair]);
+                float z = k_to_float(idx_q_raw[base + pair + half_rot]) * scale *
+                          k_to_float(idx_q_norm[pair + half_rot]);
+                float c = k_to_float(cos_tab[pos * half_rot + pair]);
+                float s = k_to_float(sin_tab[pos * half_rot + pair]);
+                float y;
+                if (d < half_rot) {
+                    y = a * c - z * s;
+                } else {
+                    y = a * s + z * c;
+                }
+                idx_q[base + d] = k_from_float(y);
             } else {
-                y = a * s + z * c;
+                idx_q[base + d] = k_from_float(k_to_float(idx_q_raw[base + d]) * scale *
+                                               k_to_float(idx_q_norm[d]));
             }
-            idx_q[base + d] = k_from_float(y);
-        }
-        for (int d = n_rot; d < idx_dim; ++d) {
-            idx_q[base + d] = k_from_float(k_to_float(idx_q_raw[base + d]) * scale *
-                                           k_to_float(idx_q_norm[d]));
         }
     }
 )
@@ -1522,6 +1527,94 @@ void ags_qsa_attend_apply_g8_v2(int M, int n_head, int D, int kv_heads,
 )
 
 
+ACE_KERNEL(ags_qsa_attend_apply_g8_v2_dec,
+void ags_qsa_attend_apply_g8_v2_dec(int M, int n_head, int D, int kv_heads,
+                                    int block_size, int max_blocks, int width_cap,
+                                    ACE_T* q_full, unsigned short* v_cache, int* ids, int* n_ids,
+                                    ACE_T* attn_w, int* block_table, int* seq_ids, ACE_T* out) {
+        // D == 256 and n_head == kv_heads * 8. One block per (token, kv head,
+        // 32-dim chunk); BSIZE/32 lane groups split the selected ids and each
+        // lane owns one output dimension of the chunk for all 8 query heads.
+        ACE_SHARED(float, part, 4096);
+        int lid = LID;
+        int bid = GID / BSIZE;
+        int ntask = M * kv_heads * 8;
+        if (bid >= ntask) return;
+        int ngrp = BSIZE / 32;
+        int chunk = bid & 7;
+        int bidv = bid >> 3;
+        int kv = bidv % kv_heads;
+        int t = bidv / kv_heads;
+        int lane = lid & 31;
+        int grp = lid >> 5;
+        int seq = (int)seq_ids[t];
+        int count = (int)n_ids[t];
+        int idbase = t * width_cap;
+        int qh0 = kv * 8;
+        int dim = chunk * 32 + lane;
+        int per = (count + ngrp - 1) / ngrp;
+        int k0 = grp * per;
+        int k1 = k0 + per;
+        if (k1 > count) k1 = count;
+        int wbase0 = (t * n_head + qh0) * width_cap;
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+        float a3 = 0.0f;
+        float a4 = 0.0f;
+        float a5 = 0.0f;
+        float a6 = 0.0f;
+        float a7 = 0.0f;
+        for (int k = k0; k < k1; ++k) {
+            int cell = (int)ids[idbase + k];
+            int page = (int)block_table[seq * max_blocks + cell / block_size];
+            int row = (page * kv_heads + kv) * block_size + (cell % block_size);
+            float vv = k_f16_to_f32(v_cache[row * D + dim]);
+            float w0 = k_to_float(attn_w[wbase0 + k]);
+            float w1 = k_to_float(attn_w[wbase0 + width_cap + k]);
+            float w2 = k_to_float(attn_w[wbase0 + 2 * width_cap + k]);
+            float w3 = k_to_float(attn_w[wbase0 + 3 * width_cap + k]);
+            float w4 = k_to_float(attn_w[wbase0 + 4 * width_cap + k]);
+            float w5 = k_to_float(attn_w[wbase0 + 5 * width_cap + k]);
+            float w6 = k_to_float(attn_w[wbase0 + 6 * width_cap + k]);
+            float w7 = k_to_float(attn_w[wbase0 + 7 * width_cap + k]);
+            a0 += w0 * vv;
+            a1 += w1 * vv;
+            a2 += w2 * vv;
+            a3 += w3 * vv;
+            a4 += w4 * vv;
+            a5 += w5 * vv;
+            a6 += w6 * vv;
+            a7 += w7 * vv;
+        }
+        int pbase = grp * 256 + lane;
+        part[pbase + 0] = a0;
+        part[pbase + 32] = a1;
+        part[pbase + 64] = a2;
+        part[pbase + 96] = a3;
+        part[pbase + 128] = a4;
+        part[pbase + 160] = a5;
+        part[pbase + 192] = a6;
+        part[pbase + 224] = a7;
+        BARRIER();
+        if (lid < 256) {
+            int h = lid >> 5;
+            int dl = lid & 31;
+            float s = 0.0f;
+            for (int g = 0; g < ngrp; ++g) {
+                s += part[g * 256 + h * 32 + dl];
+            }
+            int d2 = chunk * 32 + dl;
+            int hrow = (t * n_head + qh0 + h) * 2 * D;
+            float gval = k_to_float(q_full[hrow + D + d2]);
+            float res = s / (1.0f + kexp(-gval));
+            out[(t * n_head + qh0 + h) * D + d2] =
+                k_from_float(k_f16_to_f32(k_f32_to_f16(res)));
+        }
+    }
+)
+
+
 ACE_KERNEL(ags_qsa_attend_scores_g8,
     void ags_qsa_attend_scores_g8(int M, int n_head, int D, int kv_heads,
                                   int block_size, int max_blocks, int width_cap,
@@ -2097,7 +2190,7 @@ public:
                 int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(float),
                                0, 0, 0, 0, 0, 0};
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_prep_idx_q(), ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(m) * ih, 128, args, sizes, 11);
+                                        static_cast<size_t>(m) * ih * 128, 128, args, sizes, 11);
                 break;
             }
             case 2: {  // kv_append
@@ -2187,11 +2280,21 @@ public:
                 int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                sizeof(int), sizeof(int), 0, 0, 0, 0, 0, 0, 0, 0};
                 if (d == 256 && nh == nkv * 8) {
-                    size_t tasks = static_cast<size_t>(m) * nkv;
-                    err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_attend_apply_g8_v2(),
-                                            ACE_DTYPE_FLOAT32,
-                                            ((tasks + 1) / 2) * 64, 64,
-                                            args, sizes, 15);
+                    if (m == 1) {
+                        size_t tasks = static_cast<size_t>(m) * nkv * 8;
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_qsa_attend_apply_g8_v2_dec(),
+                                                ACE_DTYPE_FLOAT32,
+                                                tasks * 512, 512,
+                                                args, sizes, 15);
+                    } else {
+                        size_t tasks = static_cast<size_t>(m) * nkv;
+                        err = LaunchKernelAsync(dev, stream,
+                                                _ace_get_ags_qsa_attend_apply_g8_v2(),
+                                                ACE_DTYPE_FLOAT32,
+                                                ((tasks + 1) / 2) * 64, 64,
+                                                args, sizes, 15);
+                    }
                 } else {
                     err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_attend_apply(),
                                             ACE_DTYPE_FLOAT32, static_cast<size_t>(m) * nh * d, 256,
