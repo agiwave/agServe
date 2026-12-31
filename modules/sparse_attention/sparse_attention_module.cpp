@@ -185,51 +185,69 @@ ACE_KERNEL(ags_qsa_index_append,
     }
 )
 
+// Per-token kernel for block-boundary index keys: one 128-thread block per
+// token, so all block-boundary tokens of the chunk run in parallel instead of
+// being scanned serially by a single block per sequence. Writes the pooled
+// key row for block-boundary tokens and the dead-key row for position 0.
+// The final dead-key copy into the trailing pooled slot is done by
+// ags_qsa_index_fill so no cross-block ordering is needed here.
 ACE_KERNEL(ags_qsa_index_final,
-    void ags_qsa_index_final(int n_batch_seqs, int idx_dim, int idx_block, int n_rot,
-                             int state_stride, int tail_offset, int dead_offset,
+    void ags_qsa_index_final(int M, int idx_dim, int idx_block, int n_rot,
+                             int state_stride, int dead_offset,
                              int pooled_offset, int pooled_stride, float eps,
-                             ACE_T* mean_in, ACE_T* idx_k_norm, ACE_T* cos_tab, ACE_T* sin_tab,
-                             int* seq_state_slot, int* seq_tok_start, int* seq_tok_count,
-                             int* positions, ACE_T* state) {
-        // One 128-thread block per sequence: block-boundary tokens are still
-        // processed in chronological order (state writes depend on it), but
-        // the dim work of each token runs cooperatively with a block-wide
-        // norm reduction instead of on a single thread.
+                             ACE_T* mean_in, ACE_T* idx_k_norm, ACE_T* cos_tab,
+                             ACE_T* sin_tab, int* token_state_slot, int* positions,
+                             ACE_T* state) {
         ACE_SHARED(float, red, 128);
-        int s = GID / BSIZE;
+        int t = GID / BSIZE;
         int lid = LID;
-        if (s >= n_batch_seqs) return;
-        (void)tail_offset;
-        int slot = (int)seq_state_slot[s];
-        int start = (int)seq_tok_start[s];
-        int count = (int)seq_tok_count[s];
+        if (t >= M) return;
+        int pos = (int)positions[t];
+        int sl = pos % idx_block;
+        int is_zero = 0;
+        if (pos == 0) is_zero = 1;
+        int is_bound = 0;
+        if (sl == idx_block - 1) is_bound = 1;
+        if (is_zero == 0 && is_bound == 0) return;
+        int slot = (int)token_state_slot[t];
         int slot_base = slot * state_stride;
-        for (int i = 0; i < count; ++i) {
-            int t = start + i;
-            int pos = (int)positions[t];
-            int sl = pos % idx_block;
-            if (pos != 0 && sl != idx_block - 1) continue;
-            int mean_base = t * idx_dim;
-            float ss = 0.0f;
-            for (int d = lid; d < idx_dim; d += BSIZE) {
-                float v = k_to_float(mean_in[mean_base + d]);
-                ss += v * v;
-            }
-            red[lid] = ss;
+        int mean_base = t * idx_dim;
+        float ss = 0.0f;
+        for (int d = lid; d < idx_dim; d += BSIZE) {
+            float v = k_to_float(mean_in[mean_base + d]);
+            ss += v * v;
+        }
+        red[lid] = ss;
+        BARRIER();
+        for (int st = BSIZE / 2; st > 0; st >>= 1) {
+            if (lid < st) red[lid] += red[lid + st];
             BARRIER();
-            for (int st = 64; st > 0; st >>= 1) {
-                if (lid < st) red[lid] += red[lid + st];
-                BARRIER();
+        }
+        float scale = krsqrt(red[0] / (float)idx_dim + eps);
+        int b = pos / idx_block;
+        int rope_pos = pos - sl;
+        if (is_zero == 1 && is_bound == 0) {
+            for (int d = lid; d < idx_dim; d += BSIZE) {
+                float y;
+                if (d < n_rot) {
+                    int pair = d % (n_rot / 2);
+                    float a = k_to_float(mean_in[mean_base + pair]) * scale *
+                              k_to_float(idx_k_norm[pair]);
+                    float z = k_to_float(mean_in[mean_base + pair + n_rot / 2]) * scale *
+                              k_to_float(idx_k_norm[pair + n_rot / 2]);
+                    float c = k_to_float(cos_tab[rope_pos * (n_rot / 2) + pair]);
+                    float sn = k_to_float(sin_tab[rope_pos * (n_rot / 2) + pair]);
+                    if (d < n_rot / 2) {
+                        y = a * c - z * sn;
+                    } else {
+                        y = a * sn + z * c;
+                    }
+                } else {
+                    y = k_to_float(mean_in[mean_base + d]) * scale * k_to_float(idx_k_norm[d]);
+                }
+                state[slot_base + dead_offset + d] = k_from_float(y);
             }
-            float scale = krsqrt(red[0] / (float)idx_dim + eps);
-            int b = pos / idx_block;
-            int rope_pos;
-            if (pos == 0) {
-                rope_pos = 0;
-            } else {
-                rope_pos = pos - sl;
-            }
+        } else {
             for (int d = lid; d < idx_dim; d += BSIZE) {
                 float y;
                 if (d < n_rot) {
@@ -249,14 +267,50 @@ ACE_KERNEL(ags_qsa_index_final,
                     y = k_to_float(mean_in[mean_base + d]) * scale * k_to_float(idx_k_norm[d]);
                 }
                 state[slot_base + pooled_offset + b * pooled_stride + d] = k_from_float(y);
-                if (pos == 0) {
+                if (is_zero == 1) {
                     state[slot_base + dead_offset + d] = k_from_float(y);
-                } else {
-                    float dv = k_to_float(state[slot_base + dead_offset + d]);
-                    state[slot_base + pooled_offset + (b + 1) * pooled_stride + d] = k_from_float(dv);
                 }
             }
-            BARRIER();
+        }
+    }
+)
+
+// Per-sequence tail fill: a single block per sequence copies the dead key
+// into the one pooled slot that is not overwritten by any block-boundary
+// token of this chunk (or into pooled[0] when the chunk only holds position 0).
+ACE_KERNEL(ags_qsa_index_fill,
+    void ags_qsa_index_fill(int n_batch_seqs, int idx_dim, int idx_block,
+                            int state_stride, int dead_offset, int pooled_offset,
+                            int pooled_stride, int* seq_state_slot,
+                            int* seq_tok_start, int* seq_tok_count,
+                            int* positions, ACE_T* state) {
+        int s = GID / BSIZE;
+        int lid = LID;
+        if (s >= n_batch_seqs) return;
+        int count = (int)seq_tok_count[s];
+        if (count <= 0) return;
+        int start = (int)seq_tok_start[s];
+        int slot = (int)seq_state_slot[s];
+        int first_pos = (int)positions[start];
+        int last_pos = (int)positions[start + count - 1];
+        int b_last = -1;
+        if (last_pos >= idx_block - 1) {
+            b_last = (last_pos - (idx_block - 1)) / idx_block;
+            int bpos = b_last * idx_block + (idx_block - 1);
+            if (bpos < first_pos) b_last = -1;
+        }
+        int dst_b = -1;
+        if (b_last >= 0) {
+            dst_b = b_last + 1;
+        } else if (first_pos == 0) {
+            dst_b = 0;
+        }
+        if (dst_b < 0) return;
+        int slot_base = slot * state_stride;
+        int dst_base = slot_base + pooled_offset + dst_b * pooled_stride;
+        int src_base = slot_base + dead_offset;
+        for (int d = lid; d < idx_dim; d += BSIZE) {
+            state[dst_base + d] = state[src_base + d];
         }
     }
 )
@@ -2216,17 +2270,27 @@ public:
             }
             case 4: {  // index_final
                 int nb = static_cast<int>(a->n_batch_seqs);
-                void* args[] = {&nb, &id, &ib, &nrot, &ss, &to, &d_o, &po, &ps, &eps,
+                void* args[] = {&m, &id, &ib, &nrot, &ss, &d_o, &po, &ps, &eps,
                                 AceBuffer(a->idx_mean), AceBuffer(a->idx_k_norm),
                                 AceBuffer(a->cos_table), AceBuffer(a->sin_table),
-                                AceBuffer(a->seq_state_slot), AceBuffer(a->seq_tok_start),
-                                AceBuffer(a->seq_tok_count), AceBuffer(a->positions),
+                                AceBuffer(a->token_state_slot), AceBuffer(a->positions),
                                 AceBuffer(a->idx_state)};
                 int sizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
-                               sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(float),
-                               0, 0, 0, 0, 0, 0, 0, 0, 0};
+                               sizeof(int), sizeof(int), sizeof(int), sizeof(float),
+                               0, 0, 0, 0, 0, 0, 0};
                 err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_index_final(), ACE_DTYPE_FLOAT32,
-                                        static_cast<size_t>(nb) * 128, 128, args, sizes, 19);
+                                        static_cast<size_t>(m) * 128, 128, args, sizes, 16);
+                if (err == ACE_OK) {
+                    void* fargs[] = {&nb, &id, &ib, &ss, &d_o, &po, &ps,
+                                     AceBuffer(a->seq_state_slot),
+                                     AceBuffer(a->seq_tok_start), AceBuffer(a->seq_tok_count),
+                                     AceBuffer(a->positions), AceBuffer(a->idx_state)};
+                    int fsizes[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
+                                    sizeof(int), sizeof(int), sizeof(int), 0, 0, 0, 0, 0};
+                    err = LaunchKernelAsync(dev, stream, _ace_get_ags_qsa_index_fill(),
+                                            ACE_DTYPE_FLOAT32,
+                                            static_cast<size_t>(nb) * 128, 128, fargs, fsizes, 12);
+                }
                 break;
             }
             case 5: {  // block_scores
