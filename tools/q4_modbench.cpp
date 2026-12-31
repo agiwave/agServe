@@ -821,14 +821,16 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
                 if (!std::getenv("Q4_MODNOMERGED") && M == 1 && (inter % R) == 0 &&
                     (d % 32) == 0 && (fg == 2 || fg == 3 || fg == 4 || fg == 6)) {
                     int lanes = 256 / R;
+                    int grouped = 0;
                     void* am[] = {&mc2, &d, &inter, &topk, &fg, xh_c, idxh_c, wguh, wguh,
                                   guh_c, &e_begin, &e_end, &e_shift, slh, &slot_count,
-                                  &R, &lanes};
+                                  &R, &lanes, &grouped, sch};
                     int szm[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                  sizeof(int), 0, 0, 0, 0, 0, sizeof(int), sizeof(int),
-                                 sizeof(int), 0, sizeof(int), sizeof(int), sizeof(int)};
+                                 sizeof(int), 0, sizeof(int), sizeof(int), sizeof(int),
+                                 sizeof(int), 0};
                     Launch(_ace_get_ags_moe_expert_gu_merged(),
-                           (size_t)mc * topk * (inter / R) * 256, 256, am, szm, 17, "moe_gu");
+                           (size_t)mc * topk * (inter / R) * 256, 256, am, szm, 19, "moe_gu");
                 } else {
                     Launch(_ace_get_ags_moe_expert_gu(), (size_t)mc * topk * inter * split_gu, blk,
                            a, sz, 17, "moe_gu");
@@ -853,13 +855,15 @@ MoeResult BenchMoe(int M, int fmt_gu, int fmt_down, int iters, bool verify) {
                 if (!std::getenv("Q4_MODNODOWNMERGED") && M == 1 && (d % Rd) == 0 &&
                     (fd == 3 || fd == 4)) {
                     int lanes = 256 / Rd;
+                    int grouped = 0;
                     void* ad[] = {&mc2, &d, &inter, &topk, &fd, acth_c, idxh_c, wdnh, yeh_c,
-                                  &e_begin, &e_end, &e_shift, slh, &slot_count, &Rd, &lanes};
+                                  &e_begin, &e_end, &e_shift, slh, &slot_count, &Rd, &lanes,
+                                  &grouped, sch};
                     int szd[] = {sizeof(int), sizeof(int), sizeof(int), sizeof(int), sizeof(int),
                                  0, 0, 0, 0, sizeof(int), sizeof(int), sizeof(int), 0,
-                                 sizeof(int), sizeof(int), sizeof(int)};
+                                 sizeof(int), sizeof(int), sizeof(int), sizeof(int), 0};
                     Launch(_ace_get_ags_moe_expert_down_merged(),
-                           (size_t)mc * topk * (d / Rd) * 256, 256, ad, szd, 16, "moe_down");
+                           (size_t)mc * topk * (d / Rd) * 256, 256, ad, szd, 18, "moe_down");
                 } else {
                     Launch(_ace_get_ags_moe_expert_down(), (size_t)mc * topk * d * split_dn, 128,
                            a, sz, 16, "moe_down");
@@ -1066,6 +1070,7 @@ int main(int argc, char** argv) {
         if (a == "cuda") kind = core::DeviceKind::kCuda;
         else if (a == "vulkan") kind = core::DeviceKind::kVulkan;
         else if (a == "cpu") kind = core::DeviceKind::kCpu;
+        else if (a == "hip") kind = core::DeviceKind::kHip;
         else if (a == "all" || a == "gemm" || a == "moe" || a == "verify" ||
                  a == "prefill") {
             mode = a;
